@@ -44,7 +44,13 @@ type AttachmentReadiness struct {
 // or uncertain attachment is never retried; callers must retire the client on an
 // uncertain error.
 func (c *Client) AttachFocusedReady(ctx context.Context, runID string, pid uint32, readOnly []Selector) (Session, AttachmentReadiness, error) {
-	return c.AttachReadyWithMode(ctx, runID, pid, readOnly, ModeDrive)
+	return c.attachReady(ctx, runID, pid, readOnly, ModeDrive, nil)
+}
+
+// AttachFocusedReadyWithSandbox is AttachFocusedReady for a session that may run
+// script actions within the reviewed OS sandbox manifest.
+func (c *Client) AttachFocusedReadyWithSandbox(ctx context.Context, runID string, pid uint32, readOnly []Selector, sandbox *SandboxManifest) (Session, AttachmentReadiness, error) {
+	return c.attachReady(ctx, runID, pid, readOnly, ModeDrive, sandbox)
 }
 
 // AttachReadyWithMode waits for the selected application's window to become
@@ -52,6 +58,10 @@ func (c *Client) AttachFocusedReady(ctx context.Context, runID string, pid uint3
 // the window during attachment; dry_run, background, and guide never activate
 // the target window.
 func (c *Client) AttachReadyWithMode(ctx context.Context, runID string, pid uint32, readOnly []Selector, mode SessionMode) (Session, AttachmentReadiness, error) {
+	return c.attachReady(ctx, runID, pid, readOnly, mode, nil)
+}
+
+func (c *Client) attachReady(ctx context.Context, runID string, pid uint32, readOnly []Selector, mode SessionMode, sandbox *SandboxManifest) (Session, AttachmentReadiness, error) {
 	normalized, err := NormalizeSessionMode(mode)
 	if err != nil {
 		return Session{}, AttachmentReadiness{}, err
@@ -64,7 +74,7 @@ func (c *Client) AttachReadyWithMode(ctx context.Context, runID string, pid uint
 	readOnly = ownedSelectors(readOnly)
 	focus := normalized == ModeDrive
 	return waitForAttachment(window, call, func(ctx context.Context) (Session, error) {
-		return c.AttachWithMode(ctx, runID, pid, readOnly, normalized, focus)
+		return c.attach(ctx, runID, pid, readOnly, normalized, focus, sandbox)
 	}, attachmentAttempts, attachmentBackoff)
 }
 

@@ -831,6 +831,7 @@ fn visual_act(
         // distinguishing bare pointer motion.
         pointer_motion: false,
         input_stamp: Some(own_input_baseline()?),
+        script_result: None,
     })
 }
 
@@ -1055,6 +1056,9 @@ fn act(
                     send(&events)?;
                 }
             }
+            ActionKind::RunCommand | ActionKind::RunScript | ActionKind::EvalBrowserScript => {
+                return Err(err("invalid_action", "Scripts run in the sandbox only"));
+            }
             ActionKind::KeyChord => {
                 if background
                     || !fresh.foreground
@@ -1099,6 +1103,7 @@ fn act(
         } else {
             None
         },
+        script_result: None,
     })
 }
 

@@ -14,3 +14,7 @@ pub use platform::execute;
 mod overlay;
 #[cfg(target_os = "macos")]
 pub use overlay::run_overlay_worker;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod sandbox;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub use sandbox::execute_sandboxed_script;

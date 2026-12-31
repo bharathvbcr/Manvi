@@ -2237,6 +2237,13 @@ func findCodeGraphArtifact(root string) (string, os.FileInfo) {
 	return "", nil
 }
 
+// CheckCommandPrecheck exposes the host command gate for pre-dispatch
+// validation of native broker script actions without altering host-plane
+// policy behavior for existing callers.
+func (s *Server) CheckCommandPrecheck(p CommandCheckParams) (policy.Decision, *Error) {
+	return s.checkCommand(p)
+}
+
 // checkCommand evaluates one command: by the ordinary rules, and then, for a
 // command the host built itself that they refuse only for its form, by the
 // table of host commands.

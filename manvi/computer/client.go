@@ -113,6 +113,7 @@ type Observation struct {
 	// and this observation. Hardware input that could change application state
 	// is refused instead of recorded, so this never means an action was let
 	// through unchecked. Always false on platforms without an admission guard.
+	// On X11 a click or scroll that was already over looks the same as motion.
 	PointerMotion    bool      `json:"pointer_motion,omitempty"`
 	TruncatedReason  string    `json:"truncated_reason,omitempty"`
 	ChangedRect      *[]uint32 `json:"changed_rect,omitempty"`
@@ -155,6 +156,48 @@ func NormalizeSessionMode(mode SessionMode) (SessionMode, error) {
 	}
 }
 
+type NetworkEgressRule struct {
+	Host   string `json:"host"`
+	Port   uint16 `json:"port,omitempty"`
+	Scheme string `json:"scheme,omitempty"`
+}
+
+// SandboxManifest is what script actions of a session may reach. The broker
+// refuses one it cannot enforce, such as a network allowlist.
+type SandboxManifest struct {
+	ReadPaths       []string            `json:"read_paths,omitempty"`
+	WritePaths      []string            `json:"write_paths,omitempty"`
+	AllowedBinaries []string            `json:"allowed_binaries,omitempty"`
+	NetworkMode     string              `json:"network_mode,omitempty"`
+	NetworkEgress   []NetworkEgressRule `json:"network_egress,omitempty"`
+	DeniedPaths     []string            `json:"denied_paths,omitempty"`
+	MaxTimeoutMS    uint64              `json:"max_timeout_ms,omitempty"`
+	MaxOutputBytes  int                 `json:"max_output_bytes,omitempty"`
+}
+
+type SandboxViolation struct {
+	Kind    string `json:"kind"`
+	Target  string `json:"target"`
+	Message string `json:"message"`
+}
+
+// ScriptExecutionResult is what a script action left behind.
+type ScriptExecutionResult struct {
+	ExitCode        int                `json:"exit_code"`
+	StdoutSHA256    string             `json:"stdout_sha256"`
+	StdoutBytes     int                `json:"stdout_bytes"`
+	StdoutTruncated bool               `json:"stdout_truncated"`
+	StdoutPreview   string             `json:"stdout_preview,omitempty"`
+	StderrSHA256    string             `json:"stderr_sha256"`
+	StderrBytes     int                `json:"stderr_bytes"`
+	StderrTruncated bool               `json:"stderr_truncated"`
+	StderrPreview   string             `json:"stderr_preview,omitempty"`
+	TimedOut        bool               `json:"timed_out"`
+	DurationMS      uint64             `json:"duration_ms"`
+	SandboxBackend  string             `json:"sandbox_backend"`
+	Violations      []SandboxViolation `json:"violations,omitempty"`
+}
+
 // Overlay describes a non-interactive click-through guide highlight rendered over the target window.
 type Overlay struct {
 	Bounds Bounds `json:"bounds"`
@@ -187,6 +230,12 @@ type Action struct {
 	ScrollY       *int32   `json:"scroll_y,omitempty"`
 	Modifiers     []string `json:"modifiers,omitempty"`
 	Key           string   `json:"key,omitempty"`
+	Argv          []string `json:"argv,omitempty"`
+	Script        *string  `json:"script,omitempty"`
+	Interpreter   *string  `json:"interpreter,omitempty"`
+	WorkingDir    *string  `json:"working_dir,omitempty"`
+	TimeoutMS     *uint64  `json:"timeout_ms,omitempty"`
+	Origin        *string  `json:"origin,omitempty"`
 	Effect        string   `json:"effect"`
 	ApprovalID    string   `json:"approval_id,omitempty"`
 	RecoveryScope string   `json:"recovery_scope,omitempty"`
@@ -199,7 +248,8 @@ type Receipt struct {
 	// PointerMotion mirrors Observation.PointerMotion for the dispatch itself.
 	// Coordinate-addressed input refuses all motion, so only element-addressed
 	// AX actions can ever report it.
-	PointerMotion bool `json:"pointer_motion,omitempty"`
+	PointerMotion bool                   `json:"pointer_motion,omitempty"`
+	ScriptResult  *ScriptExecutionResult `json:"script_result,omitempty"`
 }
 type BrokerError struct {
 	Code     string `json:"code"`
@@ -598,22 +648,34 @@ func HasPreEncodePasswordMasking(probe json.RawMessage) bool {
 	return parsed.ScreenCapture.PreEncodePasswordMasking
 }
 func (c *Client) Attach(ctx context.Context, runID string, pid uint32, readOnly []Selector) (Session, error) {
-	return c.attach(ctx, runID, pid, readOnly, ModeDrive, false)
+	return c.attach(ctx, runID, pid, readOnly, ModeDrive, false, nil)
+}
+
+// AttachWithSandbox attaches to a target process with an OS sandbox manifest,
+// which is what lets the session run script actions.
+func (c *Client) AttachWithSandbox(ctx context.Context, runID string, pid uint32, readOnly []Selector, sandbox *SandboxManifest) (Session, error) {
+	return c.attach(ctx, runID, pid, readOnly, ModeDrive, false, sandbox)
 }
 
 // AttachFocused explicitly authorizes focusing the selected application's window
 // before attachment. This avoids capturing an unfocused Stage Manager thumbnail.
 func (c *Client) AttachFocused(ctx context.Context, runID string, pid uint32, readOnly []Selector) (Session, error) {
-	return c.attach(ctx, runID, pid, readOnly, ModeDrive, true)
+	return c.attach(ctx, runID, pid, readOnly, ModeDrive, true, nil)
+}
+
+// AttachFocusedWithSandbox focuses the selected window and attaches an OS
+// sandbox manifest compiled from the reviewed policy.
+func (c *Client) AttachFocusedWithSandbox(ctx context.Context, runID string, pid uint32, readOnly []Selector, sandbox *SandboxManifest) (Session, error) {
+	return c.attach(ctx, runID, pid, readOnly, ModeDrive, true, sandbox)
 }
 
 // AttachWithMode attaches to the target PID with an explicit SessionMode.
 // Non-drive modes never activate the target window and reject focus=true.
 func (c *Client) AttachWithMode(ctx context.Context, runID string, pid uint32, readOnly []Selector, mode SessionMode, focus bool) (Session, error) {
-	return c.attach(ctx, runID, pid, readOnly, mode, focus)
+	return c.attach(ctx, runID, pid, readOnly, mode, focus, nil)
 }
 
-func (c *Client) attach(ctx context.Context, runID string, pid uint32, readOnly []Selector, mode SessionMode, focus bool) (Session, error) {
+func (c *Client) attach(ctx context.Context, runID string, pid uint32, readOnly []Selector, mode SessionMode, focus bool, sandbox *SandboxManifest) (Session, error) {
 	if runID == "" || pid == 0 {
 		return Session{}, errors.New("run identity and target PID required")
 	}
@@ -633,18 +695,19 @@ func (c *Client) attach(ctx context.Context, runID string, pid uint32, readOnly 
 		wireMode = ""
 	}
 	payload, err := json.Marshal(struct {
-		PID          uint32      `json:"pid"`
-		ReadOnly     []Selector  `json:"read_only_targets"`
-		Focus        bool        `json:"focus"`
-		Capabilities []string    `json:"capabilities,omitempty"`
-		Mode         SessionMode `json:"mode,omitempty"`
-	}{pid, readOnly, focus, []string{CapabilityScreenDelta}, wireMode})
+		PID          uint32           `json:"pid"`
+		ReadOnly     []Selector       `json:"read_only_targets"`
+		Focus        bool             `json:"focus"`
+		Capabilities []string         `json:"capabilities,omitempty"`
+		Mode         SessionMode      `json:"mode,omitempty"`
+		Sandbox      *SandboxManifest `json:"sandbox,omitempty"`
+	}{pid, readOnly, focus, []string{CapabilityScreenDelta}, wireMode, sandbox})
 	if err != nil {
 		return Session{}, err
 	}
 	s := Session{RunID: runID}
 	raw, err := c.Call(ctx, "attach", &s, payload)
-	if err != nil && normalized == ModeDrive && isUnknownCapabilitiesField(err) {
+	if err != nil && normalized == ModeDrive && sandbox == nil && isUnknownCapabilitiesField(err) {
 		legacyPayload, merr := json.Marshal(struct {
 			PID      uint32     `json:"pid"`
 			ReadOnly []Selector `json:"read_only_targets"`
@@ -809,6 +872,9 @@ func (c *Client) Act(ctx context.Context, s Session, a Action) (Receipt, error) 
 // HumanAct differ only in the operation and in how a mismatch is described.
 func (c *Client) dispatch(ctx context.Context, op string, s Session, a Action, mismatch string) (Receipt, error) {
 	var receipt Receipt
+	if err := checkScript(a); err != nil {
+		return receipt, err
+	}
 	p, err := json.Marshal(a)
 	if err != nil {
 		return receipt, err
@@ -826,7 +892,20 @@ func (c *Client) dispatch(ctx context.Context, op string, s Session, a Action, m
 	c.resetDeltaBaseline(s.ID)
 	return receipt, nil
 }
+
+// checkScript refuses a script that the pre-dispatch gate denies, before a
+// person is asked to approve it and before it is sent.
+func checkScript(a Action) error {
+	if gate := CheckScriptPreDispatch(a, "", nil, false); !gate.Allowed {
+		return fmt.Errorf("script refused (%s): %s", gate.Rule, gate.Reason)
+	}
+	return nil
+}
+
 func (c *Client) Approve(ctx context.Context, s Session, a Action) (string, error) {
+	if err := checkScript(a); err != nil {
+		return "", err
+	}
 	p, err := json.Marshal(a)
 	if err != nil {
 		return "", err

@@ -1,0 +1,9 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "The desktop broker can run commands and scripts in an OS sandbox given at attach: named paths and programs only, no network, no access to credential or state directories, a time limit that ends everything the script started, and a single-use approval for anything that writes. Linux and macOS are supported; Windows refuses scripts because it has no sandbox yet.",
+  "pr": 983
+}

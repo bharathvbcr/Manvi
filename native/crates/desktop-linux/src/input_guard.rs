@@ -24,7 +24,7 @@ const IDLE_JITTER_TOLERANCE_MS: u64 = 25;
 pub(crate) enum Interference {
     /// No input activity was observed since admission.
     None,
-    /// Only pointer-only idle activity was observed (when the X server exposes
+    /// Only pointer activity was observed (when the X server exposes
     /// distinct keyboard and pointer idle counters and no buttons/keys are held).
     PointerMotion,
 }
@@ -118,6 +118,10 @@ pub(crate) fn compare(expected: &InputStamp, actual: &InputStamp) -> Result<()> 
 /// unclassified input resets; reports isolated pointer-only idle resets as
 /// `Interference::PointerMotion` only when distinct per-device idle counters
 /// prove keyboard idle did not reset and no buttons/keys are held.
+///
+/// The pointer's counter does not say what the pointer did: a click or scroll
+/// that ended between two samples is reported as motion too. The check of the
+/// window and accessibility tree that follows is what catches its effect.
 pub(crate) fn classify(expected: &InputStamp, actual: &InputStamp) -> Result<Interference> {
     let (
         InputStamp::LinuxX11 {

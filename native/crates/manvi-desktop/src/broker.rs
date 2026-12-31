@@ -7,9 +7,9 @@ use desktop_core::ocr::{accessibility_nodes, click_target};
 use desktop_core::{
     Action, Attach, Bounds, Delivery, DesktopError, Effect, InputStamp, MAX_REQUEST_BYTES,
     MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, OCR_TEXT_SOURCE, Observation, ObservationMode,
-    Overlay, PreviousObservation, Request, ResolvedTarget, Response, Result, Selector, SessionMode,
-    VisualAnchor, VisualMatch, Window, WorkerRequest, now_ms, resolve, resolve_visual,
-    state_fingerprint,
+    Overlay, PreviousObservation, Receipt, Request, ResolvedTarget, Response, Result,
+    SandboxManifest, Selector, SessionMode, VisualAnchor, VisualMatch, Window, WorkerRequest,
+    now_ms, resolve, resolve_script_invocation, resolve_visual, state_fingerprint,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -187,6 +187,7 @@ struct Session {
     input_stamp: Option<InputStamp>,
     visual_targets: HashMap<String, (VisualMatch, VisualAnchor)>,
     read_only_targets: Vec<Selector>,
+    sandbox: Option<SandboxManifest>,
     protected_regions: Vec<Bounds>,
     approvals: HashMap<String, String>,
     actions: HashMap<(String, Option<String>), (String, Response)>,
@@ -201,6 +202,7 @@ struct Pending {
     worker: SessionWorker,
     request: Request,
     started: Instant,
+    deadline: Duration,
     action_binding: Option<String>,
 }
 enum Event {
@@ -260,6 +262,48 @@ fn read_bounded<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Option<V
     }
 }
 
+/// Runs a script action in the sandbox of this OS, or refuses. There is no way
+/// to run one without.
+fn run_script(request: WorkerRequest) -> Result<Value> {
+    #[cfg(target_os = "linux")]
+    use desktop_linux::execute_sandboxed_script;
+    #[cfg(target_os = "macos")]
+    use desktop_macos::execute_sandboxed_script;
+    #[cfg(target_os = "windows")]
+    use desktop_windows::execute_sandboxed_script;
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    fn execute_sandboxed_script(_: &Action, _: &SandboxManifest) -> Result<Receipt> {
+        Err(error(
+            "sandbox_unavailable",
+            "This OS has no script sandbox",
+        ))
+    }
+
+    let action = request
+        .action
+        .ok_or_else(|| error("invalid_request", "Action required"))?;
+    let manifest = request.sandbox.ok_or_else(|| {
+        error(
+            "sandbox_required",
+            "Session has no sandbox manifest for script execution",
+        )
+    })?;
+    let receipt = match request.mode {
+        SessionMode::Drive | SessionMode::Background => {
+            execute_sandboxed_script(&action, &manifest)?
+        }
+        SessionMode::DryRun => {
+            action.validate_dispatch()?;
+            manifest.scoped_to(&action.effect)?;
+            Receipt::dry_run(&action)
+        }
+        SessionMode::Guide => {
+            return Err(error("mode_violation", "Guide sessions run no scripts"));
+        }
+    };
+    serde_json::to_value(receipt).map_err(|e| DesktopError::new("serialization", e.to_string()))
+}
+
 fn platform(request: WorkerRequest) -> Result<Value> {
     if request.op == "resolve_target" {
         let window = request
@@ -277,6 +321,10 @@ fn platform(request: WorkerRequest) -> Result<Value> {
         let visual = resolve_visual(&window, &capture, &anchor, &observation_id)?;
         return serde_json::to_value(ResolvedTarget::Visual { visual })
             .map_err(|e| DesktopError::new("serialization", e.to_string()));
+    }
+
+    if request.op == "act" && request.action.as_ref().is_some_and(|a| a.kind.is_script()) {
+        return run_script(request);
     }
 
     #[cfg(target_os = "macos")]
@@ -445,6 +493,12 @@ fn start(
     if bytes.len() > MAX_WORKER_REQUEST_BYTES {
         return Err(error("request_limit", "Worker request exceeds byte limit"));
     }
+    // A script has a time limit of its own; this one only has to be longer.
+    let script_time = match (&worker_request.sandbox, &worker_request.action) {
+        (Some(manifest), Some(action)) => manifest.effective_timeout_ms(action.timeout_ms),
+        _ => 0,
+    };
+    let deadline = HELPER_TIMEOUT + Duration::from_millis(script_time);
     // A driver that stopped took nothing, so sending again cannot repeat work.
     let warm = warm.and_then(|mut worker| {
         (worker.is_alive() && worker.send(request.id.clone(), bytes.clone()).is_ok())
@@ -462,6 +516,7 @@ fn start(
         worker,
         request,
         started: Instant::now(),
+        deadline,
         action_binding: binding,
     })
 }
@@ -662,6 +717,9 @@ fn dispatch(
                 "mode_violation",
                 "Window activation is not allowed in this session mode",
             ));
+        }
+        if let Some(sandbox) = &attach.sandbox {
+            sandbox.validate()?;
         }
         if attach.read_only_targets.len() > 64 {
             return Err(error("policy_limit", "Too many read-only target selectors"));
@@ -1001,63 +1059,80 @@ fn dispatch(
             // recognized text in it.
             let expected_nodes = accessibility_nodes(&observed.nodes);
             let expected_state = state_fingerprint(&expected_nodes)?;
-            let (target, visual_anchor) =
-                if let Some((visual, anchor)) = session.visual_targets.get(&action.target_id) {
+            // A script has no target on the screen, only the limits of the session.
+            let sandbox = if action.kind.is_script() {
+                let manifest = session.sandbox.clone().ok_or_else(|| {
+                    error(
+                        "sandbox_required",
+                        "Session has no sandbox manifest for script execution",
+                    )
+                })?;
+                let shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+                resolve_script_invocation(&action, &manifest, shell)?;
+                Some(manifest)
+            } else {
+                None
+            };
+            let (target, visual_anchor) = if sandbox.is_some() {
+                (None, None)
+            } else if let Some((visual, anchor)) = session.visual_targets.get(&action.target_id) {
+                if !matches!(action.kind, desktop_core::ActionKind::Click)
+                    || action.x.is_some()
+                    || action.y.is_some()
+                    || action.text.is_some()
+                    || action.scroll_y.is_some()
+                    || action.modifiers.is_some()
+                    || action.key.is_some()
+                {
+                    return Err(error(
+                        "invalid_action",
+                        "Visual targets accept only their bound click offset",
+                    ));
+                }
+                (
+                    Some(ResolvedTarget::Visual {
+                        visual: visual.clone(),
+                    }),
+                    Some(anchor.clone()),
+                )
+            } else {
+                let node = observed
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == action.target_id)
+                    .ok_or_else(|| {
+                        error(
+                            "target_missing",
+                            "Target does not belong to this observation",
+                        )
+                    })?
+                    .clone();
+                if node.source.as_deref() == Some(OCR_TEXT_SOURCE) {
                     if !matches!(action.kind, desktop_core::ActionKind::Click)
                         || action.x.is_some()
                         || action.y.is_some()
-                        || action.text.is_some()
-                        || action.scroll_y.is_some()
-                        || action.modifiers.is_some()
-                        || action.key.is_some()
                     {
                         return Err(error(
                             "invalid_action",
-                            "Visual targets accept only their bound click offset",
+                            "Recognized text accepts only a click on its middle",
                         ));
                     }
-                    (
-                        ResolvedTarget::Visual {
-                            visual: visual.clone(),
-                        },
-                        Some(anchor.clone()),
-                    )
+                    let (visual, anchor) = click_target(
+                        &observed.window,
+                        &observed.screenshot,
+                        &node,
+                        &observed.observation_id,
+                    )?;
+                    (Some(ResolvedTarget::Visual { visual }), Some(anchor))
                 } else {
-                    let node = observed
-                        .nodes
-                        .iter()
-                        .find(|n| n.id == action.target_id)
-                        .ok_or_else(|| {
-                            error(
-                                "target_missing",
-                                "Target does not belong to this observation",
-                            )
-                        })?
-                        .clone();
-                    if node.source.as_deref() == Some(OCR_TEXT_SOURCE) {
-                        if !matches!(action.kind, desktop_core::ActionKind::Click)
-                            || action.x.is_some()
-                            || action.y.is_some()
-                        {
-                            return Err(error(
-                                "invalid_action",
-                                "Recognized text accepts only a click on its middle",
-                            ));
-                        }
-                        let (visual, anchor) = click_target(
-                            &observed.window,
-                            &observed.screenshot,
-                            &node,
-                            &observed.observation_id,
-                        )?;
-                        (ResolvedTarget::Visual { visual }, Some(anchor))
-                    } else {
-                        (ResolvedTarget::Semantic { node }, None)
-                    }
-                };
+                    (Some(ResolvedTarget::Semantic { node }), None)
+                }
+            };
             let needs_approval = match &target {
-                ResolvedTarget::Visual { .. } => true,
-                ResolvedTarget::Semantic { node } => {
+                // What is declared to read gets nothing writable, see `scoped_to`.
+                None => action.effect == Effect::Change,
+                Some(ResolvedTarget::Visual { .. }) => true,
+                Some(ResolvedTarget::Semantic { node }) => {
                     // Recognized text often repeats a control's name; it must not
                     // make a trusted selector ambiguous, nor ever satisfy one.
                     let nodes = accessibility_nodes(&observed.nodes);
@@ -1110,7 +1185,8 @@ fn dispatch(
             worker.mode = session.mode;
             worker.window = Some(session.window.clone());
             worker.action = Some(action);
-            worker.target = Some(target);
+            worker.target = target;
+            worker.sandbox = sandbox;
             worker.visual_anchor = visual_anchor;
             worker.expected_state = Some(expected_state);
             worker.expected_nodes = Some(expected_nodes);
@@ -1321,6 +1397,7 @@ fn completed(
                     visual_targets: HashMap::new(),
                     read_only_targets: attach.read_only_targets,
                     protected_regions: attach.protected_regions,
+                    sandbox: attach.sandbox,
                     approvals: HashMap::new(),
                     actions: HashMap::new(),
                     pending: None,
@@ -1596,7 +1673,7 @@ fn serve() -> Result<()> {
         }
         let expired: Vec<_> = pending
             .iter()
-            .filter(|(_, p)| p.started.elapsed() > HELPER_TIMEOUT)
+            .filter(|(_, p)| p.started.elapsed() > p.deadline)
             .map(|(id, _)| id.clone())
             .collect();
         for id in expired {
@@ -1654,6 +1731,7 @@ mod tests {
                 visual_targets: HashMap::new(),
                 read_only_targets: vec![],
                 protected_regions: vec![],
+                sandbox: None,
                 approvals: HashMap::new(),
                 actions: HashMap::new(),
                 pending: None,
@@ -1733,6 +1811,7 @@ mod tests {
             visual_targets: HashMap::new(),
             read_only_targets: vec![],
             protected_regions: vec![],
+            sandbox: None,
             approvals: HashMap::new(),
             actions: HashMap::new(),
             pending: None,
@@ -2202,6 +2281,7 @@ mod tests {
                 worker: SessionWorker::from_blocked_child(SupervisedChild::new(child).unwrap()),
                 request: pause.clone(),
                 started: Instant::now(),
+                deadline: HELPER_TIMEOUT,
                 action_binding: Some("cancelled-binding".into()),
             },
         )]);
@@ -2349,6 +2429,7 @@ mod tests {
                 worker: spawn_blocked_helper(),
                 request: observe_req,
                 started: Instant::now(),
+                deadline: HELPER_TIMEOUT,
                 action_binding: None,
             },
         )]);
@@ -2368,6 +2449,7 @@ mod tests {
                         payload: json!({}),
                     },
                     started: Instant::now(),
+                    deadline: HELPER_TIMEOUT,
                     action_binding: None,
                 },
             );
@@ -2483,6 +2565,7 @@ mod tests {
                 worker: spawn_blocked_helper(),
                 request: act_req,
                 started: Instant::now(),
+                deadline: HELPER_TIMEOUT,
                 action_binding: Some("binding".into()),
             },
         );
@@ -2724,6 +2807,7 @@ mod tests {
                         verified: true,
                         pointer_motion: false,
                         input_stamp: None,
+                        script_result: None,
                     };
                     Response::success("worker", serde_json::to_value(receipt).unwrap())
                 }
@@ -3503,6 +3587,165 @@ mod tests {
             .unwrap_err()
             .code,
             "invalid_action"
+        );
+    }
+
+    #[test]
+    fn script_action_fails_closed_without_sandbox_manifest() {
+        let (mut sessions, mut request) = fixture();
+        request.payload = json!({
+            "action_id": "script-1",
+            "observation_id": "observed",
+            "target_id": "sandbox",
+            "kind": "run_command",
+            "argv": ["/bin/echo", "hi"],
+            "effect": "read"
+        });
+        let err = dispatch_without_helper(&request, &mut sessions).unwrap_err();
+        assert_eq!(err.code, "sandbox_required");
+        assert_eq!(err.delivery, Delivery::NotSent);
+    }
+
+    #[test]
+    fn change_effect_script_requires_single_use_approval_bound_to_epoch() {
+        let (mut sessions, mut request) = fixture();
+        sessions.get_mut("session").unwrap().sandbox = Some(SandboxManifest {
+            read_paths: vec!["/tmp".into()],
+            write_paths: vec!["/tmp".into()],
+            allowed_binaries: vec!["/bin/sh".into()],
+            network_mode: desktop_core::NetworkEgressMode::DenyAll,
+            network_egress: vec![],
+            denied_paths: vec![],
+            max_timeout_ms: Some(2_000),
+            max_output_bytes: Some(desktop_core::MAX_TEXT_BYTES),
+        });
+        request.payload = json!({
+            "action_id": "script-change-1",
+            "observation_id": "observed",
+            "target_id": "sandbox",
+            "kind": "run_script",
+            "script": "echo ok",
+            "effect": "change"
+        });
+        // Acting without approval_id fails closed before spawning any worker.
+        let err = dispatch_without_helper(&request, &mut sessions).unwrap_err();
+        assert_eq!(err.code, "approval_required");
+        assert_eq!(err.delivery, Delivery::NotSent);
+
+        // Requesting approval binds the exact script action and epoch.
+        let mut approve_req = request.clone();
+        approve_req.id = "approve-1".into();
+        approve_req.op = "approve".into();
+        let approved = dispatch_without_helper(&approve_req, &mut sessions)
+            .unwrap()
+            .unwrap();
+        let approval_id = approved["approval_id"].as_str().unwrap().to_string();
+        assert!(sessions["session"].approvals.contains_key(&approval_id));
+
+        // Mutating the script after approval invalidates the approval binding.
+        let mut tampered = request.clone();
+        tampered.id = "tampered-1".into();
+        tampered.payload = json!({
+            "action_id": "script-change-1",
+            "observation_id": "observed",
+            "target_id": "sandbox",
+            "kind": "run_script",
+            "script": "echo tampered",
+            "effect": "change",
+            "approval_id": approval_id
+        });
+        let err = dispatch_without_helper(&tampered, &mut sessions).unwrap_err();
+        assert_eq!(err.code, "approval_required");
+    }
+
+    #[test]
+    fn attach_rejects_sandbox_manifest_allowing_local_or_devcouncil() {
+        let mut sessions = HashMap::new();
+        let req = Request {
+            id: "attach-bad-sb".into(),
+            op: "attach".into(),
+            session_id: None,
+            run_id: Some("run-1".into()),
+            epoch: None,
+            payload: json!({
+                "pid": 42,
+                "sandbox": {
+                    "read_paths": ["/repo/.devcouncil"],
+                    "allowed_binaries": ["/bin/cat"]
+                }
+            }),
+        };
+        let err = dispatch_without_helper(&req, &mut sessions).unwrap_err();
+        assert_eq!(err.code, "invalid_sandbox");
+    }
+
+    #[test]
+    fn a_script_runs_for_as_long_as_its_manifest_allows() {
+        let _fixture_guard = CHILD_FIXTURE_LOCK.lock().unwrap();
+        *TEST_WORKER_FIXTURE.lock().unwrap() = Some("broker::tests::no_such_fixture");
+        let mut worker = WorkerRequest {
+            op: "act".into(),
+            ..WorkerRequest::default()
+        };
+        worker.action = Some(
+            serde_json::from_value(json!({
+                "action_id": "s", "observation_id": "o", "target_id": "t",
+                "kind": "run_script", "script": "true", "effect": "read", "timeout_ms": 60_000,
+            }))
+            .unwrap(),
+        );
+        worker.sandbox = Some(SandboxManifest {
+            max_timeout_ms: Some(30_000),
+            ..SandboxManifest::default()
+        });
+        let (tx, _rx) = mpsc::sync_channel(4);
+        let path = std::env::temp_dir().join(format!("manvi-script-time-{}", std::process::id()));
+        let lease = std::fs::File::create(&path).unwrap();
+        let (_, request) = fixture();
+        let pending = start(request, worker, tx, None, Some(&lease), None);
+        *TEST_WORKER_FIXTURE.lock().unwrap() = None;
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            pending.unwrap().deadline,
+            HELPER_TIMEOUT + Duration::from_secs(30)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_worker_runs_scripts_by_mode_and_never_without_a_manifest() {
+        let request = |mode, sandbox| {
+            let mut worker = WorkerRequest {
+                op: "act".into(),
+                ..WorkerRequest::default()
+            };
+            worker.mode = mode;
+            worker.sandbox = sandbox;
+            worker.action = Some(
+                serde_json::from_value(json!({
+                    "action_id": "s", "observation_id": "o", "target_id": "t",
+                    "kind": "run_script", "script": "echo ran", "effect": "read",
+                }))
+                .unwrap(),
+            );
+            platform(worker)
+        };
+        let manifest = Some(SandboxManifest {
+            allowed_binaries: vec!["sh".into()],
+            ..SandboxManifest::default()
+        });
+        assert_eq!(
+            request(SessionMode::Drive, None).unwrap_err().code,
+            "sandbox_required"
+        );
+        let ran = request(SessionMode::Background, manifest.clone()).unwrap();
+        assert_eq!(ran["script_result"]["stdout_preview"], "ran\n");
+        let rehearsed = request(SessionMode::DryRun, manifest.clone()).unwrap();
+        assert_eq!(rehearsed["delivery"], "dry_run");
+        assert!(rehearsed.get("script_result").is_none());
+        assert_eq!(
+            request(SessionMode::Guide, manifest).unwrap_err().code,
+            "mode_violation"
         );
     }
 }

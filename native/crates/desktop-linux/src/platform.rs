@@ -1127,6 +1127,9 @@ async fn act(
             display.pointer(&fresh, b, action, || Ok(()))?;
             used_xtest = true;
         }
+        ActionKind::RunCommand | ActionKind::RunScript | ActionKind::EvalBrowserScript => {
+            return Err(err("invalid_action", "Scripts run in the sandbox only"));
+        }
         ActionKind::KeyChord if background => return Err(keyboard_unavailable()),
         ActionKind::KeyChord => {
             keyboard_chord(
@@ -1156,6 +1159,7 @@ async fn act(
         verified: false,
         pointer_motion,
         input_stamp: post_stamp,
+        script_result: None,
     })
 }
 /// The keyboard as it was when the strokes were planned.
@@ -1482,6 +1486,7 @@ async fn act_visual(
         // from this path never reports pointer motion.
         pointer_motion: false,
         input_stamp: Some(post_stamp),
+        script_result: None,
     })
 }
 

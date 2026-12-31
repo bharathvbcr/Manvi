@@ -31,6 +31,19 @@ func ownedAction(a Action) Action {
 	if len(a.Modifiers) > 0 {
 		a.Modifiers = append([]string(nil), a.Modifiers...)
 	}
+	if len(a.Argv) > 0 {
+		a.Argv = append([]string(nil), a.Argv...)
+	}
+	for _, field := range []**string{&a.Script, &a.Interpreter, &a.WorkingDir, &a.Origin} {
+		if *field != nil {
+			v := **field
+			*field = &v
+		}
+	}
+	if a.TimeoutMS != nil {
+		v := *a.TimeoutMS
+		a.TimeoutMS = &v
+	}
 	return a
 }
 

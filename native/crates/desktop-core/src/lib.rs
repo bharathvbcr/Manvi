@@ -5,6 +5,8 @@ mod frame;
 pub mod ocr;
 mod overlay;
 mod privacy;
+mod sandbox;
+mod sandbox_io;
 mod visual;
 pub use capture_flow::{
     ATTACH_SETTLE, BracketedObservation, CaptureSource, DeltaObservation, OBSERVE_SETTLE_MS,
@@ -21,6 +23,14 @@ pub use privacy::{
     CapturePlan, PASSWORD_MANAGER_APPS, PASSWORD_MANAGER_TITLES, TargetBinding, VisibleWindow,
     blackout_rgba, hidden_after_grab, is_password_manager, is_password_node, mask_password_fields,
 };
+pub use sandbox::{
+    DEFAULT_DENIED_PATH_SEGMENTS, DEFAULT_SCRIPT_TIMEOUT_MS, MAX_SANDBOX_ENTRIES, MAX_SCRIPT_ARGS,
+    MAX_SCRIPT_TIMEOUT_MS, NetworkEgressMode, NetworkEgressRule, SandboxManifest, SandboxViolation,
+    ScriptExecutionResult,
+};
+pub use sandbox_io::resolve_script_invocation;
+#[cfg(unix)]
+pub use sandbox_io::{SandboxedChild, supervise};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -46,7 +56,7 @@ fn is_false(value: &bool) -> bool {
 /// Lowercase hex SHA-256, the form every binding, fingerprint and visual digest
 /// carries on the wire. digest 0.11's output array has no `LowerHex`, so this is
 /// the one place that spells it.
-pub(crate) fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
+pub fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
     for &byte in Sha256::digest(bytes).iter() {
@@ -428,7 +438,9 @@ pub struct Observation {
     /// Bare pointer motion by a person was seen between admission and this
     /// point. Recorded so evidence shows someone was present at the machine;
     /// input that can change application state is refused rather than recorded
-    /// here. Always false where no hardware admission guard exists.
+    /// here. Always false where no hardware admission guard exists. On X11 a
+    /// click or scroll that was over by then looks the same: the server counts
+    /// time since the pointer was used, not what it did.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pointer_motion: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -580,9 +592,12 @@ pub struct Attach {
     /// Desktop rectangles the host declares off limits to text recognition.
     #[serde(default)]
     pub protected_regions: Vec<Bounds>,
+    /// What script actions of the session may reach. Without it they are refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxManifest>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ActionKind {
     Press,
@@ -591,6 +606,18 @@ pub enum ActionKind {
     Click,
     Scroll,
     KeyChord,
+    RunCommand,
+    RunScript,
+    EvalBrowserScript,
+}
+
+impl ActionKind {
+    pub fn is_script(&self) -> bool {
+        matches!(
+            self,
+            Self::RunCommand | Self::RunScript | Self::EvalBrowserScript
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -619,6 +646,20 @@ pub struct Action {
     pub modifiers: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interpreter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// The page a browser script was reviewed for. It is part of what an
+    /// approval covers; no backend acts on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     pub effect: Effect,
     #[serde(default)]
     pub approval_id: Option<String>,
@@ -680,6 +721,20 @@ impl Action {
                 "Scroll must be between -20 and 20, excluding zero",
             ));
         }
+        if self.kind.is_script() {
+            sandbox::validate_script(self)?;
+        } else if self.argv.is_some()
+            || self.script.is_some()
+            || self.interpreter.is_some()
+            || self.working_dir.is_some()
+            || self.timeout_ms.is_some()
+            || self.origin.is_some()
+        {
+            return Err(DesktopError::new(
+                "invalid_action",
+                "Script fields are only valid on script actions",
+            ));
+        }
         if matches!(self.kind, ActionKind::KeyChord) {
             if self.text.is_some()
                 || self.x.is_some()
@@ -703,6 +758,23 @@ impl Action {
         }
         Ok(())
     }
+    /// What a script executor checks again right before it starts anything.
+    pub fn validate_dispatch(&self) -> Result<()> {
+        self.validate()?;
+        if self.kind.is_script()
+            && self.effect == Effect::Change
+            && self
+                .approval_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty())
+        {
+            return Err(DesktopError::new(
+                "approval_required",
+                "Change-effect script actions require a valid approval_id before spawning",
+            ));
+        }
+        Ok(())
+    }
     pub fn binding(&self, session: &str, run: &str, epoch: u64) -> Result<String> {
         let mut action = self.clone();
         action.approval_id = None;
@@ -721,13 +793,18 @@ pub struct Receipt {
     /// Bare pointer motion by a person was seen between admission and this
     /// point. Recorded so evidence shows someone was present at the machine;
     /// input that can change application state is refused rather than recorded
-    /// here. Always false where no hardware admission guard exists.
+    /// here. Always false where no hardware admission guard exists. On X11 a
+    /// click or scroll that was over by then looks the same: the server counts
+    /// time since the pointer was used, not what it did.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pointer_motion: bool,
     /// Private helper/broker post-dispatch admission baseline; stripped from
     /// public receipts before leaving the broker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_stamp: Option<InputStamp>,
+    /// Exit status, hashed output and sandbox violations of a script action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_result: Option<ScriptExecutionResult>,
 }
 
 impl Receipt {
@@ -740,6 +817,7 @@ impl Receipt {
             verified: false,
             pointer_motion: false,
             input_stamp: None,
+            script_result: None,
         }
     }
 }
@@ -769,6 +847,9 @@ pub struct WorkerRequest {
     pub protected_regions: Vec<Bounds>,
     #[serde(default)]
     pub observe_mode: ObservationMode,
+    /// [`Attach::sandbox`] of the session, for a script action.
+    #[serde(default)]
+    pub sandbox: Option<SandboxManifest>,
 }
 
 pub fn state_fingerprint(nodes: &[Node]) -> Result<String> {
@@ -1030,6 +1111,12 @@ mod tests {
             scroll_y: None,
             modifiers: None,
             key: None,
+            argv: None,
+            script: None,
+            interpreter: None,
+            working_dir: None,
+            timeout_ms: None,
+            origin: None,
             effect: Effect::Change,
             approval_id: None,
             recovery_scope: None,
@@ -1058,6 +1145,12 @@ mod tests {
             scroll_y: None,
             modifiers: None,
             key: None,
+            argv: None,
+            script: None,
+            interpreter: None,
+            working_dir: None,
+            timeout_ms: None,
+            origin: None,
             effect: Effect::Read,
             approval_id: None,
             recovery_scope: None,
@@ -1162,6 +1255,7 @@ mod tests {
             verified: false,
             pointer_motion: false,
             input_stamp: None,
+            script_result: None,
         };
         let json = serde_json::to_value(&receipt).unwrap();
         assert!(json.get("input_stamp").is_none());
@@ -1349,6 +1443,12 @@ mod tests {
             scroll_y: None,
             modifiers: Some(vec!["ctrl".into(), "shift".into()]),
             key: Some("tab".into()),
+            argv: None,
+            script: None,
+            interpreter: None,
+            working_dir: None,
+            timeout_ms: None,
+            origin: None,
             effect: Effect::Read,
             approval_id: None,
             recovery_scope: None,

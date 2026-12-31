@@ -16,9 +16,13 @@ pub use platform::execute;
 pub mod portal;
 #[cfg(any(target_os = "linux", test))]
 pub mod pw;
+#[cfg(target_os = "linux")]
+mod sandbox;
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod session;
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod wayland;
+#[cfg(target_os = "linux")]
+pub use sandbox::execute_sandboxed_script;

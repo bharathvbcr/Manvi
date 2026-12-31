@@ -982,6 +982,7 @@ fn visual_act(
         // included, so a receipt from this path never reports motion.
         pointer_motion: false,
         input_stamp: None,
+        script_result: None,
     })
 }
 
@@ -1282,6 +1283,9 @@ fn act(
                 _ => unreachable!(),
             }
         }
+        ActionKind::RunCommand | ActionKind::RunScript | ActionKind::EvalBrowserScript => {
+            return Err(err("invalid_action", "Scripts run in the sandbox only"));
+        }
         ActionKind::KeyChord => {
             if mode == SessionMode::Background || !foreground {
                 return Err(err(
@@ -1334,6 +1338,7 @@ fn act(
         verified: false,
         pointer_motion,
         input_stamp: None,
+        script_result: None,
     })
 }
 
