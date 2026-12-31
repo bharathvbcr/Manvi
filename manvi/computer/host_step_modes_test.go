@@ -275,7 +275,7 @@ func TestHostStepsReportTheirDuration(t *testing.T) {
 // guideNoop is a desktop that must be neither focused nor acted on.
 type guideNoop struct {
 	noopDesktop
-	focused, shown atomic.Int64
+	focused, shown, cleared atomic.Int64
 }
 
 func (d *guideNoop) Focus(_ context.Context, s Session) (Session, error) {
@@ -286,6 +286,8 @@ func (d *guideNoop) Focus(_ context.Context, s Session) (Session, error) {
 func (d *guideNoop) ShowOverlay(_ context.Context, _ Session, c OverlayCommand) (OverlayReceipt, error) {
 	if c.Verb == OverlayHighlight {
 		d.shown.Add(1)
+	} else {
+		d.cleared.Add(1)
 	}
 	return OverlayReceipt{ActionID: c.ActionID, Verb: c.Verb, Rendered: true, ClickThrough: true, FocusPreserved: true}, nil
 }
@@ -343,11 +345,27 @@ func TestMixedProgramInEveryMode(t *testing.T) {
 					t.Fatalf("state=%+v script=%v http=%v", res.State, scriptRan, requested)
 				}
 			case ModeGuide:
-				if res.State.Phase != workflow.Completed || scriptRan || requested || acted != 0 || d.shown.Load() != 2 {
+				if res.State.Phase != workflow.Completed || scriptRan || requested || acted != 0 || d.shown.Load() != 2 || d.cleared.Load() != 1 {
 					t.Fatalf("state=%+v script=%v http=%v acted=%d shown=%d", res.State, scriptRan, requested, acted, d.shown.Load())
 				}
 			}
 		})
+	}
+}
+
+// A guide run that pointed at nothing leaves a host's own overlay alone.
+func TestGuideRunClearsOnlyItsOwnOverlay(t *testing.T) {
+	h := newHostPlane(t)
+	d := &guideNoop{}
+	h.opts.Program = compileV2Program(t, oneStep(h.step("run_command", "read")))
+	h.opts.Mode, h.opts.Desktop = ModeGuide, d
+	h.opts.Session = Session{ID: "s", RunID: "modes", Epoch: 1, Mode: ModeGuide}
+	run, err := StartRun(context.Background(), h.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finish(t, run); d.cleared.Load() != 0 {
+		t.Fatal("a run that drew nothing cleared the overlay")
 	}
 }
 

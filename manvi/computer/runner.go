@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -155,6 +156,8 @@ type RunOptions struct {
 	// reducer they control. Nil means workflow.Reduce.
 	reduce      func(*workflow.Program, workflow.State, workflow.Event, map[string]workflow.Value) (workflow.State, []workflow.Command, error)
 	autoTracker *autoRecoveryTracker
+	// guideDrew is set before the run asks for a guide overlay of its own.
+	guideDrew *atomic.Bool
 }
 type RunResult struct {
 	Initial     workflow.State   `json:"initial"`
@@ -647,6 +650,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 	var reviewedTakeover [32]byte
 	var keeper captureKeeper
 	opts.autoTracker = &autoRecoveryTracker{}
+	opts.guideDrew = &atomic.Bool{}
 	var apply func(workflow.Event) ([]workflow.Command, error)
 	lastClock := time.Now()
 	interventionStart := time.Time{}
@@ -674,7 +678,8 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 		if cancelWork != nil {
 			cancelWork()
 		}
-		if opts.Mode == ModeGuide {
+		// Only what this run drew: the host may be showing an overlay of its own.
+		if opts.guideDrew.Load() {
 			if ov, ok := opts.Desktop.(Overlayer); ok {
 				clearCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 				_, _ = ov.ShowOverlay(clearCtx, session, OverlayCommand{ActionID: "guide:clear", Verb: OverlayClear})
@@ -1754,6 +1759,9 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 			if err != nil {
 				r.err = err
 				return r
+			}
+			if opts.guideDrew != nil {
+				opts.guideDrew.Store(true)
 			}
 			label := guideOverlayLabel(opts, command, a, targetName)
 			if _, err := ov.ShowOverlay(ctx, session, OverlayCommand{ActionID: command.ActionID, Verb: OverlayHighlight, Bounds: &bounds, Label: label}); err != nil {
