@@ -35,16 +35,24 @@ type AttachmentReadiness struct {
 }
 
 // AttachFocusedReady waits for the selected application's window to become
-// available. It retries only explicit not_sent discovery failures with no
-// attached session, for at most 32 attempts started within ten seconds; an
-// attempt in flight when that window closes is allowed to finish, so the whole
-// call returns within 25 seconds. A caller's own cancellation or deadline still
-// interrupts an attempt in flight, which retires the broker, so a caller should
-// not give this call a deadline of its own shorter than that bound. A successful
-// or uncertain attachment is never retried; callers must retire the client on an
-// uncertain error.
+// available, focusing it on attach. It retries only explicit not_sent discovery
+// failures with no attached session, for at most 32 attempts started within ten
+// seconds; an attempt in flight when that window closes is allowed to finish,
+// so the whole call returns within 25 seconds. A caller's own cancellation or
+// deadline still interrupts an attempt in flight, which retires the broker, so
+// a caller should not give this call a deadline of its own shorter than that
+// bound. A successful or uncertain attachment is never retried; callers must
+// retire the client on an uncertain error.
 func (c *Client) AttachFocusedReady(ctx context.Context, runID string, pid uint32, readOnly []Selector) (Session, AttachmentReadiness, error) {
 	return c.AttachReadyWithMode(ctx, runID, pid, readOnly, ModeDrive)
+}
+
+// AttachBackgroundReady waits for the selected application's window to become
+// available and attaches a ModeBackground session without focusing it. Dry-run
+// and guide sessions name their own mode through AttachReadyWithMode, because
+// the broker refuses input for them.
+func (c *Client) AttachBackgroundReady(ctx context.Context, runID string, pid uint32, readOnly []Selector) (Session, AttachmentReadiness, error) {
+	return c.AttachReadyWithMode(ctx, runID, pid, readOnly, ModeBackground)
 }
 
 // AttachReadyWithMode waits for the selected application's window to become

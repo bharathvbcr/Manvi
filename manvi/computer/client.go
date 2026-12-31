@@ -387,28 +387,6 @@ type Selector struct {
 	AncestorName string                 `json:"ancestor_name,omitempty"`
 }
 
-// SessionMode governs how the native broker and runner interact with the target window.
-type SessionMode string
-
-const (
-	ModeDrive      SessionMode = "drive"
-	ModeDryRun     SessionMode = "dry_run"
-	ModeBackground SessionMode = "background"
-	ModeGuide      SessionMode = "guide"
-)
-
-// NormalizeSessionMode validates and normalizes a session mode, defaulting empty to ModeDrive.
-func NormalizeSessionMode(mode SessionMode) (SessionMode, error) {
-	switch mode {
-	case "", ModeDrive:
-		return ModeDrive, nil
-	case ModeDryRun, ModeBackground, ModeGuide:
-		return mode, nil
-	default:
-		return "", fmt.Errorf("unsupported session mode %q", mode)
-	}
-}
-
 // Overlay describes a non-interactive click-through guide highlight rendered over the target window.
 type Overlay struct {
 	Bounds Bounds `json:"bounds"`

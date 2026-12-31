@@ -60,8 +60,9 @@ type Record struct {
 type RunOptions struct {
 	// Assisted permits one read-only Back/Dismiss recovery while paused.
 	Assisted bool
-	// Mode selects the execution mode (drive, dry_run, background, guide).
-	// Empty defaults to ModeDrive.
+	// Mode selects the execution mode (drive, dry_run, background, guide) and must
+	// agree with the attached Session.Mode. Empty adopts the session's mode, or
+	// ModeDrive so existing batch replay callers are unchanged.
 	Mode    SessionMode
 	Program *workflow.Program
 	Inputs  map[string]workflow.Value
@@ -946,6 +947,12 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 				}
 			case "resume", "handback", "refresh", "focus":
 				if control.Kind == "focus" {
+					if !opts.Mode.RequiresForeground() {
+						if err := record(Record{Kind: "control_refused", Epoch: s.Epoch, Reason: fmt.Sprintf("mode %s never focuses the target window", opts.Mode)}); err != nil {
+							executionErr = err
+						}
+						continue
+					}
 					if _, ok := opts.Desktop.(Focuser); !ok {
 						if err := record(Record{Kind: "control_refused", Epoch: s.Epoch, Reason: "desktop does not support focus"}); err != nil {
 							executionErr = err
@@ -973,7 +980,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 				capturedSession := session
 				resume := control.Kind == "resume" || control.Kind == "handback"
 				go func() {
-					if opts.Mode == "" || opts.Mode == ModeDrive {
+					if opts.Mode.RequiresForeground() {
 						if f, ok := opts.Desktop.(Focuser); ok {
 							_, err := f.Focus(workCtx, capturedSession)
 							if err != nil {
@@ -1010,6 +1017,12 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 				actor := "human"
 				if control.Kind == "assisted_action" {
 					actor = "model_recovery"
+				}
+				if err := modeRefusesHumanAction(opts.Mode, session, control.Action.Kind); err != nil {
+					if err := record(Record{Kind: "control_refused", Epoch: s.Epoch, Actor: actor, Reason: err.Error()}); err != nil {
+						executionErr = err
+					}
+					continue
 				}
 				var recoverySelector Selector
 				review, reviewErr := reviewHumanAction(control, r.Observation(), reviewedTakeover)
@@ -1371,12 +1384,7 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 		if actionIsSensitive(opts, command, targetNode) {
 			a.Sensitive = true
 		}
-		if opts.Mode == ModeGuide {
-			ov, ok := opts.Desktop.(Overlayer)
-			if !ok {
-				r.err = errors.New("desktop does not support guide overlays")
-				return r
-			}
+		if ov, ok := opts.Desktop.(Overlayer); ok && opts.Mode == ModeGuide {
 			bounds, targetName, err := resolveGuideTarget(ctx, opts, session, command, a, r.observation, kept)
 			if err != nil {
 				r.err = err
@@ -1397,8 +1405,26 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 			r.event = workflow.Event{Kind: "receipt", ActionID: command.ActionID, Delivery: receipt.Delivery}
 			return r
 		}
+		if !modeDispatches(opts.Mode, session) {
+			reason := fmt.Sprintf("mode %s planned %s without OS input", opts.Mode, a.Kind)
+			code := string(opts.Mode) + "_no_input"
+			if err := opts.OnRecord(Record{Kind: "planned_action", Stage: string(opts.Mode), StepKind: command.Step.Kind, ActionID: command.ActionID, Actor: "planner", Epoch: session.Epoch, Reason: reason}); err != nil {
+				r.err = err
+				return r
+			}
+			r.receipt = &Receipt{ActionID: a.ActionID, Delivery: "not_sent"}
+			r.err = &BrokerError{Code: code, Delivery: "not_sent", Message: reason}
+			r.event = workflow.Event{Kind: "receipt", ActionID: command.ActionID, Delivery: "not_sent", FailureCode: code, Reason: reason}
+			return r
+		}
+		if err := modeRefusesKind(opts.Mode, session, a.Kind); err != nil {
+			r.receipt = &Receipt{ActionID: a.ActionID, Delivery: "not_sent"}
+			r.err = err
+			r.event = workflow.Event{Kind: "receipt", ActionID: command.ActionID, Delivery: "not_sent", FailureCode: err.Code, Reason: err.Message}
+			return r
+		}
 		if a.Effect == "change" {
-			if opts.Mode == "" || opts.Mode == ModeDrive {
+			if opts.Mode.RequiresForeground() {
 				f, ok := opts.Desktop.(Focuser)
 				if !ok {
 					r.err = errors.New("desktop cannot focus for approval revalidation")
@@ -1475,7 +1501,7 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 		r.event = workflow.Event{Kind: "receipt", ActionID: command.ActionID, Delivery: receipt.Delivery, Timings: eventTimingsFromReceipt(&receipt)}
 		return r
 	}
-	if command.Refocus && (opts.Mode == "" || opts.Mode == ModeDrive) {
+	if command.Refocus && opts.Mode.RequiresForeground() {
 		f, ok := opts.Desktop.(Focuser)
 		if !ok {
 			r.err = errors.New("desktop cannot focus for pre-dispatch recovery")
