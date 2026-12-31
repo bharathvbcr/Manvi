@@ -1950,7 +1950,8 @@ test("the local GPU job refuses a runtime it does not have instead of skipping e
       writeFileSync(output, "");
       const r = spawnSync("bash", ["-e", "-c", script], {
         encoding: "utf8",
-        env: { PATH: process.env.PATH, GITHUB_OUTPUT: output, EVENT_NAME: event, INPUT_RUNTIME: runtime, MATRIX_RUNTIME: leg },
+        // An empty HOME: bash run from node reads ~/.bashrc, and without HOME it finds the account's own.
+        env: { PATH: process.env.PATH, HOME: tmp, GITHUB_OUTPUT: output, EVENT_NAME: event, INPUT_RUNTIME: runtime, MATRIX_RUNTIME: leg },
       });
       return { status: r.status, err: r.stderr, output: readFileSync(output, "utf8").trim() };
     };
