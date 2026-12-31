@@ -1512,7 +1512,10 @@ fn completed(
                     adopt_previous_pixels(session, &mut observation)?;
                 }
                 let payload: ObservePayload = decode_or_default(request.payload.clone())?;
-                if let Some(delta) = &mut session.delta_state {
+                // A request without pixels names no base and changes no frame.
+                if payload.mode.is_bracketed()
+                    && let Some(delta) = &mut session.delta_state
+                {
                     delta.expect_baseline(payload.delta_base.as_deref());
                 }
                 *counter += 1;
@@ -2804,6 +2807,36 @@ mod tests {
         assert!(wire.changed_rect.is_none() && wire.verified_t.is_none());
         let wire = delta.encode_observation(&obs, 1_300).unwrap();
         assert!(wire.pixels().is_some());
+    }
+
+    #[test]
+    fn a_semantic_observation_leaves_the_delta_baseline_alone() {
+        let mut rig = Rig::new("delta-baseline");
+        let session = rig.attach();
+        let mut obs = Observation {
+            observation_id: "held".into(),
+            screenshot: Some(desktop_core::Screenshot {
+                mime_type: "image/png".into(),
+                base64: test_png_base64(16, 16, [9, 9, 9], None),
+                width: 16,
+                height: 16,
+                delta_rect: None,
+            }),
+            ..Observation::default()
+        };
+        let mut delta = RegionDelta::new();
+        delta.encode_observation(&obs, 1_000).unwrap();
+        let state = rig.sessions.get_mut(&session).unwrap();
+        state.screen_delta = true;
+        state.delta_state = Some(delta);
+        // Clients name no base when they ask for no pixels.
+        rig.observe(&session, json!({"mode": "semantic"}));
+        let state = rig.sessions.get_mut(&session).unwrap();
+        let delta = state.delta_state.as_mut().unwrap();
+        delta.expect_baseline(Some("held"));
+        obs.observation_id = "next".into();
+        let wire = delta.encode_observation(&obs, 1_100).unwrap();
+        assert!(wire.pixels().is_none(), "the client still holds this frame");
     }
 
     #[cfg(unix)]
