@@ -107,7 +107,7 @@ func EffectivePolicy(program *workflow.Program, policy PrivacyPolicy, inputs map
 		policy.SensitiveTargets = append(policy.SensitiveTargets, sensitiveInputTargets(capability)...)
 		for _, parameter := range capability.Parameters {
 			if v, ok := inputs[parameter.Name]; parameter.Sensitive && ok {
-				policy.Watched = append(policy.Watched, v.Display())
+				policy.Watched = append(policy.Watched, v.Secrets()...)
 			}
 		}
 	}

@@ -1,6 +1,7 @@
 package computer
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -284,7 +285,15 @@ func runHTTPRequestStep(ctx context.Context, policy *OffDesktopPolicy, step work
 		if err != nil {
 			return workflow.Value{}, "", false, err
 		}
-		bodyReader = strings.NewReader(v.Display())
+		if v.Type == "file" {
+			content, _, err := v.File.DecodeBytes()
+			if err != nil {
+				return workflow.Value{}, "", false, err
+			}
+			bodyReader = bytes.NewReader(content)
+		} else {
+			bodyReader = strings.NewReader(v.Display())
+		}
 	}
 	timeout := stepTimeout(spec.TimeoutMillis, policy)
 	stepCtx, cancel := context.WithTimeout(ctx, timeout)

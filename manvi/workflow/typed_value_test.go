@@ -144,3 +144,71 @@ func TestFileAttachmentValueValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestStructuredValueStaysEqualWhenReadBack(t *testing.T) {
+	var v, again Value
+	if err := json.Unmarshal([]byte(`{"type":"object","json":{ "a": "<b> & c" }}`), &v); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &again); err != nil {
+		t.Fatal(err)
+	}
+	if v != again {
+		t.Fatalf("%q read back as %q", v.JSON, again.JSON)
+	}
+}
+
+func TestStructuredParameters(t *testing.T) {
+	pdf := base64.StdEncoding.EncodeToString([]byte("%PDF-1.7 0123456789"))
+	file := Value{Type: "file", File: FileAttachment{Filename: "cv.pdf", MIMEType: "application/pdf", Data: pdf}}
+	send := Step{ID: "send", Kind: "http_request", Effect: "change", HTTP: &HTTPRequestSpec{Method: "POST", URL: "https://a.test", Body: &Ref{Source: "input", Key: "p"}}}
+	typeIt := Step{ID: "type", Kind: "type_text", Effect: "read", Target: "t", Input: Ref{Source: "input", Key: "p"}}
+	check := Step{ID: "check", Kind: "assert", Effect: "read", Target: "t", Predicate: Predicate{Op: "exists"}}
+	compile := func(version int, p Parameter, steps ...Step) (*Program, error) {
+		raw, err := json.Marshal(Capability{
+			SchemaVersion: version, ID: "x", Revision: "1", Application: "app", Parameters: []Parameter{p},
+			Targets: map[string]Selector{"t": {Role: "text_field", Name: "CV"}}, Steps: steps, Limits: DefaultLimits(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return Compile(raw)
+	}
+	param := Parameter{Name: "p", Type: "file", MIMEType: "application/pdf", MaxBytes: 19}
+	p, err := compile(2, param, send)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.ValidateInputs(map[string]Value{"p": file}); err != nil {
+		t.Error(err)
+	}
+	param.MaxBytes = 18
+	if p, err = compile(2, param, send); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.ValidateInputs(map[string]Value{"p": file}); err == nil {
+		t.Error("a file over max_bytes was accepted")
+	}
+	object := Parameter{Name: "p", Type: "object"}
+	if _, err := compile(1, object, check); err == nil {
+		t.Error("schema_version 1 took an object parameter")
+	}
+	if _, err := compile(2, object, typeIt, check); err == nil {
+		t.Error("an object was accepted as text to type")
+	}
+	if _, err := compile(2, Parameter{Name: "p", Type: "string", MaxBytes: 5}, check); err == nil {
+		t.Error("max_bytes was accepted where nothing reads it")
+	}
+}
+
+func TestSecretsOfAStructuredValue(t *testing.T) {
+	got := Value{Type: "object", JSON: `{"name":"Ada Lovelace","ids":[12345,7],"state":"CA"}`}.Secrets()
+	joined := strings.Join(got[1:], "|")
+	if !strings.Contains(joined, "Ada Lovelace") || !strings.Contains(joined, "12345") || strings.Contains(joined, "CA") {
+		t.Errorf("secrets = %q", got)
+	}
+}

@@ -62,7 +62,7 @@ func validateStepFlow(steps []Step, positions map[string]int, params map[string]
 				}
 			}
 		}
-		refType := func(r Ref) (string, error) {
+		anyType := func(r Ref) (string, error) {
 			switch r.Source {
 			case "input":
 				return params[r.Key].Type, nil
@@ -77,6 +77,14 @@ func validateStepFlow(steps []Step, positions map[string]int, params map[string]
 			default:
 				return "", errors.New("invalid reference source")
 			}
+		}
+		// Only a request body can carry an object, an array or a file.
+		refType := func(r Ref) (string, error) {
+			typ, err := anyType(r)
+			if err == nil && structuredType(typ) {
+				return "", fmt.Errorf("step %s cannot use a value of type %s here", s.ID, typ)
+			}
+			return typ, err
 		}
 		switch s.Kind {
 		case "set_value", "type_text", "scroll":
@@ -110,7 +118,7 @@ func validateStepFlow(steps []Step, positions map[string]int, params map[string]
 					}
 				}
 				if s.HTTP.Body != nil {
-					if _, err := refType(*s.HTTP.Body); err != nil {
+					if _, err := anyType(*s.HTTP.Body); err != nil {
 						return err
 					}
 				}

@@ -43,7 +43,7 @@ func (j JSONData) MarshalJSON() ([]byte, error) {
 	return json.Marshal(string(j))
 }
 
-// UnmarshalJSON validates and compacts a raw JSON object or array value.
+// UnmarshalJSON validates and brings to one form a raw JSON object or array value.
 func (j *JSONData) UnmarshalJSON(raw []byte) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -57,7 +57,10 @@ func (j *JSONData) UnmarshalJSON(raw []byte) error {
 	if err := json.Compact(&compact, trimmed); err != nil {
 		return errors.New("invalid structured JSON value")
 	}
-	*j = JSONData(compact.String())
+	// Marshaling escapes these characters, so a value read back stays equal.
+	var canonical bytes.Buffer
+	json.HTMLEscape(&canonical, compact.Bytes())
+	*j = JSONData(canonical.String())
 	return nil
 }
 
@@ -211,6 +214,61 @@ func (v Value) Validate() error {
 	return nil
 }
 
+// structuredType reports whether typ has no single text that a control or an
+// argument could take.
+func structuredType(typ string) bool { return typ == "object" || typ == "array" || typ == "file" }
+
+// size is what Parameter.MaxBytes limits.
+func (v Value) size() int64 {
+	switch v.Type {
+	case "file":
+		if v.File.Data != "" {
+			return int64(base64.StdEncoding.DecodedLen(len(v.File.Data)) - strings.Count(v.File.Data, "="))
+		}
+		return v.File.Size
+	case "object", "array":
+		return int64(len(v.JSON))
+	}
+	return 0
+}
+
+// Secrets lists the texts that disclose v if it is sensitive: what it displays
+// as and, for a structured value, each text in it and each number of 4 digits or
+// more. Shorter ones occur everywhere and would hide a whole screen.
+func (v Value) Secrets() []string {
+	out := []string{v.Display()}
+	var walk func(any)
+	walk = func(node any) {
+		switch n := node.(type) {
+		case string:
+			if len(strings.TrimSpace(n)) >= 3 {
+				out = append(out, n)
+			}
+		case json.Number:
+			if len(n) >= 4 {
+				out = append(out, n.String())
+			}
+		case []any:
+			for _, item := range n {
+				walk(item)
+			}
+		case map[string]any:
+			for _, item := range n {
+				walk(item)
+			}
+		}
+	}
+	if v.JSON != "" {
+		var tree any
+		dec := json.NewDecoder(strings.NewReader(string(v.JSON)))
+		dec.UseNumber()
+		if dec.Decode(&tree) == nil {
+			walk(tree)
+		}
+	}
+	return out
+}
+
 func (v Value) Display() string {
 	switch v.Type {
 	case "string":
@@ -238,6 +296,31 @@ type Parameter struct {
 	MIMEType  string `json:"mime_type,omitempty"`
 	MaxBytes  int64  `json:"max_bytes,omitempty"`
 }
+
+// validate checks the declaration. The structured types came with version 2.
+func (p Parameter) validate(schemaVersion int) error {
+	limit := int64(0)
+	switch p.Type {
+	case "string", "integer", "boolean", "money":
+	case "object", "array":
+		limit = MaxStructuredJSONBytes
+	case "file":
+		limit = MaxFileAttachmentBytes
+	default:
+		return errors.New("unsupported parameter type")
+	}
+	if limit > 0 && schemaVersion < SchemaVersionV2 {
+		return fmt.Errorf("parameter %s of type %s requires schema_version 2", p.Name, p.Type)
+	}
+	if p.MIMEType != "" && (p.Type != "file" || !AllowedFileMIMEType(p.MIMEType)) {
+		return fmt.Errorf("parameter %s has an unsupported mime_type", p.Name)
+	}
+	if p.MaxBytes < 0 || p.MaxBytes > limit {
+		return fmt.Errorf("parameter %s max_bytes must be 0..%d", p.Name, limit)
+	}
+	return nil
+}
+
 type Ref struct {
 	Source  string `json:"source"`
 	Key     string `json:"key,omitempty"`
@@ -801,8 +884,8 @@ func Compile(raw []byte) (*Program, error) {
 		if !namePattern.MatchString(v.Name) || params[v.Name].Name != "" {
 			return nil, errors.New("invalid or duplicate parameter")
 		}
-		if v.Type != "string" && v.Type != "integer" && v.Type != "boolean" && v.Type != "money" {
-			return nil, errors.New("unsupported parameter type")
+		if err := v.validate(c.SchemaVersion); err != nil {
+			return nil, err
 		}
 		params[v.Name] = v
 	}
@@ -1452,6 +1535,12 @@ func (p *Program) ValidateInputs(inputs map[string]Value) error {
 		}
 		if err := v.Validate(); err != nil {
 			return fmt.Errorf("parameter %s: %w", parameter.Name, err)
+		}
+		if parameter.MIMEType != "" && v.File.MIMEType != parameter.MIMEType {
+			return fmt.Errorf("parameter %s must be of type %s", parameter.Name, parameter.MIMEType)
+		}
+		if size := v.size(); parameter.MaxBytes > 0 && size > parameter.MaxBytes {
+			return fmt.Errorf("parameter %s has %d bytes, more than %d", parameter.Name, size, parameter.MaxBytes)
 		}
 	}
 	return nil

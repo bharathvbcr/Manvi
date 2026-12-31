@@ -179,6 +179,12 @@ later steps need then ends the run. These programs are not in the native
 sandbox: that is the broker's `run_command`, `run_script` and
 `eval_browser_script` actions.
 
+Version 2 also adds the parameter types `object` and `array` (JSON, at most
+256 KiB) and `file` (a PDF of at most 512 KiB, with its size and SHA-256). A
+declaration can narrow them with `max_bytes`, and a file with `mime_type`. Only
+an `http_request` body can carry one, a file as its bytes. When one is
+sensitive, each text in it is masked, not only the whole.
+
 A version 2 capability can also name `tiers` (`off_desktop`, `ui`, `hybrid`),
 each a full list of steps for the same outcome. `Program.SelectTier` returns the
 program for one, with the digest of the whole artifact. A program without
