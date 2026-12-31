@@ -198,6 +198,12 @@ jobs:
             echo "Refusing unsupported trigger event: $EVENT_NAME" >&2
             exit 1
           fi
+          # A caller's `runtime` is a free string. One no leg has would skip all
+          # three and leave the calling gate green with no episode run.
+          case "$INPUT_RUNTIME" in
+            all | ollama | vllm | lm-studio) ;;
+            *) echo "Unknown runtime: $INPUT_RUNTIME (expected all, ollama, vllm or lm-studio)" >&2; exit 1 ;;
+          esac
           if [[ ( "$EVENT_NAME" == "workflow_dispatch" || "$EVENT_NAME" == "workflow_call" ) && "$INPUT_RUNTIME" != "all" && "$INPUT_RUNTIME" != "$MATRIX_RUNTIME" ]]; then
             echo "run=false" >> "$GITHUB_OUTPUT"
           else
