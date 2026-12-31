@@ -773,3 +773,246 @@ func TestCompiledSchemaNormalizeNullableEdgeCases(t *testing.T) {
 		t.Errorf("req_box.count = %#v, want 5", box["count"])
 	}
 }
+
+func TestCompiledSchemaValidateDependentRequired(t *testing.T) {
+	t.Run("missing dependent field fails and formats reason", func(t *testing.T) {
+		cs, err := CompileInputSchema("pay", json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"credit_card": {"type": "string"},
+				"billing_address": {"type": "string"}
+			},
+			"dependentRequired": {
+				"credit_card": ["billing_address"]
+			}
+		}`))
+		if err != nil {
+			t.Fatalf("CompileInputSchema failed: %v", err)
+		}
+
+		val, err := DecodeStrictArguments(json.RawMessage(`{"credit_card": "4111"}`))
+		if err != nil {
+			t.Fatalf("DecodeStrictArguments failed: %v", err)
+		}
+		err = cs.Validate(val)
+		if err == nil {
+			t.Fatalf("expected validation error for missing dependentRequired field, got nil")
+		}
+		reasons := FormatValidationReasons(cs, err)
+		want := `property "credit_card" requires field "billing_address"`
+		if reasons != want {
+			t.Errorf("FormatValidationReasons = %q, want %q", reasons, want)
+		}
+	})
+
+	t.Run("satisfied dependent fields pass", func(t *testing.T) {
+		cs, err := CompileInputSchema("pay", json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"credit_card": {"type": "string"},
+				"billing_address": {"type": "string"}
+			},
+			"dependentRequired": {
+				"credit_card": ["billing_address"]
+			}
+		}`))
+		if err != nil {
+			t.Fatalf("CompileInputSchema failed: %v", err)
+		}
+
+		val, err := DecodeStrictArguments(json.RawMessage(`{"credit_card": "4111", "billing_address": "123 Main St"}`))
+		if err != nil {
+			t.Fatalf("DecodeStrictArguments failed: %v", err)
+		}
+		if err := cs.Validate(val); err != nil {
+			t.Errorf("expected nil error when dependentRequired is satisfied, got %v", err)
+		}
+	})
+
+	t.Run("absent trigger key passes", func(t *testing.T) {
+		cs, err := CompileInputSchema("pay", json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"credit_card": {"type": "string"},
+				"billing_address": {"type": "string"}
+			},
+			"dependentRequired": {
+				"credit_card": ["billing_address"]
+			}
+		}`))
+		if err != nil {
+			t.Fatalf("CompileInputSchema failed: %v", err)
+		}
+
+		val, err := DecodeStrictArguments(json.RawMessage(`{}`))
+		if err != nil {
+			t.Fatalf("DecodeStrictArguments failed: %v", err)
+		}
+		if err := cs.Validate(val); err != nil {
+			t.Errorf("expected nil error when trigger key is absent, got %v", err)
+		}
+	})
+
+	t.Run("null-valued trigger key after Normalize still triggers dependentRequired", func(t *testing.T) {
+		cs, err := CompileInputSchema("pay", json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"credit_card": {"type": ["string", "null"]},
+				"billing_address": {"type": "string"}
+			},
+			"dependentRequired": {
+				"credit_card": ["billing_address"]
+			}
+		}`))
+		if err != nil {
+			t.Fatalf("CompileInputSchema failed: %v", err)
+		}
+
+		val, err := DecodeStrictArguments(json.RawMessage(`{"credit_card": null}`))
+		if err != nil {
+			t.Fatalf("DecodeStrictArguments failed: %v", err)
+		}
+		norm, changed := cs.Normalize(val)
+		if changed {
+			t.Errorf("expected changed=false, got true")
+		}
+		err = cs.Validate(norm)
+		if err == nil {
+			t.Fatalf("expected validation error for null-valued trigger key, got nil")
+		}
+		reasons := FormatValidationReasons(cs, err)
+		want := `property "credit_card" requires field "billing_address"`
+		if reasons != want {
+			t.Errorf("FormatValidationReasons = %q, want %q", reasons, want)
+		}
+	})
+
+	t.Run("nested object path included in formatted error", func(t *testing.T) {
+		cs, err := CompileInputSchema("checkout", json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"payment": {
+					"type": "object",
+					"properties": {
+						"credit_card": {"type": "string"},
+						"billing_address": {"type": "string"},
+						"cvv": {"type": "string"}
+					},
+					"dependentRequired": {
+						"credit_card": ["cvv", "billing_address", "cvv"]
+					}
+				}
+			}
+		}`))
+		if err != nil {
+			t.Fatalf("CompileInputSchema failed: %v", err)
+		}
+
+		val, err := DecodeStrictArguments(json.RawMessage(`{"payment": {"credit_card": "4111"}}`))
+		if err != nil {
+			t.Fatalf("DecodeStrictArguments failed: %v", err)
+		}
+		err = cs.Validate(val)
+		if err == nil {
+			t.Fatalf("expected validation error for nested dependentRequired, got nil")
+		}
+		reasons := FormatValidationReasons(cs, err)
+		want := `payment: property "credit_card" requires fields "billing_address", "cvv"`
+		if reasons != want {
+			t.Errorf("FormatValidationReasons = %q, want %q", reasons, want)
+		}
+	})
+
+	t.Run("allOf composition enforces dependentRequired", func(t *testing.T) {
+		cs, err := CompileInputSchema("composed", json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"a": {"type": "string"},
+				"b": {"type": "string"}
+			},
+			"allOf": [
+				{"dependentRequired": {"a": ["b"]}}
+			]
+		}`))
+		if err != nil {
+			t.Fatalf("CompileInputSchema failed: %v", err)
+		}
+
+		val, err := DecodeStrictArguments(json.RawMessage(`{"a": "x"}`))
+		if err != nil {
+			t.Fatalf("DecodeStrictArguments failed: %v", err)
+		}
+		err = cs.Validate(val)
+		if err == nil {
+			t.Fatalf("expected validation error for allOf dependentRequired, got nil")
+		}
+		reasons := FormatValidationReasons(cs, err)
+		if !strings.Contains(reasons, `property "a" requires field "b"`) {
+			t.Errorf("FormatValidationReasons = %q, want mention of property \"a\" requires field \"b\"", reasons)
+		}
+
+		okVal, err := DecodeStrictArguments(json.RawMessage(`{"a": "x", "b": "y"}`))
+		if err != nil {
+			t.Fatalf("DecodeStrictArguments failed: %v", err)
+		}
+		if err := cs.Validate(okVal); err != nil {
+			t.Errorf("expected nil error when allOf dependentRequired is satisfied, got %v", err)
+		}
+	})
+
+	t.Run("multiple triggers are reported in sorted trigger order", func(t *testing.T) {
+		cs, err := CompileInputSchema("multi", json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"zeta": {"type": "string"},
+				"alpha": {"type": "string"},
+				"dep_z": {"type": "string"},
+				"dep_a": {"type": "string"}
+			},
+			"dependentRequired": {
+				"zeta": ["dep_z"],
+				"alpha": ["dep_a"]
+			}
+		}`))
+		if err != nil {
+			t.Fatalf("CompileInputSchema failed: %v", err)
+		}
+
+		val, err := DecodeStrictArguments(json.RawMessage(`{"zeta": "1", "alpha": "2"}`))
+		if err != nil {
+			t.Fatalf("DecodeStrictArguments failed: %v", err)
+		}
+		err = cs.Validate(val)
+		if err == nil {
+			t.Fatalf("expected validation error for multiple dependentRequired triggers, got nil")
+		}
+		reasons := FormatValidationReasons(cs, err)
+		want := `property "alpha" requires field "dep_a"; property "zeta" requires field "dep_z"`
+		if reasons != want {
+			t.Errorf("FormatValidationReasons = %q, want %q", reasons, want)
+		}
+	})
+
+	t.Run("empty dependency array passes", func(t *testing.T) {
+		cs, err := CompileInputSchema("empty_dep", json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"a": {"type": "string"}
+			},
+			"dependentRequired": {
+				"a": []
+			}
+		}`))
+		if err != nil {
+			t.Fatalf("CompileInputSchema failed: %v", err)
+		}
+
+		val, err := DecodeStrictArguments(json.RawMessage(`{"a": "ok"}`))
+		if err != nil {
+			t.Fatalf("DecodeStrictArguments failed: %v", err)
+		}
+		if err := cs.Validate(val); err != nil {
+			t.Errorf("expected nil error for empty dependency array, got %v", err)
+		}
+	})
+}

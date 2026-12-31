@@ -403,6 +403,7 @@ under **Unreleased** in the same commit as the code.
 - [waylode, jarvis, cli] Fixed the Windows desktop broker: it compiles again with the current `windows` crate, and an element with no child or no next sibling is no longer treated as a failure while reading an accessibility tree. (#935)
 - [cli, serve] A web fetch whose time limit has passed now fails, instead of sometimes returning an empty page as if the server had sent it.
 - [cli, serve] OpenAI-compatible reasoning tag filtering now defers ambiguous stray closing-tag seam checks across SSE chunk boundaries so a `</think>` or `</thought>` at the end of a chunk cannot splice adjacent chunks into a synthetic `<tool_call>`, `<think>`, or `<thought>` marker, while still dropping deferred closing tags cleanly at EOF.
+- [cli, serve] Local JSON Schema validation (`schemaval`) now enforces `dependentRequired` during object validation and formats missing dependent fields in validation errors for both native and MCP tools.
 - [waylode, cli, serve] The Linux desktop broker (`native/`) moves to `zbus` 5.19.2 and `zvariant` 5.15.2, which fix RUSTSEC-2026-0724, RUSTSEC-2026-0740 and RUSTSEC-2026-0741: a D-Bus message from another program on the same machine could cut the broker off from D-Bus or use up its memory. `cargo audit` has no exceptions any more.
 
 ---
