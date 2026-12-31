@@ -3,6 +3,7 @@ package computer
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"image/color"
 	"slices"
 	"strings"
@@ -53,7 +54,7 @@ func TestObserveNamesTheFrameItCanPatch(t *testing.T) {
 			return response{OK: true, Result: json.RawMessage(`{"action_id":"a1","delivery":"sent"}`)}
 		}
 		payloads = append(payloads, string(req.Payload))
-		raw, _ := json.Marshal(Observation{ID: "obs-" + string(rune('0'+len(payloads))), Epoch: 1, Surface: OSWindowSurface(win), Complete: true,
+		raw, _ := json.Marshal(Observation{ID: fmt.Sprintf("obs-%d", len(payloads)), Epoch: 1, Surface: OSWindowSurface(win), Complete: true,
 			Screenshot: &Screenshot{MIMEType: "image/png", Base64: frame, Width: 8, Height: 8}})
 		return response{OK: true, Result: raw}
 	})

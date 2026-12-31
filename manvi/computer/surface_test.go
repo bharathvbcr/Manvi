@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -16,8 +17,8 @@ func TestSanitizeSurfaceParityAndFailClosed(t *testing.T) {
 	domSurface.URL = "https://bank.example/pay?acct=synthetic-secret-42"
 	scriptSurface := ScriptContextSurface("node", "ctx-ledger-1", "Run synthetic-secret-42")
 
-	secretVal := "synthetic-secret-42"
-	secretID := "acct-synthetic-secret-42"
+	privateVal := "synthetic-secret-42"
+	privateID := "acct-synthetic-secret-42"
 
 	domObs := Observation{
 		ID:       "obs-dom-1",
@@ -29,8 +30,8 @@ func TestSanitizeSurfaceParityAndFailClosed(t *testing.T) {
 				ID:         "n0",
 				Role:       "text_field",
 				Name:       "Member ID",
-				Value:      &secretVal,
-				Identifier: &secretID,
+				Value:      &privateVal,
+				Identifier: &privateID,
 				Enabled:    true,
 				Editable:   true,
 				Actions:    []string{"set_value"},
@@ -50,7 +51,7 @@ func TestSanitizeSurfaceParityAndFailClosed(t *testing.T) {
 				ID:       "n0",
 				Role:     "command",
 				Name:     "Ledger step synthetic-secret-42",
-				Value:    &secretVal,
+				Value:    &privateVal,
 				Enabled:  true,
 				Editable: false,
 				Actions:  []string{"press"},
@@ -63,7 +64,7 @@ func TestSanitizeSurfaceParityAndFailClosed(t *testing.T) {
 	// 1. Approved dom_frame without screenshot succeeds and scrubs all sensitive fields.
 	domPolicy := PrivacyPolicy{
 		Surface:          &domSurface,
-		Watched:          []string{secretVal},
+		Watched:          []string{privateVal},
 		SensitiveTargets: []Selector{{Name: "Member ID"}},
 	}
 	safeDOM, digestsDOM, err := sanitizeFrame(domObs, domPolicy, true)
@@ -80,7 +81,7 @@ func TestSanitizeSurfaceParityAndFailClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(encodedDOM), secretVal) {
+	if strings.Contains(string(encodedDOM), privateVal) {
 		t.Fatalf("sensitive value leaked in sanitized dom_frame observation: %s", encodedDOM)
 	}
 	if safeDOM.Nodes[0].Value == nil || *safeDOM.Nodes[0].Value != redactedText {
@@ -90,7 +91,7 @@ func TestSanitizeSurfaceParityAndFailClosed(t *testing.T) {
 	// 2. Approved script_context without screenshot succeeds and scrubs title, node text, and script_key.
 	scriptPolicy := PrivacyPolicy{
 		Surface: &scriptSurface,
-		Watched: []string{secretVal},
+		Watched: []string{privateVal},
 	}
 	safeScript, digestsScript, err := sanitizeFrame(scriptObs, scriptPolicy, true)
 	if err != nil {
@@ -106,7 +107,7 @@ func TestSanitizeSurfaceParityAndFailClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(encodedScript), secretVal) {
+	if strings.Contains(string(encodedScript), privateVal) {
 		t.Fatalf("sensitive value leaked in sanitized script_context observation: %s", encodedScript)
 	}
 
@@ -192,7 +193,7 @@ func (w *headlessSurfaceWorker) Observe(_ context.Context, s Session) (Observati
 	defer w.mu.Unlock()
 	w.obsSeq++
 	o := ownedObservation(w.observation)
-	o.ID = "headless-obs-" + string(rune('0'+w.obsSeq))
+	o.ID = fmt.Sprintf("headless-obs-%d", w.obsSeq)
 	o.Epoch = s.Epoch
 	return o, nil
 }
