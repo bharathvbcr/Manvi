@@ -366,7 +366,13 @@ func (r *Run) Send(ctx context.Context, control Control) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-r.done:
-		return ErrRunEnded
+		// The control may be what ended the run: its answer is sent first.
+		select {
+		case err := <-reply:
+			return err
+		default:
+			return ErrRunEnded
+		}
 	}
 }
 func (r *Run) Snapshot() workflow.State {
