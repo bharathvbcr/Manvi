@@ -6,9 +6,9 @@ use block2::RcBlock;
 use desktop_core::{
     Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError, InputStamp,
     MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, NodeHandle, Observation, Receipt,
-    ResolvedTarget, Result, Screenshot, SettlePolicy, Surface, TreeRead, VisualAnchor, VisualMatch,
-    Window, WorkerRequest, err, now_ms, observe_bracketed, revalidate_visual, same_target,
-    settle_attach, validate_state,
+    ReceiptTimings, ResolvedTarget, Result, Screenshot, SettlePolicy, Surface, TreeRead,
+    VisualAnchor, VisualMatch, Window, WorkerRequest, elapsed_ms, err, now_ms, observe_bracketed,
+    revalidate_visual, same_target, settle_attach, validate_state,
 };
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
 use objc2::{AnyThread, MainThreadMarker};
@@ -24,7 +24,11 @@ use objc2_screen_capture_kit::{
     SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
 };
 use serde_json::{Value, json};
-use std::{ptr::NonNull, sync::mpsc, time::Duration};
+use std::{
+    ptr::NonNull,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 fn attr(element: &AXUIElement, name: &str) -> Result<Option<CFRetained<CFType>>> {
     let mut raw = std::ptr::null();
@@ -766,6 +770,7 @@ fn visual_act(
     })
     .map_err(|e| DesktopError::new("input_unavailable", e.to_string()))?;
     let dispatched_at_ms = now_ms();
+    let dispatch_started = Instant::now();
     input_guard::check(expected_input)?;
     input
         .move_mouse(x as i32, y as i32, Coordinate::Abs)
@@ -800,6 +805,10 @@ fn visual_act(
         // Coordinate-addressed clicks refuse every counter change, motion
         // included, so a receipt from this path never reports motion.
         pointer_motion: false,
+        timings: Some(ReceiptTimings {
+            worker_spawn_ms: None,
+            dispatch_ms: Some(elapsed_ms(dispatch_started)),
+        }),
     })
 }
 
@@ -864,6 +873,7 @@ fn act(
         ));
     }
     let dispatch = now_ms();
+    let dispatch_started = Instant::now();
     match action.kind {
         ActionKind::Press => {
             pointer_motion |= input_guard::check_semantic(expected_input)?
@@ -1005,6 +1015,10 @@ fn act(
         dispatched_at_ms: dispatch,
         verified: false,
         pointer_motion,
+        timings: Some(ReceiptTimings {
+            worker_spawn_ms: None,
+            dispatch_ms: Some(elapsed_ms(dispatch_started)),
+        }),
     })
 }
 
@@ -1106,6 +1120,7 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                 changed_rect: None,
                 verified_t: None,
                 heartbeat: false,
+                timings: Some(bracketed.timings),
             };
             serde_json::to_value(observation)
                 .map_err(|e| DesktopError::new("serialization", e.to_string()))

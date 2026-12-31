@@ -39,10 +39,12 @@ func ownedRecord(r Record) Record {
 	if r.Event != nil {
 		e := *r.Event
 		e.Observation = e.Observation.Clone()
+		e.Timings = e.Timings.Clone()
 		r.Event = &e
 	}
 	if r.Receipt != nil {
 		receipt := *r.Receipt
+		receipt.Timings = receipt.Timings.Clone()
 		r.Receipt = &receipt
 	}
 	return r

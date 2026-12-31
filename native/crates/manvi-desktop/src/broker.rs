@@ -5,9 +5,9 @@ use crate::region_delta::{CAPABILITY_SCREEN_DELTA, RegionDelta};
 use desktop_core::err as error;
 use desktop_core::{
     Action, Attach, Delivery, DesktopError, Effect, InputStamp, MAX_REQUEST_BYTES,
-    MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, Observation, Request, ResolvedTarget, Response,
-    Result, Selector, Surface, VisualAnchor, VisualMatch, Window, WorkerRequest, now_ms, resolve,
-    resolve_visual, state_fingerprint,
+    MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, Observation, Receipt, Request, ResolvedTarget,
+    Response, Result, Selector, Surface, VisualAnchor, VisualMatch, Window, WorkerRequest,
+    elapsed_ms, now_ms, resolve, resolve_visual, state_fingerprint,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -44,6 +44,7 @@ struct Pending {
     child: SupervisedChild,
     request: Request,
     started: Instant,
+    worker_spawn_ms: u64,
     action_binding: Option<String>,
 }
 enum Event {
@@ -219,11 +220,13 @@ fn start(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     inherit_lease(&mut command, lease);
+    let spawn_started = Instant::now();
     let mut child = SupervisedChild::new(
         command
             .spawn()
             .map_err(|e| DesktopError::new("helper_start", e.to_string()))?,
     )?;
+    let worker_spawn_ms = elapsed_ms(spawn_started);
     let mut bytes = serde_json::to_vec(&worker)
         .map_err(|e| DesktopError::new("serialization", e.to_string()))?;
     bytes.push(b'\n');
@@ -275,6 +278,7 @@ fn start(
         child,
         request,
         started: Instant::now(),
+        worker_spawn_ms,
         action_binding: binding,
     })
 }
@@ -983,9 +987,22 @@ fn completed(
                 *counter += 1;
                 observation.observation_id = format!("observation-{}-{counter}", now_ms());
                 observation.epoch = session.epoch;
+                observation
+                    .timings
+                    .get_or_insert_with(Default::default)
+                    .worker_spawn_ms = Some(operation.worker_spawn_ms);
                 // Keep one bounded raw frame only in memory for supervised visual
                 // matching. Observation replacement/control transfer drops it.
                 return cache_observation(session, observation);
+            }
+            if matches!(request.op.as_str(), "act" | "human_act") {
+                let mut receipt: Receipt = decode(value)?;
+                receipt
+                    .timings
+                    .get_or_insert_with(Default::default)
+                    .worker_spawn_ms = Some(operation.worker_spawn_ms);
+                return serde_json::to_value(&receipt)
+                    .map_err(|e| DesktopError::new("serialization", e.to_string()));
             }
         }
         Ok(value)
@@ -1293,6 +1310,7 @@ mod tests {
             changed_rect: None,
             verified_t: None,
             heartbeat: false,
+            timings: None,
         };
         let session = Session {
             run_id: "run".into(),
@@ -1737,6 +1755,7 @@ mod tests {
                 child: SupervisedChild::new(child).unwrap(),
                 request: pause.clone(),
                 started: Instant::now(),
+                worker_spawn_ms: 0,
                 action_binding: Some("cancelled-binding".into()),
             },
         )]);
@@ -1874,6 +1893,7 @@ mod tests {
                 child: spawn_blocked_helper(),
                 request: observe_req,
                 started: Instant::now(),
+                worker_spawn_ms: 0,
                 action_binding: None,
             },
         )]);
@@ -1893,6 +1913,7 @@ mod tests {
                         payload: json!({}),
                     },
                     started: Instant::now(),
+                    worker_spawn_ms: 0,
                     action_binding: None,
                 },
             );
@@ -2008,6 +2029,7 @@ mod tests {
                 child: spawn_blocked_helper(),
                 request: act_req,
                 started: Instant::now(),
+                worker_spawn_ms: 0,
                 action_binding: Some("binding".into()),
             },
         );
