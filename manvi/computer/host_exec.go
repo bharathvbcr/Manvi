@@ -96,9 +96,10 @@ func lookBinary(binary string) (string, error) {
 	return filepath.Clean(path), nil
 }
 
-// insideDir reports whether path is under dir, links in either followed. A path
-// that cannot be followed counts as inside, except that a folder which does not
-// exist holds nothing.
+// insideDir reports whether path is under dir, or gets to its file through a link
+// under dir, which whoever writes to dir can point elsewhere. A path that cannot
+// be followed counts as inside, except that a folder which does not exist holds
+// nothing.
 func insideDir(path, dir string) bool {
 	realPath, err := filepath.EvalSymlinks(path)
 	if err != nil {
@@ -111,32 +112,70 @@ func insideDir(path, dir string) bool {
 	if err != nil {
 		return true
 	}
-	for _, p := range []string{path, realPath} {
-		for _, d := range []string{dir, realDir} {
-			rel, err := filepath.Rel(d, p)
-			if err != nil {
-				continue
-			}
-			if rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				return true
-			}
-		}
-	}
 	// The text of two paths can differ where the folder is one: another letter
 	// case, or a second mount of it.
 	dirInfo, err := os.Stat(realDir)
 	if err != nil {
 		return true
 	}
-	for parent := filepath.Dir(realPath); ; parent = filepath.Dir(parent) {
-		info, err := os.Stat(parent)
-		if err != nil || os.SameFile(info, dirInfo) {
-			return true
+	for _, p := range append(linkStages(path), realPath) {
+		for _, d := range []string{dir, realDir} {
+			rel, err := filepath.Rel(d, p)
+			if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return true
+			}
 		}
-		if parent == filepath.Dir(parent) {
-			return false
+		for at := p; ; at = filepath.Dir(at) {
+			info, err := os.Stat(at)
+			if err != nil || os.SameFile(info, dirInfo) {
+				return true
+			}
+			if at == filepath.Dir(at) {
+				break
+			}
 		}
 	}
+	return false
+}
+
+// linkStages is path and each path it becomes as its links, the first one first,
+// are replaced by what they point to.
+func linkStages(path string) []string {
+	stages := []string{path}
+	for range 255 { // As many links as filepath.EvalSymlinks follows.
+		next, linked := followFirstLink(path)
+		if !linked {
+			break
+		}
+		path = next
+		stages = append(stages, path)
+	}
+	return stages
+}
+
+func followFirstLink(path string) (string, bool) {
+	sep := string(filepath.Separator)
+	root := filepath.VolumeName(path) + sep
+	at := root
+	rest := strings.Split(strings.TrimPrefix(path, root), sep)
+	for i, element := range rest {
+		parent := at
+		at = filepath.Join(at, element)
+		// A Windows junction is irregular and not a symlink.
+		info, err := os.Lstat(at)
+		if err != nil || info.Mode()&(os.ModeSymlink|os.ModeIrregular) == 0 {
+			continue
+		}
+		target, err := os.Readlink(at)
+		if err != nil {
+			continue
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(parent, target)
+		}
+		return filepath.Join(append([]string{target}, rest[i+1:]...)...), true
+	}
+	return path, false
 }
 
 // hostChild is one bounded run of a program.
