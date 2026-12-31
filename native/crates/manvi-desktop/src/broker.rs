@@ -6,7 +6,7 @@ use desktop_core::err as error;
 use desktop_core::ocr::{accessibility_nodes, click_target};
 use desktop_core::{
     Action, Attach, Bounds, Delivery, DesktopError, Effect, InputStamp, MAX_REQUEST_BYTES,
-    MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, OCR_TEXT_SOURCE, Observation,
+    MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, OCR_TEXT_SOURCE, Observation, ObservationMode,
     PreviousObservation, Request, ResolvedTarget, Response, Result, Selector, VisualAnchor,
     VisualMatch, Window, WorkerRequest, now_ms, resolve, resolve_visual, state_fingerprint,
 };
@@ -712,7 +712,8 @@ fn dispatch(
             let mut worker = make_worker("observe");
             worker.window = Some(session.window.clone());
             worker.protected_regions = session.protected_regions.clone();
-            if payload.delta && !payload.full {
+            worker.observe_mode = payload.mode;
+            if payload.delta && !payload.full && payload.mode.is_bracketed() {
                 worker.previous = previous_observation(session)?;
             }
             if !session.paused {
@@ -753,6 +754,12 @@ fn dispatch(
                     return Err(error(
                         "visual_target_required",
                         "Visual anchors require resolve_target",
+                    ));
+                }
+                if observed.screenshot.base64.is_empty() {
+                    return Err(error(
+                        "visual_capture_required",
+                        "Visual anchors require a bracketed observation with a screenshot",
                     ));
                 }
                 if session.visual_targets.len() >= 64 {
@@ -999,6 +1006,8 @@ struct ObservePayload {
     full: bool,
     /// The observation whose frame the client holds as `screen.delta` baseline.
     delta_base: Option<String>,
+    /// `semantic` asks for one tree walk and no pixels.
+    mode: ObservationMode,
 }
 fn decode_or_default<T: DeserializeOwned + Default>(v: Value) -> Result<T> {
     if v.is_null() {
@@ -1077,7 +1086,9 @@ fn cache_observation(session: &mut Session, mut observed: Observation) -> Result
     session.window = observed.window.clone();
     session.approvals.clear();
     session.visual_targets.clear();
-    let value = if session.screen_delta {
+    // Without pixels there is nothing to encode, and the frame the client holds
+    // stays the baseline.
+    let value = if session.screen_delta && observed.mode.is_bracketed() {
         let delta = session.delta_state.get_or_insert_with(RegionDelta::new);
         let ts = if observed.captured_at_ms > 0 {
             observed.captured_at_ms
@@ -2527,6 +2538,7 @@ mod tests {
                     // Answers "unchanged" exactly when the broker offers something
                     // to compare with, as observe_delta does for an idle window.
                     let unchanged = req.previous.is_some();
+                    let semantic = req.observe_mode == ObservationMode::Semantic;
                     let obs = Observation {
                         captured_at_ms: if unchanged { 0 } else { now_ms() },
                         tree_at_ms: now_ms(),
@@ -2534,7 +2546,7 @@ mod tests {
                             title: format!("pid:{my_pid}"),
                             ..win
                         },
-                        nodes: if unchanged {
+                        nodes: if unchanged || semantic {
                             vec![node]
                         } else {
                             let text = desktop_core::Node {
@@ -2544,7 +2556,7 @@ mod tests {
                             };
                             vec![node, text]
                         },
-                        screenshot: if unchanged {
+                        screenshot: if unchanged || semantic {
                             desktop_core::Screenshot::default()
                         } else {
                             desktop_core::Screenshot {
@@ -2556,6 +2568,7 @@ mod tests {
                             }
                         },
                         unchanged,
+                        mode: req.observe_mode,
                         delta_from_observation_id: req.previous.map(|p| p.observation_id),
                         complete: true,
                         ..Observation::default()
@@ -2915,6 +2928,20 @@ mod tests {
     }
 
     #[test]
+    fn a_semantic_observation_has_no_pixels_and_no_delta() {
+        let mut rig = Rig::new("semantic");
+        let session = rig.attach();
+        rig.observe(&session, Value::Null);
+        let seen = rig
+            .observe(&session, json!({"mode": "semantic", "delta": true}))
+            .clone();
+        assert_eq!(seen.mode, ObservationMode::Semantic);
+        assert!(!seen.unchanged && seen.screenshot.base64.is_empty());
+        // It has no pixels to answer a later delta request with.
+        assert!(!rig.observe(&session, json!({"delta": true})).unchanged);
+    }
+
+    #[test]
     fn a_delta_observation_keeps_the_pixels_and_their_capture_time() {
         let mut rig = Rig::new("delta");
         let session = rig.attach();
@@ -3067,6 +3094,33 @@ mod tests {
                 .unwrap_err()
                 .code,
             "invalid_policy"
+        );
+    }
+
+    #[test]
+    fn visual_resolve_target_refuses_semantic_observation() {
+        let (mut sessions, _) = visual_fixture();
+        let session = sessions.get_mut("session").unwrap();
+        let obs = session.observation.as_mut().unwrap();
+        obs.mode = ObservationMode::Semantic;
+        obs.screenshot = desktop_core::Screenshot::default();
+        let anchor = session.visual_targets.values().next().unwrap().1.clone();
+        let req = Request {
+            id: "resolve-visual".into(),
+            op: "resolve_target".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload: json!({
+                "observation_id": "observed",
+                "selector": {"visual": anchor}
+            }),
+        };
+        assert_eq!(
+            dispatch_without_helper(&req, &mut sessions)
+                .unwrap_err()
+                .code,
+            "visual_capture_required"
         );
     }
 }

@@ -6,8 +6,8 @@ mod privacy;
 mod visual;
 pub use capture_flow::{
     ATTACH_SETTLE, BracketedObservation, CaptureSource, DeltaObservation, OBSERVE_SETTLE_MS,
-    PreviousObservation, SettlePolicy, TreeRead, observe_bracketed, observe_delta,
-    observe_requested, settle_attach,
+    PreviousObservation, SemanticObservation, SettlePolicy, TreeRead, observe_bracketed,
+    observe_delta, observe_requested, observe_semantic, settle_attach,
 };
 pub use frame::{BgraFrame, MAX_SCREENSHOT_BYTES, encode_screenshot};
 pub use ocr::{OCR_TEXT_SOURCE, OcrEngine};
@@ -270,6 +270,22 @@ pub struct Node {
     pub password: bool,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservationMode {
+    /// Pixels between two equal tree walks.
+    #[default]
+    Bracketed,
+    /// One tree walk and no pixels. Nothing shows that the tree had settled.
+    Semantic,
+}
+
+impl ObservationMode {
+    pub fn is_bracketed(&self) -> bool {
+        matches!(self, Self::Bracketed)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Screenshot {
     pub mime_type: String,
@@ -351,6 +367,8 @@ pub struct Observation {
     pub window: Window,
     pub nodes: Vec<Node>,
     pub screenshot: Screenshot,
+    #[serde(default, skip_serializing_if = "ObservationMode::is_bracketed")]
+    pub mode: ObservationMode,
     pub complete: bool,
     /// Private helper/broker admission state; removed from public observations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -652,6 +670,8 @@ pub struct WorkerRequest {
     /// [`Attach::protected_regions`] of the session.
     #[serde(default)]
     pub protected_regions: Vec<Bounds>,
+    #[serde(default)]
+    pub observe_mode: ObservationMode,
 }
 
 pub fn state_fingerprint(nodes: &[Node]) -> Result<String> {

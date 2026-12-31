@@ -8,8 +8,8 @@
 //! so it is exercised with a scripted source instead; a backend only supplies
 //! the three primitive reads.
 use crate::{
-    Bounds, Node, Observation, Result, Screenshot, Window, WorkerRequest, encode_screenshot, err,
-    is_password_node, mask_password_fields,
+    Bounds, Node, Observation, ObservationMode, Result, Screenshot, Window, WorkerRequest,
+    encode_screenshot, err, is_password_node, mask_password_fields,
     ocr::{OcrEngine, run_ocr_fallback, should_run_ocr},
     state_difference, state_fingerprint,
     visual::decode_frame,
@@ -53,6 +53,17 @@ pub struct BracketedObservation {
     pub tree_at_ms: u64,
     pub captured_at_ms: u64,
     pub screenshot: Screenshot,
+}
+
+/// A semantic-only observation: one window identity check and one accessibility
+/// tree walk, with no settle pause, no screenshot capture, and no second walk.
+#[derive(Debug)]
+pub struct SemanticObservation {
+    pub window: Window,
+    pub nodes: Vec<Node>,
+    pub complete: bool,
+    pub tree_at_ms: u64,
+    pub captured_at_ms: u64,
 }
 
 fn same_tree(a: &TreeRead, b: &TreeRead) -> Result<bool> {
@@ -200,6 +211,22 @@ pub fn observe_requested<S: CaptureSource>(
         .window
         .as_ref()
         .ok_or_else(|| err("invalid_request", "Window required"))?;
+    if request.observe_mode == ObservationMode::Semantic {
+        let seen = observe_semantic(src, &expected.process_identity)?;
+        // A tree that says little is read from the pixels as well, so such a
+        // window is captured in full; `Observation::mode` says which it was.
+        if !should_run_ocr(&seen.nodes, seen.complete) {
+            return Ok(Observation {
+                mode: ObservationMode::Semantic,
+                captured_at_ms: seen.captured_at_ms,
+                tree_at_ms: seen.tree_at_ms,
+                window: seen.window,
+                nodes: seen.nodes,
+                complete: seen.complete,
+                ..Observation::default()
+            });
+        }
+    }
     let previous = request.previous.as_ref();
     let mut observation = Observation::default();
     let complete = match observe_delta(src, &expected.process_identity, previous)? {
@@ -235,6 +262,22 @@ pub fn observe_requested<S: CaptureSource>(
         observation.truncated_reason = Some("node_or_depth_limit".into());
     }
     Ok(observation)
+}
+
+/// Observe once in semantic-only mode: window metadata and one accessibility
+/// tree walk. No settle pause, no screenshot capture, and no second walk.
+pub fn observe_semantic<S: CaptureSource>(
+    src: &mut S,
+    expected_identity: &str,
+) -> Result<SemanticObservation> {
+    let (window, read, tree_at_ms) = first_walk(src, expected_identity)?;
+    Ok(SemanticObservation {
+        window,
+        nodes: read.nodes,
+        complete: read.complete,
+        tree_at_ms,
+        captured_at_ms: src.now_ms(),
+    })
 }
 
 /// Works on the captured pixels before anything leaves the helper. The bracket
@@ -708,6 +751,54 @@ mod tests {
     /// The window at twice its size, all one grey.
     fn grey_shot() -> Screenshot {
         encode_screenshot(200, 100, [90, 90, 90, 255].repeat(200 * 100)).unwrap()
+    }
+
+    #[test]
+    fn observe_semantic_costs_one_enumeration_one_walk_zero_pause_and_zero_images() {
+        let mut src = Fake::new(vec![read(20)]);
+        let observed = observe_semantic(&mut src, "7:1:2:/x").unwrap();
+        assert_eq!(observed.nodes.len(), 20);
+        assert!(observed.complete);
+        assert!(observed.window.foreground);
+        assert_eq!(src.log, ["window", "tree"]);
+        assert_eq!(src.enumerations, 1);
+        assert_eq!(src.walks, 1);
+        assert_eq!(src.images, 0);
+        assert!(src.pauses.is_empty());
+    }
+
+    #[test]
+    fn observe_semantic_refuses_changed_process_identity_before_walking() {
+        let mut src = Fake::new(vec![read(5)]);
+        let err = observe_semantic(&mut src, "other").unwrap_err();
+        assert_eq!(err.code, "process_changed");
+        assert_eq!(src.enumerations, 1);
+        assert_eq!(src.walks, 0);
+        assert_eq!(src.images, 0);
+        assert!(src.pauses.is_empty());
+    }
+
+    #[test]
+    fn a_semantic_request_has_no_pixels_unless_the_tree_says_little() {
+        let request = WorkerRequest {
+            window: Some(window()),
+            observe_mode: ObservationMode::Semantic,
+            ..WorkerRequest::default()
+        };
+        let mut src = Fake::new(vec![read(20)]);
+        let seen = observe_requested(&mut src, &NoOcr, &request).unwrap();
+        assert_eq!(src.log, ["window", "tree"]);
+        assert_eq!(seen.mode, ObservationMode::Semantic);
+        assert!(seen.screenshot.base64.is_empty());
+        assert!(seen.complete);
+        assert_eq!(seen.nodes.len(), 20);
+
+        let mut src = Fake::new(vec![read(1)]);
+        src.shot = grey_shot();
+        let seen = observe_requested(&mut src, &NoOcr, &request).unwrap();
+        assert_eq!(seen.mode, ObservationMode::Bracketed);
+        assert!(!seen.screenshot.base64.is_empty());
+        assert_eq!(seen.ocr_error.as_deref(), Some("ocr_unavailable"));
     }
 
     #[test]

@@ -100,3 +100,90 @@ func TestReceiptForAnotherActionIsRefused(t *testing.T) {
 		t.Fatalf("HumanAct receipt=%+v err=%v", r, err)
 	}
 }
+
+func TestObserveModeWireFramingAndFailClosedCheck(t *testing.T) {
+	reqR, reqW := io.Pipe()
+	respR, respW := io.Pipe()
+	c := &Client{cmd: &exec.Cmd{}, in: reqW, write: make(chan struct{}, 1), pending: map[string]chan pendingResult{}, done: make(chan struct{})}
+	go c.read(respR)
+	var mu sync.Mutex
+	var payloads []json.RawMessage
+	forceSemanticReply := false
+	go func() {
+		sc := bufio.NewScanner(reqR)
+		for sc.Scan() {
+			var req request
+			if json.Unmarshal(sc.Bytes(), &req) != nil {
+				return
+			}
+			mu.Lock()
+			payloads = append(payloads, req.Payload)
+			force := forceSemanticReply
+			mu.Unlock()
+			mode := ObservationModeBracketed
+			var p struct {
+				Mode ObservationMode `json:"mode"`
+			}
+			_ = json.Unmarshal(req.Payload, &p)
+			if p.Mode == ObservationModeSemantic || force {
+				mode = ObservationModeSemantic
+			}
+			obs := Observation{
+				ID:       "obs-1",
+				Epoch:    1,
+				Mode:     mode,
+				Complete: true,
+				Window:   Window{PID: 7, ID: 9, ProcessIdentity: "7:1:/app"},
+			}
+			res, _ := json.Marshal(obs)
+			out, _ := json.Marshal(response{ID: req.ID, OK: true, Result: res})
+			if _, err := respW.Write(append(out, '\n')); err != nil {
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() { _ = respW.Close(); _ = reqR.Close() })
+
+	ctx := context.Background()
+	s := Session{ID: "s", RunID: "r", Epoch: 1, Window: Window{PID: 7, ID: 9, ProcessIdentity: "7:1:/app"}}
+
+	// Invalid mode is rejected before calling broker.
+	if _, err := c.ObserveMode(ctx, s, ObservationMode("bogus")); err == nil {
+		t.Fatal("invalid mode accepted")
+	}
+
+	// Semantic mode sends {"mode":"semantic"} and returns semantic observation.
+	gotSem, err := c.ObserveMode(ctx, s, ObservationModeSemantic)
+	if err != nil || gotSem.Mode != ObservationModeSemantic {
+		t.Fatalf("semantic ObserveMode: obs=%+v err=%v", gotSem, err)
+	}
+
+	// Bracketed mode sends null payload and accepts bracketed observation.
+	gotBrk, err := c.ObserveMode(ctx, s, ObservationModeBracketed)
+	if err != nil || gotBrk.Mode != ObservationModeBracketed {
+		t.Fatalf("bracketed ObserveMode: obs=%+v err=%v", gotBrk, err)
+	}
+
+	// Bracketed request refuses a semantic response from the broker.
+	mu.Lock()
+	forceSemanticReply = true
+	mu.Unlock()
+	if _, err := c.ObserveMode(ctx, s, ObservationModeBracketed); err == nil {
+		t.Fatal("bracketed request accepted semantic response")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(payloads) != 3 {
+		t.Fatalf("expected 3 wire requests, got %d", len(payloads))
+	}
+	var first struct {
+		Mode ObservationMode `json:"mode"`
+	}
+	if err := json.Unmarshal(payloads[0], &first); err != nil || first.Mode != ObservationModeSemantic {
+		t.Fatalf("first payload = %s, want mode=semantic", string(payloads[0]))
+	}
+	if string(payloads[1]) != "{}" {
+		t.Fatalf("second payload = %s, want {}", string(payloads[1]))
+	}
+}

@@ -33,6 +33,9 @@ func (r *workResult) approval(raw Observation, privacy PrivacyPolicy, s workflow
 	r.fingerprinted = true
 	for _, rung := range s.Ladder() {
 		if rung.Visual != nil {
+			if raw.Mode == ObservationModeSemantic {
+				return [32]byte{}, errors.New("visual locator requires bracketed observation")
+			}
 			return r.takeoverFingerprint, nil
 		}
 	}
@@ -69,6 +72,9 @@ func reviewHumanAction(c Control, o *Observation, fingerprint [32]byte) (humanAc
 	a := c.Action
 	if o == nil || !o.Complete || o.ID == "" || o.Epoch != c.Epoch || a.ObservationID != o.ID || (c.ObservationID != "" && c.ObservationID != o.ID) || (c.ActionID != "" && c.ActionID != a.ActionID) {
 		return humanActionReview{}, errors.New("human action requires the current complete paused observation")
+	}
+	if o.Mode == ObservationModeSemantic {
+		return humanActionReview{}, errors.New("human action requires an observation with a screenshot; refresh first")
 	}
 	if a.ActionID == "" || len(a.ActionID) > 160 || a.TargetID == "" || len(a.TargetID) > 160 || a.ApprovalID != "" || (a.Effect != "read" && a.Effect != "change") {
 		return humanActionReview{}, errors.New("human action identity or approval binding is invalid")
@@ -136,6 +142,9 @@ func revalidateHumanAction(ctx context.Context, opts RunOptions, session Session
 	raw, err := opts.Desktop.Observe(ctx, session)
 	if err != nil {
 		return result, err
+	}
+	if raw.Mode == ObservationModeSemantic {
+		return result, errors.New("human action revalidation requires bracketed observation")
 	}
 	if raw.ID == "" || raw.ID == review.action.ObservationID || raw.Epoch != review.epoch || raw.Epoch != session.Epoch {
 		return result, errors.New("human action revalidation did not produce a fresh same-epoch observation")

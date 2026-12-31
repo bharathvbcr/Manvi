@@ -126,6 +126,18 @@ func sanitizeFrame(raw Observation, policy PrivacyPolicy, digest bool) (Observat
 	if !raw.Complete || len(raw.Nodes) > 2000 {
 		return Observation{}, frameDigests{}, errors.New("incomplete accessibility evidence cannot establish capture privacy")
 	}
+	if raw.Mode == ObservationModeSemantic {
+		if raw.Screenshot.Base64 != "" || raw.Screenshot.MIMEType != "" || raw.Screenshot.Width != 0 || raw.Screenshot.Height != 0 {
+			return Observation{}, frameDigests{}, errors.New("semantic observation must not carry screenshot bytes")
+		}
+		out := raw
+		out.Window.Title = policy.Scrub(out.Window.Title)
+		out.Nodes, _ = policy.redactNodes(raw.Nodes)
+		return out, frameDigests{semantic: bindMasks(semanticFingerprint(raw), nil)}, nil
+	}
+	if raw.Mode != "" && raw.Mode != ObservationModeBracketed {
+		return Observation{}, frameDigests{}, fmt.Errorf("unsupported observation mode %q", raw.Mode)
+	}
 	if raw.Screenshot.MIMEType != "image/png" || len(raw.Screenshot.Base64) > 16<<20 {
 		return Observation{}, frameDigests{}, errors.New("unsupported or oversized screenshot")
 	}
@@ -155,57 +167,22 @@ func sanitizeFrame(raw Observation, policy PrivacyPolicy, digest bool) (Observat
 		rect := append([]uint32(nil), (*raw.ChangedRect)...)
 		out.ChangedRect = &rect
 	}
-	out.Nodes = make([]Node, len(raw.Nodes))
 	out.Window.Title = policy.Scrub(out.Window.Title)
-	plan := policy.plan(raw.Nodes)
+	nodes, sensitive := policy.redactNodes(raw.Nodes)
+	out.Nodes = nodes
 	var masks []image.Rectangle
 	for i, node := range raw.Nodes {
-		n := node
-		n.Actions = append([]string(nil), node.Actions...)
-		n.NativePath = append([]uint32(nil), node.NativePath...)
-		if node.Identifier != nil {
-			s := policy.Scrub(*node.Identifier)
-			n.Identifier = &s
+		if !sensitive[i] {
+			continue
 		}
-		if node.Parent != nil {
-			s := *node.Parent
-			n.Parent = &s
+		rect, err := sensitivePixelRect(node, w, config.Width, config.Height)
+		if err != nil {
+			return Observation{}, frameDigests{}, fmt.Errorf("sensitive control %s: %w", policy.describeNode(node), err)
 		}
-		if node.Bounds != nil {
-			bounds := *node.Bounds
-			n.Bounds = &bounds
+		if !rect.Empty() {
+			draw.Draw(masked, rect, image.NewUniform(color.RGBA{20, 20, 24, 255}), image.Point{}, draw.Src)
+			masks = append(masks, rect)
 		}
-		n.Name = policy.Scrub(n.Name)
-		if node.Value != nil {
-			v := policy.Scrub(*node.Value)
-			n.Value = &v
-		}
-		if hide := plan.hide[i]; hide.name || hide.value || hide.identifier {
-			if hide.name {
-				n.Name = redactedText
-			}
-			if hide.value && n.Value != nil {
-				v := redactedText
-				n.Value = &v
-			}
-			if hide.identifier && n.Identifier != nil {
-				s := redactedText
-				n.Identifier = &s
-			}
-		}
-		if plan.sensitive[i] {
-			rect, err := sensitivePixelRect(node, w, config.Width, config.Height)
-			if err != nil {
-				return Observation{}, frameDigests{}, fmt.Errorf("sensitive control %s: %w", policy.describeNode(node), err)
-			}
-			if !rect.Empty() {
-				draw.Draw(masked, rect, image.NewUniform(color.RGBA{20, 20, 24, 255}), image.Point{}, draw.Src)
-				masks = append(masks, rect)
-			}
-			v := redactedText
-			n.Value = &v
-		}
-		out.Nodes[i] = n
 	}
 	var result bytes.Buffer
 	if err := png.Encode(&result, masked); err != nil {
@@ -225,3 +202,47 @@ func sanitizeFrame(raw Observation, policy PrivacyPolicy, digest bool) (Observat
 	return out, digests, nil
 }
 func finite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
+
+// redactNodes returns copies of nodes that share nothing with them, with every
+// secret and the value of every sensitive control hidden, and which nodes are
+// sensitive.
+func (p PrivacyPolicy) redactNodes(nodes []Node) ([]Node, []bool) {
+	out := make([]Node, len(nodes))
+	plan := p.plan(nodes)
+	for i, node := range nodes {
+		n := node
+		n.Actions = append([]string(nil), node.Actions...)
+		n.NativePath = append([]uint32(nil), node.NativePath...)
+		if node.Identifier != nil {
+			s := p.Scrub(*node.Identifier)
+			n.Identifier = &s
+		}
+		if node.Parent != nil {
+			s := *node.Parent
+			n.Parent = &s
+		}
+		if node.Bounds != nil {
+			bounds := *node.Bounds
+			n.Bounds = &bounds
+		}
+		n.Name = p.Scrub(n.Name)
+		if node.Value != nil {
+			v := p.Scrub(*node.Value)
+			n.Value = &v
+		}
+		hide := plan.hide[i]
+		if hide.name {
+			n.Name = redactedText
+		}
+		if hide.identifier && n.Identifier != nil {
+			s := redactedText
+			n.Identifier = &s
+		}
+		if plan.sensitive[i] || (hide.value && n.Value != nil) {
+			v := redactedText
+			n.Value = &v
+		}
+		out[i] = n
+	}
+	return out, plan.sensitive
+}

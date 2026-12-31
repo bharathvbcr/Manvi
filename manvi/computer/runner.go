@@ -23,6 +23,13 @@ type Desktop interface {
 	HumanAct(context.Context, Session, Action) (Receipt, error)
 }
 
+// ModeObserver is an optional extension of Desktop that supports explicit
+// semantic vs bracketed observation modes. Desktops that do not implement it
+// always use Observe (bracketed).
+type ModeObserver interface {
+	ObserveMode(context.Context, Session, ObservationMode) (Observation, error)
+}
+
 // Focuser is required for native approval revalidation and explicit focus.
 // It invalidates older observations without changing the session epoch.
 type Focuser interface {
@@ -1127,6 +1134,32 @@ func observedValue(opts RunOptions, outputs map[string]workflow.Value, command w
 	return ParseValue(text, typ, currency)
 }
 
+func observeDesktop(ctx context.Context, d Desktop, s Session, mode ObservationMode) (Observation, error) {
+	if mo, ok := d.(ModeObserver); ok {
+		return mo.ObserveMode(ctx, s, mode)
+	}
+	return d.Observe(ctx, s)
+}
+
+// observeModeForCommand chooses semantic mode for read-only semantic commands
+// and forces bracketed mode for any step that uses a visual anchor or requests
+// human approval (Effect == "change"). A semantic frame is one tree walk, so it
+// proves less about a screen that is still changing, not more: captureKeeper
+// treats both kinds alike. A retry (which is delayed) takes the pixels too:
+// if it fails as well, the run may pause with it, and a person can only review
+// and act on a frame that shows the screen.
+func observeModeForCommand(command workflow.Command) ObservationMode {
+	if command.Step.Effect == "change" || command.DelayMillis > 0 {
+		return ObservationModeBracketed
+	}
+	for _, rung := range command.Selector.Ladder() {
+		if rung.Visual != nil {
+			return ObservationModeBracketed
+		}
+	}
+	return ObservationModeSemantic
+}
+
 func perform(ctx context.Context, opts RunOptions, session Session, outputs map[string]workflow.Value, command workflow.Command, reviewed [32]byte, kept *retainedObservation) workResult {
 	if command.Kind == "resolve" {
 		return performResolve(ctx, opts, session, outputs, command, kept)
@@ -1273,7 +1306,8 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 	// than it was taken and a wall-clock step cannot stretch or shrink its age.
 	// The broker's own frame stamps are wall-clock and are not used.
 	capturedAt := time.Now()
-	raw, err := opts.Desktop.Observe(ctx, session)
+	mode := observeModeForCommand(command)
+	raw, err := observeDesktop(ctx, opts.Desktop, session, mode)
 	if err != nil {
 		r.err = err
 		return r
