@@ -50,8 +50,8 @@ if [ -z "$manvi_go_version" ]; then
 	exit 1
 fi
 
-# manvi/go.mod states a language floor (go 1.27.5, set by its gusset pin). A
-# consumer may declare that floor or anything newer. One that
+# manvi/go.mod states a language floor (go 1.27.0) and pins its own toolchain
+# separately. A consumer may declare that floor or anything newer. One that
 # declares less cannot require this module, so that is what is refused.
 check_go_version_floor() {
 	local label="$1"

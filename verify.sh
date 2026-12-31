@@ -542,7 +542,7 @@ step "Go — language floor and toolchain policy"
 if have node; then
   node --test scripts/check-go-toolchain.test.mjs || fail "Go toolchain policy unit tests failed"
   node scripts/check-go-toolchain.mjs || fail "Go module violated the language floor / toolchain policy"
-  printf '    covered: non-fixture Go modules separate the language floor from the patch-pinned toolchain, except where a pinned dependency sets the floor\n'
+  printf '    covered: non-fixture Go modules separate the language floor (go X.Y.0) from the patch-pinned toolchain\n'
 else
   notcovered 'node not on PATH — Go language floor / toolchain policy was not checked'
 fi
@@ -631,11 +631,13 @@ else
   notcovered "golangci-lint is not installed — the lint debt ratchet did not run"
 fi
 
-# manvi/go.mod declares go 1.27.5, which its pinned gusset requires, so
-# actions/setup-go and govulncheck run on at least that. The looser toolchain resolved to a release with
+# manvi/go.mod separates the language floor (go 1.27.0) from the CI/release
+# toolchain pin (toolchain go1.27.5) so downstream consumers on earlier Go 1.27
+# patch releases still build under GOTOOLCHAIN=local while actions/setup-go and
+# govulncheck run on go1.27.5. The looser toolchain resolved to a release with
 # seven reachable standard-library vulnerabilities, among them a root escape via
-# symlink in os that safefs.go calls directly through os.Root.OpenFile. The go
-# line, or a newer toolchain line, is where CI and release builds say which one.
+# symlink in os that safefs.go calls directly through os.Root.OpenFile. The
+# patch-pinned toolchain directive is where CI and release builds say which one.
 step "Go — known vulnerabilities"
 if have govulncheck; then
   in_manvi govulncheck ./... || fail "govulncheck found reachable vulnerabilities"
@@ -771,10 +773,11 @@ export DEVCOUNCIL_BIN="$(cd "$host_mod" && pwd)/bin/devcouncil"
 # plane's engine check, the panic-firewall self-test against the archive this
 # repository links, and the serve package's policy path, all with cgo on.
 step "Go — gusset engine (cgo)"
-# Release binaries are this configuration, so cmd/manvi runs here too. Its gate
-# leaves Matcher nil and decides patterns with fnmatch (cmd/manvi/gate.go, and
-# DevCouncil's docs/gusset-candidates.md); this step proves the linked archive
-# loads and contains a panic, not that policy runs on it.
+# Release binaries are this configuration, so cmd/manvi runs here too. The
+# command-line gate leaves Matcher nil and decides patterns with fnmatch
+# (cmd/manvi/gate.go); serve's host policy gates ask the engine, and its tests
+# hold them to fnmatch's answers. gusset-check proves the linked archive loads
+# and contains a panic.
 (eval "$ENGINE_EXPORTS" && cd manvi && go test -count=1 ./gussetcheck ./serve ./cmd/manvi \
   && go run ./cmd/manvi gusset-check) || fail "gusset engine with cgo on"
 

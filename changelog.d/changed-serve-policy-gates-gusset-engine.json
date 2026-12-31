@@ -1,0 +1,5 @@
+{
+  "kind": "changed",
+  "consumers": ["waylode", "jarvis", "serve"],
+  "summary": "In macOS and Linux release binaries the `manvi serve` host policy gates now ask the linked Gusset engine each pattern question, and deny with `path.engine_unavailable` or `command.engine_unavailable` when it cannot answer. The command-line gate, Windows and `CGO_ENABLED=0` builds ask Go's `fnmatch` as before."
+}

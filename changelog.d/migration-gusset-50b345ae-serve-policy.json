@@ -1,9 +1,0 @@
-{
-  "kind": "migration",
-  "consumers": ["waylode", "jarvis", "serve"],
-  "summary": "The gusset pin moves to 50b345ae, which declares `go 1.27.5`, so `manvi/go.mod` declares `go 1.27.5` too. In macOS and Linux release binaries the `manvi serve` host policy gates now ask the linked Gusset engine each pattern question, and deny with `path.engine_unavailable` or `command.engine_unavailable` when it cannot answer. The command-line gate, Windows and `CGO_ENABLED=0` builds ask Go's `fnmatch` as before.",
-  "migration_steps": [
-    "Declare `go 1.27.5` or newer in a module that requires `github.com/bharathvbcr/Manvi/manvi`.",
-    "Build the Gusset umbrella archive from a DevCouncil checkout whose `rust/gusset-engine/Cargo.lock` records gusset 50b345ae."
-  ]
-}
