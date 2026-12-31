@@ -498,7 +498,7 @@ var verifyStopGrace = 2 * time.Second
 
 // executeBounded runs the checks so that the job, and the worktree lease it
 // holds, end at the deadline plus verifyStopGrace whatever a check does with its
-// context. When a check does not stop, the job settles as degraded naming it and
+// context. When a check does not stop, the job settles as degraded saying so and
 // the abandoned goroutine is left to finish: it only returns a record over a
 // buffered channel nobody reads, so it cannot write the verdict afterwards. It
 // may still be reading the worktree, which it can only read.
@@ -526,7 +526,7 @@ func (r *VerifyRunner) executeBounded(ctx context.Context, record VerifyRecord, 
 	// Clipped, so the append cannot write into a backing array the
 	// abandoned checks' copy shares.
 	record.Degraded = append(slices.Clip(record.Degraded), fmt.Sprintf(
-		"the critic did not stop within %s of the job ending (%v), so it was abandoned and nothing was concluded; the worktree was released", verifyStopGrace, ctx.Err()))
+		"a check did not stop within %s of the job ending (%v), so it was abandoned and nothing was concluded; the worktree was released", verifyStopGrace, ctx.Err()))
 	return record
 }
 
