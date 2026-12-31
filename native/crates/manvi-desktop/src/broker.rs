@@ -975,6 +975,17 @@ fn completed(
                 // matching. Observation replacement/control transfer drops it.
                 return cache_observation(session, observation);
             }
+            if matches!(request.op.as_str(), "act" | "human_act") {
+                // The helper answered after native work, so an answer that
+                // cannot be read says nothing about whether input was sent.
+                let mut receipt: desktop_core::Receipt =
+                    decode(value).map_err(DesktopError::uncertain)?;
+                if let Some(stamp) = receipt.input_stamp.take() {
+                    session.input_stamp = Some(stamp);
+                }
+                return serde_json::to_value(&receipt)
+                    .map_err(|e| DesktopError::new("serialization", e.to_string()));
+            }
         }
         Ok(value)
     })();
@@ -1385,6 +1396,24 @@ mod tests {
             panic!("private admission baseline must be retained")
         };
         assert_eq!(counters, &[73; 15]);
+
+        let mut linux_observed = session.observation.clone().unwrap();
+        linux_observed.input_stamp = Some(InputStamp::LinuxX11 {
+            idle_time_ms: 500,
+            sampled_at_ms: 12_345,
+            keyboard_idle_ms: Some(500),
+            pointer_idle_ms: Some(800),
+            active_counts: [0, 0],
+        });
+        let linux_public = cache_observation(session, linux_observed).unwrap();
+        assert!(linux_public.get("input_stamp").is_none());
+        assert!(matches!(
+            session.input_stamp.as_ref(),
+            Some(InputStamp::LinuxX11 {
+                idle_time_ms: 500,
+                ..
+            })
+        ));
     }
 
     #[test]

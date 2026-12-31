@@ -181,10 +181,10 @@ fn attach(payload: &Attach) -> Result<Window> {
         unsafe {
             GetWindowThreadProcessId(handle, Some(&mut pid));
         }
-        if pid == payload.pid {
-            if let Ok(window) = window_info(handle) {
-                candidates.push(window);
-            }
+        if pid == payload.pid
+            && let Ok(window) = window_info(handle)
+        {
+            candidates.push(window);
         }
     }
     if candidates.len() != 1 {
@@ -631,6 +631,7 @@ fn visual_act(
         verified: false,
         // No hardware admission guard on this platform; nothing is observed.
         pointer_motion: false,
+        input_stamp: None,
     })
 }
 
@@ -758,6 +759,7 @@ fn act(
         verified: false,
         // No hardware admission guard on this platform; nothing is observed.
         pointer_motion: false,
+        input_stamp: None,
     })
 }
 
