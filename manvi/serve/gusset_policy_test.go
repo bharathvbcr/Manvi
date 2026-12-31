@@ -62,7 +62,7 @@ func TestEvaluateHostWriteUsesGussetMatcher(t *testing.T) {
 	}
 
 	beforeCmd := counted.calls
-	cmdDecision, rpcErr := srv.checkCommand(CommandCheckParams{
+	cmdDecision, rpcErr := srv.checkCommand(t.Context(), CommandCheckParams{
 		Command:         "echo hi > notes.txt",
 		Root:            root,
 		AllowedCommands: []string{"echo *"},
@@ -168,8 +168,8 @@ func TestGussetAndGoFnmatchDifferentialParity(t *testing.T) {
 
 	for _, tc := range cmdFixtures {
 		t.Run("cmd/"+tc.name, func(t *testing.T) {
-			got, gotErr := gussetSrv.checkCommand(tc.params)
-			want, wantErr := goSrv.checkCommand(tc.params)
+			got, gotErr := gussetSrv.checkCommand(t.Context(), tc.params)
+			want, wantErr := goSrv.checkCommand(t.Context(), tc.params)
 			if (gotErr == nil) != (wantErr == nil) {
 				t.Fatalf("error mismatch: gusset=%v, go=%v", gotErr, wantErr)
 			}
@@ -239,7 +239,7 @@ func TestEvaluateHostWriteFailsClosedOnPoisonedHandle(t *testing.T) {
 				t.Errorf("Severity = %q, want %q (must not be demoted)", d.Severity, policy.Hard)
 			}
 
-			cd, rpcErr := srv.checkCommand(CommandCheckParams{
+			cd, rpcErr := srv.checkCommand(t.Context(), CommandCheckParams{
 				Command:          "go test ./...",
 				Root:             root,
 				AllowedCommands:  []string{"go test *"},

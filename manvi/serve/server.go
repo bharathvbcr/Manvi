@@ -229,7 +229,9 @@ func New(w io.Writer, opts Options) *Server {
 			return RegisterTyped[FileCheckParams, policy.Decision](r, OpPolicyCheckFile, func(_ context.Context, p FileCheckParams) (policy.Decision, *Error) { return s.checkFile(p) }, WithResultName("PolicyDecision"))
 		},
 		func(r *Router) error {
-			return RegisterTyped[CommandCheckParams, policy.Decision](r, OpPolicyCheckCommand, func(_ context.Context, p CommandCheckParams) (policy.Decision, *Error) { return s.checkCommand(p) }, WithResultName("PolicyDecision"))
+			return RegisterTyped[CommandCheckParams, policy.Decision](r, OpPolicyCheckCommand, func(ctx context.Context, p CommandCheckParams) (policy.Decision, *Error) {
+				return s.checkCommand(ctx, p)
+			}, WithResultName("PolicyDecision"))
 		},
 		func(r *Router) error {
 			return RegisterTyped[GovernanceStatusParams, GovernanceSummary](r, OpGovernanceStatus, func(_ context.Context, p GovernanceStatusParams) (GovernanceSummary, *Error) {

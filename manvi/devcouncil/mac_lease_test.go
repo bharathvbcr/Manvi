@@ -6,6 +6,7 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -1061,7 +1062,7 @@ func TestMacLeaseIdentityUsesTheHardenedGit(t *testing.T) {
 		if err := os.Chtimes(filepath.Join(sub, "main.go"), old, old); err != nil {
 			t.Fatal(err)
 		}
-		index, err := os.ReadFile(filepath.Join(repo, ".git", "index"))
+		index, err := fs.ReadFile(os.DirFS(repo), ".git/index")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1069,14 +1070,14 @@ func TestMacLeaseIdentityUsesTheHardenedGit(t *testing.T) {
 		if got := acquire(t, repo); got.SHA != sha {
 			t.Errorf("identity = %+v, want sha %s", got, sha)
 		}
-		raw, err := os.ReadFile(seen)
+		raw, err := fs.ReadFile(os.DirFS(outside), "seen")
 		if err != nil {
 			t.Fatalf("the filter did not run, so this proves nothing: %v", err)
 		}
 		if strings.Contains(string(raw), "sk-secret") {
 			t.Errorf("the repository's filter read the provider key: %q", raw)
 		}
-		after, err := os.ReadFile(filepath.Join(repo, ".git", "index"))
+		after, err := fs.ReadFile(os.DirFS(repo), ".git/index")
 		if err != nil || !slices.Equal(index, after) {
 			t.Errorf("reading the identity rewrote the index (err=%v)", err)
 		}
@@ -1098,7 +1099,7 @@ func TestMacLeaseIdentityUsesTheHardenedGit(t *testing.T) {
 		if got := acquire(t, repo); got.Repo != "Manvi" || got.SHA != sha {
 			t.Errorf("identity = %+v, want Manvi at %s", got, sha)
 		}
-		if raw, err := os.ReadFile(ran); err == nil {
+		if raw, err := fs.ReadFile(os.DirFS(outside), "ran"); err == nil {
 			t.Errorf("ran the git in %s", raw)
 		}
 	})
