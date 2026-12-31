@@ -166,7 +166,10 @@ func TestCutOffRequestsCountsWhatTheExitAbandoned(t *testing.T) {
 				time.Sleep(time.Millisecond)
 			}
 			if !tc.exitedFirst {
-				exited = time.Now()
+				// Later by the clock too, which can stand still for a while.
+				for given := time.Now(); !exited.After(given); {
+					exited = time.Now()
+				}
 			}
 			if got := p.CutOffRequests(exited); got != tc.want {
 				t.Errorf("CutOffRequests() = %d, want %d", got, tc.want)
