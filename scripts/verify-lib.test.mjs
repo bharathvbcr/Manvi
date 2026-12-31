@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -630,6 +630,48 @@ test("go-race-shard.sh partitions every manvi/ package into exactly one shard an
     env: { ...process.env, MANVI_RACE_PACKAGES_FILE: pkgFile },
   });
   assert.equal(unknown.status, 2, "unknown shard must exit 2");
+});
+
+// `go test` exits 0 when every test in a package skips, so a shard's exit status
+// cannot say that its live tests ran. The step is run as the workflow has it.
+test("a nightly race shard fails on a skipped test nothing expects, and on an event stream with no results", () => {
+  const job = NIGHTLY_WORKFLOW.slice(NIGHTLY_WORKFLOW.indexOf("\n  race:\n"), NIGHTLY_WORKFLOW.indexOf("\n  fuzz:\n"));
+  const step = /- name: Every skipped test is named\n {8}if: always\(\)\n {8}run: (.*)\n/.exec(job);
+  assert.ok(step, "the race job does not check which tests its shard skipped");
+  assert.ok(job.indexOf("scripts/go-race-shard.sh") < step.index, "the check must follow the race run");
+
+  const listed = JSON.parse(readFileSync(path.join(HERE, "verify-expected-gaps.json"), "utf8")).skips
+    .filter((s) => s.os.includes("ubuntu-latest") && s.legs.includes("go-test"))
+    .map((s) => s.test);
+  assert.ok(listed.length > 0);
+  const event = (Action, name) => {
+    const [, Package, Test] = /^(.*?)\.(Test.*)$/.exec(name);
+    return JSON.stringify({ Action, Package, Test });
+  };
+  /** Runs the step over these event streams, one file for each. */
+  const check = (...streams) => {
+    const temp = mkdtempSync(path.join(tmpdir(), "race-json-"));
+    mkdirSync(path.join(temp, "race-json"));
+    streams.forEach((lines, i) => writeFileSync(path.join(temp, "race-json", `go-test-race-x-${i + 1}.json`), `${lines.join("\n")}\n`));
+    const run = spawnSync("bash", ["-e", "-c", step[1]], { cwd: ROOT, encoding: "utf8", env: { ...process.env, RUNNER_TEMP: temp } });
+    return { status: run.status, out: `${run.stdout}${run.stderr}` };
+  };
+  const ran = event("pass", "example.com/m/p.TestRan");
+  // The wholly unparsed and package-level lines a real stream carries.
+  const noise = ["# example.com/m/q", '{"Action":"skip","Package":"example.com/m/none"}'];
+
+  const ok = check([ran, ...noise], [ran, event("skip", listed[0])]);
+  assert.equal(ok.status, 0, ok.out);
+  assert.doesNotMatch(ok.out, /did not occur/, "a shard runs some of the tests, so an unused entry says nothing");
+
+  const surprise = check([ran], [ran, event("skip", "example.com/m/p.TestLiveDevmap")]);
+  assert.equal(surprise.status, 1, surprise.out);
+  assert.match(surprise.out, /::error title=[^\n]*race[^\n]*::skipped: example\.com\/m\/p\.TestLiveDevmap/);
+
+  for (const [streams, why] of [[[[ran], noise], "one half ran nothing"], [[[ran], []], "an empty stream"], [[], "no stream"]]) {
+    const r = check(...streams);
+    assert.notEqual(r.status, 0, `${why}: ${r.out}`);
+  }
 });
 
 test("the deep jobs are guarded with their own mode, and an unlisted gap there fails", () => {

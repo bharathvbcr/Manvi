@@ -16,12 +16,17 @@
  * leg ran at least one step, so a job given the wrong leg, or one that ran
  * nothing, is refused rather than compared against an empty set of gaps.
  *
+ * The nightly race shards run `go test` without verify.sh, so they have no
+ * verdict to read. --go-json compares the skips in their event streams instead.
+ *
  *   usage: check-verify-gaps.mjs <verify.log> <runner os label> [default|race|fuzz] [leg|all]
+ *          check-verify-gaps.mjs --go-json <runner os label> <mode> <leg> <go-test.json>...
  *   exit:  0 every gap is expected · 1 an unexpected gap · 2 could not check
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseLine } from "./go-test-report.mjs";
 
 const EXPECTED = path.join(path.dirname(fileURLToPath(import.meta.url)), "verify-expected-gaps.json");
 export const MODES = ["default", "race", "fuzz"];
@@ -120,7 +125,65 @@ export function compare(found, expected, os, mode = "default", leg = "all") {
   };
 }
 
+/**
+ * The skipped tests in one `go test -json` stream, named as verify.sh names them
+ * (gate_go_json_report in verify-lib.sh), and how many results it holds.
+ * @param {string} stream
+ * @returns {{ observed: number, skips: string[] }}
+ */
+export function parseGoJSON(stream) {
+  let observed = 0;
+  /** @type {string[]} */
+  const skips = [];
+  for (const line of stream.split("\n")) {
+    const e = parseLine(line);
+    if (!e?.Test || !["pass", "fail", "skip"].includes(e.Action)) continue;
+    observed++;
+    if (e.Action === "skip") skips.push(`${e.Package}.${e.Test}`);
+  }
+  return { observed, skips };
+}
+
+/** Judges the event streams of one shard. Its unused entries are not reported: other shards hold those tests. */
+function checkGoJSON(/** @type {string[]} */ [os, mode, leg, ...files]) {
+  if (!os || !MODES.includes(mode) || !LEGS.includes(leg) || files.length === 0) {
+    console.error("usage: check-verify-gaps.mjs --go-json <runner os label> <default|race|fuzz> <leg> <go-test.json>...");
+    process.exit(2);
+  }
+  /** @type {string[]} */
+  const skips = [];
+  let observed = 0;
+  for (const file of files) {
+    if (!existsSync(file)) {
+      console.error(`${file} does not exist, so which tests ran is unknown.`);
+      process.exit(2);
+    }
+    const found = parseGoJSON(readFileSync(file, "utf8"));
+    if (found.observed === 0) {
+      console.error(`${file} holds no test result, so which tests ran is unknown.`);
+      process.exit(2);
+    }
+    observed += found.observed;
+    skips.push(...found.skips);
+  }
+  const label = `${os} (${mode}, ${leg})`;
+  const result = compare({ gaps: [], skips }, JSON.parse(readFileSync(EXPECTED, "utf8")), os, mode, leg);
+  failOnUnexpected(result, label);
+  console.log(`Every skip on ${label} is expected (${skips.length} of ${observed} test result(s)).`);
+}
+
+/** Exits 1, naming each, when a comparison found a gap or skip nothing excuses. */
+function failOnUnexpected(/** @type {ReturnType<typeof compare>} */ result, /** @type {string} */ label) {
+  const unexpected = [...result.unexpectedGaps, ...result.unexpectedSkips.map((s) => `skipped: ${s}`)];
+  if (unexpected.length === 0) return;
+  for (const entry of unexpected) console.log(`::error title=unexpected NOT COVERED on ${label}::${entry}`);
+  console.error(`${unexpected.length} gate(s) did not run that ${path.basename(EXPECTED)} does not expect on ${label}.`);
+  console.error("Make the gate run, or list it there with the reason it cannot.");
+  process.exit(1);
+}
+
 function main() {
+  if (process.argv[2] === "--go-json") return checkGoJSON(process.argv.slice(3));
   const [logPath, os, mode = "default", leg = "all"] = process.argv.slice(2);
   if (!logPath || !os || !MODES.includes(mode) || (leg !== "all" && !LEGS.includes(leg))) {
     console.error("usage: check-verify-gaps.mjs <verify.log> <runner os label> [default|race|fuzz] [leg|all]");
@@ -151,13 +214,7 @@ function main() {
   const label = leg === "all" ? `${os} (${mode})` : `${os} (${mode}, ${leg})`;
   const result = compare(found, JSON.parse(readFileSync(EXPECTED, "utf8")), os, mode, leg);
   for (const entry of result.stale) console.log(`::notice title=expected gap did not occur on ${label}::${entry}`);
-  const unexpected = [...result.unexpectedGaps, ...result.unexpectedSkips.map((s) => `skipped: ${s}`)];
-  if (unexpected.length) {
-    for (const entry of unexpected) console.log(`::error title=unexpected NOT COVERED on ${label}::${entry}`);
-    console.error(`${unexpected.length} gate(s) did not run that ${path.basename(EXPECTED)} does not expect on ${label}.`);
-    console.error("Make the gate run, or list it there with the reason it cannot.");
-    process.exit(1);
-  }
+  failOnUnexpected(result, label);
   console.log(`Every gap on ${label} is expected (${found.gaps.length} gate(s), ${found.skips.length} skip(s)).`);
 }
 

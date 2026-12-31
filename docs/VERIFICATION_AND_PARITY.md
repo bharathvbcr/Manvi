@@ -254,11 +254,15 @@ The suite runs once, as `go test -json`, and the skip report and the
 cross-boundary counts read that run's events rather than running it again.
 
 In CI, `scripts/check-verify-log.sh` runs after `verify.sh` in every job that
-runs it, including the nightly `--race` and `--fuzz` jobs, and fails the job on
+runs it, including the nightly `--fuzz` job, and fails the job on
 a missing analysis tool or on any NOT COVERED line or skipped test that
 `scripts/verify-expected-gaps.json` does not list for that runner, mode and leg
 (for example, `TestAdvB31StreamedListingNonUTF8Name` on `macos-latest`, where
 APFS refuses non-UTF-8 directory names while Linux runs the test).
+The nightly race shards run `go test` without `verify.sh`; there,
+`scripts/check-verify-gaps.mjs --go-json` reads each shard's event stream and
+fails it on the same terms: a skipped test that is not listed, or a stream that
+holds no test result.
 A leg run prints `leg: <name> (<n> step(s) ran)` before its verdict, and the
 guard refuses a log without that line, a log that names another leg, and a leg
 that ran no step, so a job handed the wrong leg, or a leg whose region wrappers

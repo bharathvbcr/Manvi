@@ -402,6 +402,8 @@ on a daily schedule (`schedule`) and on demand through **Run workflow**
   running `devcouncil` in two halves (`-run "^Test[A-G]"` and `-skip
   "^Test[A-G]"`) under DevCouncil's cgo environment and streaming `go test
   -json` through `scripts/go-test-report.mjs` into `$GITHUB_STEP_SUMMARY`.
+  A shard fails when a test it skipped is not listed in
+  `scripts/verify-expected-gaps.json`, or when it ran no test.
   `scripts/verify-lib.test.mjs` enforces that every package in `manvi/` belongs
   to exactly one shard and that the workflow matrix matches
   `scripts/go-race-shard.sh --list-shards`. To run a single shard locally:
