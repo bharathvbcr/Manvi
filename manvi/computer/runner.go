@@ -278,7 +278,16 @@ func ownedObservation(o Observation) Observation {
 	o.Surface = o.Surface.Clone()
 	if o.Screenshot != nil {
 		sc := *o.Screenshot
+		if sc.DeltaRect != nil {
+			rect := *sc.DeltaRect
+			sc.DeltaRect = &rect
+		}
 		o.Screenshot = &sc
+	}
+	if o.ChangedRect != nil {
+		// Preserve the difference between nil and an explicit empty rectangle.
+		rect := append([]uint32{}, (*o.ChangedRect)...)
+		o.ChangedRect = &rect
 	}
 	nodes := make([]Node, len(o.Nodes))
 	for i, n := range o.Nodes {

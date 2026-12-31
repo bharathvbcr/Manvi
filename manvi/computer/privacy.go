@@ -185,6 +185,10 @@ func sanitizeFrame(raw Observation, policy PrivacyPolicy, digest bool) (Observat
 	}
 	out := raw
 	out.Surface = raw.Surface.Clone()
+	if raw.ChangedRect != nil {
+		rect := append([]uint32{}, (*raw.ChangedRect)...)
+		out.ChangedRect = &rect
+	}
 	out.Nodes = make([]Node, len(raw.Nodes))
 	out.Surface.Title = policy.Scrub(out.Surface.Title)
 	if out.Surface.URL != "" {

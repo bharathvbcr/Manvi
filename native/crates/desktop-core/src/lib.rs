@@ -437,6 +437,10 @@ pub struct Screenshot {
     pub base64: String,
     pub width: u32,
     pub height: u32,
+    /// When `screen.delta` is negotiated and a cropped region payload is transmitted,
+    /// `[x, y, w, h]` specifies the destination rectangle within the full `width x height` frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_rect: Option<[u32; 4]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -467,6 +471,16 @@ pub struct Observation {
     pub pointer_motion: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub truncated_reason: Option<String>,
+    /// Bounding box `[x, y, w, h]` of changed pixels when `screen.delta` is negotiated,
+    /// or `Some(vec![])` when unchanged or heartbeat. `None` for legacy full-frame sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_rect: Option<Vec<u32>>,
+    /// Freshness timestamp (epoch ms) updated even when unchanged frames skip image encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_t: Option<u64>,
+    /// True when this observation is a periodic full-frame heartbeat emitted after 1s unchanged.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub heartbeat: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -584,6 +598,9 @@ pub struct Attach {
     /// Trusted host policy; only these exact named controls allow read-effect input without approval.
     #[serde(default)]
     pub read_only_targets: Vec<Selector>,
+    /// Optional additive capabilities requested by the host (e.g. `"screen.delta"`).
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1186,6 +1203,9 @@ mod tests {
             input_stamp: None,
             pointer_motion: false,
             truncated_reason: None,
+            changed_rect: None,
+            verified_t: None,
+            heartbeat: false,
         };
         let encoded = serde_json::to_value(&obs).unwrap();
         assert!(encoded.get("screenshot").is_none());
