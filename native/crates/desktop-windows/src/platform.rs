@@ -15,6 +15,7 @@ use std::{
     ffi::c_void,
     io::{self, Cursor},
     mem::size_of,
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -24,7 +25,8 @@ use windows::{
         Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
             CreatePen, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW,
-            FillRect, GetDC, GetDIBits, HBITMAP, HDC, HGDIOBJ, PS_SOLID, Rectangle, ReleaseDC,
+            FillRect, GetDC, GetDIBits, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ,
+            MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, PS_SOLID, Rectangle, ReleaseDC,
             SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
         },
         Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
@@ -34,7 +36,7 @@ use windows::{
                 CoUninitialize,
             },
             Threading::{
-                GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
+                GetCurrentThreadId, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
                 PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
             },
         },
@@ -62,15 +64,16 @@ use windows::{
                 MOUSEINPUT, SendInput, VIRTUAL_KEY,
             },
             WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GA_ROOT, GetAncestor,
-                GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowTextW,
-                GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindowVisible, LWA_COLORKEY,
+                CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
+                GA_ROOT, GetAncestor, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+                GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST, IsIconic,
+                IsWindowVisible, LWA_COLORKEY, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
                 RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
                 SM_YVIRTUALSCREEN, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
                 SetForegroundWindow, SetLayeredWindowAttributes, SetWindowDisplayAffinity,
-                SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WNDCLASSW, WS_EX_LAYERED,
-                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-                WindowFromPoint,
+                SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_QUIT, WM_USER,
+                WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                WS_EX_TRANSPARENT, WS_POPUP, WindowFromPoint,
             },
         },
     },
@@ -1257,6 +1260,29 @@ unsafe extern "system" fn overlay_wnd_proc(
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
+/// The top and bottom of the monitor that shows most of `bounds`. A monitor above
+/// the primary one has negative coordinates.
+fn monitor_span(bounds: &Bounds) -> (i32, i32) {
+    let rect = RECT {
+        left: bounds.x.round() as i32,
+        top: bounds.y.round() as i32,
+        right: (bounds.x + bounds.width).round() as i32,
+        bottom: (bounds.y + bounds.height).round() as i32,
+    };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return (info.rcMonitor.top, info.rcMonitor.bottom);
+        }
+        let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        (top, top + GetSystemMetrics(SM_CYVIRTUALSCREEN))
+    }
+}
+
 struct LayeredOverlay {
     hwnd: HWND,
 }
@@ -1301,7 +1327,7 @@ impl LayeredOverlay {
     }
 
     fn show(&self, frame: &OverlayFrame) -> Result<()> {
-        let OverlayFrame { bounds, label, rgb } = frame;
+        let OverlayFrame { label, rgb, .. } = frame;
         let [r, g, b] = rgb.map(u32::from);
         let mut tint = COLORREF(b << 16 | g << 8 | r);
         if tint == COLORREF(0x00FF_00FF) {
@@ -1313,17 +1339,17 @@ impl LayeredOverlay {
         } else {
             0x00FF_FFFF
         });
-        let label_h = if label.is_empty() { 0 } else { 22 };
-        let x = bounds.x.round() as i32;
-        let y = (bounds.y.round() as i32 - label_h).max(0);
-        let w = bounds.width.round().max(4.0) as i32;
-        let h = (bounds.height.round().max(4.0) as i32) + label_h;
+        const LABEL_HEIGHT: i32 = 22;
+        let label_h = if label.is_empty() { 0 } else { LABEL_HEIGHT };
+        let (top, bottom) = monitor_span(&frame.bounds);
+        let layout = frame.layout(LABEL_HEIGHT, top, bottom);
+        let (w, h) = (layout.width, layout.height);
         unsafe {
             SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
-                x,
-                y,
+                layout.x,
+                layout.y,
                 w,
                 h,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
@@ -1343,16 +1369,22 @@ impl LayeredOverlay {
                 let _ = DeleteObject(key_brush.into());
                 let pen = CreatePen(PS_SOLID, 3, tint);
                 let old_pen = SelectObject(dc, pen.into());
-                let _ = Rectangle(dc, 1, label_h + 1, w - 1, h - 1);
+                let _ = Rectangle(
+                    dc,
+                    1,
+                    layout.box_y + 1,
+                    w - 1,
+                    layout.box_y + layout.box_height - 1,
+                );
                 SelectObject(dc, old_pen);
                 let _ = DeleteObject(pen.into());
                 if label_h > 0 {
                     let bar_brush = CreateSolidBrush(tint);
                     let bar = RECT {
                         left: 0,
-                        top: 0,
+                        top: layout.label_y,
                         right: w,
-                        bottom: label_h,
+                        bottom: layout.label_y + label_h,
                     };
                     FillRect(dc, &bar, bar_brush);
                     let _ = DeleteObject(bar_brush.into());
@@ -1361,9 +1393,9 @@ impl LayeredOverlay {
                     let mut wide: Vec<u16> = label.encode_utf16().take(128).collect();
                     let mut text_rect = RECT {
                         left: 4,
-                        top: 2,
+                        top: layout.label_y + 2,
                         right: w - 4,
-                        bottom: label_h,
+                        bottom: layout.label_y + label_h,
                     };
                     let _ = DrawTextW(dc, &mut wide, &mut text_rect, Default::default());
                 }
@@ -1386,8 +1418,30 @@ pub fn run_overlay_worker() -> Result<()> {
     unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+    // A top-level window must have its messages taken all the time: Windows calls one
+    // that does not hung, and a broadcast sent to every window waits for it. So this
+    // thread owns the window and only pumps, and another one reads commands.
+    let mut message = MSG::default();
+    let window_thread = unsafe {
+        // Creates this thread's queue, so that no wake is posted before it exists.
+        let _ = PeekMessageW(&mut message, None, WM_USER, WM_USER, PM_NOREMOVE);
+        GetCurrentThreadId()
+    };
+    let (frames, incoming) = mpsc::channel::<(Option<OverlayFrame>, mpsc::Sender<Result<()>>)>();
+    let commands = thread::spawn(move || {
+        let served = serve_overlays(io::stdin().lock(), io::stdout(), |frame| {
+            let stopped = || err("overlay_stopped", "The overlay window thread ended");
+            let (reply, rendered) = mpsc::channel();
+            frames.send((frame, reply)).map_err(|_| stopped())?;
+            unsafe { PostThreadMessageW(window_thread, WM_APP, WPARAM(0), LPARAM(0)) }
+                .map_err(native)?;
+            rendered.recv().map_err(|_| stopped())?
+        });
+        let _ = unsafe { PostThreadMessageW(window_thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        served
+    });
     let mut overlay: Option<LayeredOverlay> = None;
-    serve_overlays(io::stdin().lock(), io::stdout(), |frame| {
+    let mut render = |frame: Option<OverlayFrame>| {
         let Some(frame) = frame else {
             overlay = None;
             return Ok(());
@@ -1399,7 +1453,21 @@ pub fn run_overlay_worker() -> Result<()> {
         window.show(&frame)?;
         overlay = Some(window);
         Ok(())
-    })
+    };
+    // Zero is WM_QUIT and -1 a failure; both end the pump.
+    while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
+        if message.hwnd.is_invalid() && message.message == WM_APP {
+            while let Ok((frame, reply)) = incoming.try_recv() {
+                let _ = reply.send(render(frame));
+            }
+        } else {
+            unsafe { DispatchMessageW(&message) };
+        }
+    }
+    drop(incoming);
+    commands
+        .join()
+        .map_err(|_| err("overlay_stopped", "The overlay command thread failed"))?
 }
 
 fn windows_key_input(

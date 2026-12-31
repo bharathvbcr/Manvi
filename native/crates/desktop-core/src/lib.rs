@@ -915,6 +915,56 @@ pub struct OverlayFrame {
     pub rgb: [u8; 3],
 }
 
+/// Where an overlay window and its two parts go: the box always exactly on the
+/// target, the label wherever the screen has room for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverlayLayout {
+    /// Screen position and size of the window that holds both parts.
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    /// Offsets of the box and the label from the top of that window.
+    pub box_y: i32,
+    pub label_y: i32,
+    pub box_height: i32,
+}
+
+impl OverlayFrame {
+    /// Lays the label out above the target, below it when the screen between
+    /// `screen_top` and `screen_bottom` ends first, and over its upper edge when
+    /// neither side has room. The screen's top is negative on a monitor placed
+    /// above the primary one.
+    pub fn layout(&self, label_height: i32, screen_top: i32, screen_bottom: i32) -> OverlayLayout {
+        let label_height = if self.label.is_empty() {
+            0
+        } else {
+            label_height
+        };
+        let top = self.bounds.y.round() as i32;
+        let box_height = (self.bounds.height.round() as i32).max(4);
+        let above = top.saturating_sub(label_height) >= screen_top;
+        let below = top.saturating_add(box_height).saturating_add(label_height) <= screen_bottom;
+        let (y, height, box_y, label_y) = if above {
+            let y = top.saturating_sub(label_height);
+            (y, box_height.saturating_add(label_height), label_height, 0)
+        } else if below {
+            (top, box_height.saturating_add(label_height), 0, box_height)
+        } else {
+            (top, box_height.max(label_height), 0, 0)
+        };
+        OverlayLayout {
+            x: self.bounds.x.round() as i32,
+            y,
+            width: (self.bounds.width.round() as i32).max(4),
+            height,
+            box_y,
+            label_y,
+            box_height,
+        }
+    }
+}
+
 /// Serves overlay commands, one JSON line each, until the broker closes `input`.
 /// `render` shows a frame in place of the previous one, or removes it for `None`.
 pub fn serve_overlays(
@@ -1956,6 +2006,38 @@ mod tests {
         };
         assert!(clear.validate().is_ok());
     }
+    #[test]
+    fn overlay_box_stays_on_its_target_wherever_the_label_goes() {
+        let frame = |y: f64, height: f64, label: &str| OverlayFrame {
+            bounds: Bounds {
+                x: 40.0,
+                y,
+                width: 200.0,
+                height,
+            },
+            label: label.into(),
+            rgb: [0, 0, 0],
+        };
+        for (y, height, top, bottom) in [
+            (300.0, 30.0, 0, 1080),
+            (4.0, 30.0, 0, 1080),
+            (0.0, 1080.0, 0, 1080),
+            // A monitor above the primary one.
+            (-900.0, 30.0, -1080, 0),
+            (-1078.0, 30.0, -1080, 0),
+        ] {
+            let layout = frame(y, height, "Click here").layout(22, top, bottom);
+            assert_eq!(layout.y + layout.box_y, y as i32, "box at {y}");
+            assert_eq!(layout.box_height, height as i32);
+            let label = layout.y + layout.label_y;
+            assert!(label >= top && label + 22 <= bottom, "label at {label}");
+            assert!(layout.label_y + 22 <= layout.height);
+            assert!(layout.box_y + layout.box_height <= layout.height);
+        }
+        let plain = frame(4.0, 30.0, "").layout(22, 0, 1080);
+        assert_eq!((plain.y, plain.height, plain.box_y), (4, 30, 0));
+    }
+
     #[test]
     fn overlay_worker_renders_replaces_and_clears() {
         let lines = [
