@@ -1,6 +1,9 @@
 //! The wire shapes the Go host and this broker must agree on. The host's
 //! `TestWireFixtures` reads the same file.
-use desktop_core::{OverlayCommand, OverlayReceipt};
+use desktop_core::{
+    DomQueryRequest, DomQueryResult, DomWriteRequest, DomWriteResult, FlowStateSnapshot,
+    OverlayCommand, OverlayReceipt, ReadbackResult,
+};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
@@ -45,6 +48,12 @@ fn wire_fixtures_round_trip() {
             let again = match kind.as_str() {
                 "overlay_command" => round_trip::<OverlayCommand>(sample),
                 "overlay_receipt" => round_trip::<OverlayReceipt>(sample),
+                "dom_query_request" => round_trip::<DomQueryRequest>(sample),
+                "dom_query_result" => round_trip::<DomQueryResult>(sample),
+                "dom_write_request" => round_trip::<DomWriteRequest>(sample),
+                "dom_write_result" => round_trip::<DomWriteResult>(sample),
+                "readback_result" => round_trip::<ReadbackResult>(sample),
+                "flow_state" => round_trip::<FlowStateSnapshot>(sample),
                 other => panic!("no type for fixture {other}"),
             };
             assert_eq!(meaning(again), meaning(sample.clone()), "{kind}");

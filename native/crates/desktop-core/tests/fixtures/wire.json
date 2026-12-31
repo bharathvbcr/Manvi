@@ -7,5 +7,23 @@
   ],
   "overlay_receipt": [
     {"action_id": "run:1", "verb": "highlight", "rendered": true, "click_through": true, "focus_preserved": true, "dispatched_at_ms": 5}
+  ],
+  "dom_query_request": [
+    {"expected_origin": "https://a.example", "selector": {"css_selector": "input", "shadow_path": ["x-form"], "frame_id": 3, "frame_origin": "https://a.example", "role": "textbox", "name": "Email", "identifier": "email"}, "budget": {"max_depth": 2, "max_nodes": 500, "max_ms": 50}}
+  ],
+  "dom_query_result": [
+    {"origin": "https://a.example", "url": "https://a.example/f", "nodes": [{"id": "n1", "tag": "input", "role": "textbox", "name": "Email", "value": "a", "shadow_depth": 1, "in_closed_shadow": true, "frame_id": 3, "frame_origin": "https://a.example", "editable": true, "disabled": false}], "scanned_nodes": 9, "truncated": true, "halt_reason": "expired"}
+  ],
+  "dom_write_request": [
+    {"expected_origin": "https://a.example", "selector": {"css_selector": "input", "shadow_path": ["x-form"], "frame_id": 3, "frame_origin": "https://a.example", "role": "textbox", "name": "Email", "identifier": "email"}, "value": "a", "verify_readback": true, "budget": {"max_depth": 2, "max_nodes": 500, "max_ms": 50}}
+  ],
+  "dom_write_result": [
+    {"origin": "https://a.example", "url": "https://a.example/f", "written": true, "readback_held": true, "checks": [{"label": "Email", "held": true, "expected_value": "a", "actual_value": "a", "user_edited": true}], "halt_reason": "fill_error"}
+  ],
+  "readback_result": [
+    {"origin": "https://a.example", "url": "https://a.example/f", "all_held": true, "checks": [{"label": "Email", "held": true, "expected_value": "a", "actual_value": "a", "user_edited": true}], "halt_reason": "missed_fields"}
+  ],
+  "flow_state": [
+    {"transport": "bidi", "origin": "https://a.example", "url": "https://a.example/f", "step_count": 1, "max_steps": 5, "frames": [{"frame_id": 3, "origin": "https://a.example", "missed_count": 1, "file_missing": true, "validation_error": "Required", "auth_gate": "mfa", "has_final_submit": true, "advance_count": 2, "advance_label": "Next", "step_signature": "s", "has_fields": true}], "halt_reason": "mfa_or_captcha", "halt_detail": "code"}
   ]
 }

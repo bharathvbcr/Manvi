@@ -1,4 +1,5 @@
 //! Versioned native desktop contracts. Platform handles never cross this boundary.
+pub mod browser;
 mod capture_flow;
 mod chord;
 mod frame;
@@ -8,6 +9,12 @@ mod privacy;
 mod sandbox;
 mod sandbox_io;
 mod visual;
+pub use browser::{
+    BrowserDomAdapter, BrowserTransportKind, COMPOSED_MAX_DEPTH, COMPOSED_MAX_MS,
+    COMPOSED_MAX_NODES, DomBudget, DomNode, DomQueryRequest, DomQueryResult, DomSelector,
+    DomWriteRequest, DomWriteResult, FlowHaltReason, FlowStateSnapshot, FrameStepEvaluation,
+    ReadbackCheck, ReadbackResult,
+};
 pub use capture_flow::{
     ATTACH_SETTLE, BracketedObservation, CaptureSource, DeltaObservation, OBSERVE_SETTLE_MS,
     PreviousObservation, SemanticObservation, SettlePolicy, TreeRead, observe_bracketed,
@@ -888,6 +895,10 @@ pub enum ActionKind {
     RunCommand,
     RunScript,
     EvalBrowserScript,
+    DomQuery,
+    DomWrite,
+    DomReadback,
+    DomFrameState,
 }
 
 impl ActionKind {
@@ -895,6 +906,14 @@ impl ActionKind {
         matches!(
             self,
             Self::RunCommand | Self::RunScript | Self::EvalBrowserScript
+        )
+    }
+
+    /// Actions on a web page's DOM, which only a [`BrowserDomAdapter`] performs.
+    pub fn is_dom(&self) -> bool {
+        matches!(
+            self,
+            Self::DomQuery | Self::DomWrite | Self::DomReadback | Self::DomFrameState
         )
     }
 }

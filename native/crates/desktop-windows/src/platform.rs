@@ -1001,6 +1001,15 @@ fn act(
             ActionKind::TypeText | ActionKind::Click | ActionKind::Scroll if background => {
                 act_in_background(automation, &element, target, action, expected_input)?;
             }
+            ActionKind::DomQuery
+            | ActionKind::DomWrite
+            | ActionKind::DomReadback
+            | ActionKind::DomFrameState => {
+                return Err(err(
+                    "unsupported_action",
+                    "DOM actions require a browser DOM adapter",
+                ));
+            }
             ActionKind::TypeText | ActionKind::Click | ActionKind::Scroll => {
                 if !fresh.foreground || GetForegroundWindow() != hwnd(window.window_id)? {
                     return Err(err(

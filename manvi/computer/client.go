@@ -402,6 +402,9 @@ type Observation struct {
 	OCRError string `json:"ocr_error,omitempty"`
 	// Timings is how long the phases took. A phase that did not run is nil.
 	Timings *ObservationTimings `json:"timings,omitempty"`
+	// Transport is what a BrowserAdapter read the page through; the page itself is
+	// the Surface.
+	Transport BrowserTransportKind `json:"transport,omitempty"`
 }
 type Selector struct {
 	Visual       *workflow.VisualAnchor `json:"visual,omitempty"`
@@ -409,6 +412,11 @@ type Selector struct {
 	Name         string                 `json:"name,omitempty"`
 	Identifier   string                 `json:"identifier,omitempty"`
 	AncestorName string                 `json:"ancestor_name,omitempty"`
+	// The rest addresses a page element for a BrowserAdapter. The native broker
+	// refuses a selector that has any of it.
+	CSSSelector string `json:"css_selector,omitempty"`
+	ShadowPath  string `json:"shadow_path,omitempty"`
+	FrameOrigin string `json:"frame_origin,omitempty"`
 }
 
 type NetworkEgressRule struct {

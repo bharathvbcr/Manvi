@@ -1145,6 +1145,15 @@ async fn act(
             .await?;
             used_xtest = true;
         }
+        ActionKind::DomQuery
+        | ActionKind::DomWrite
+        | ActionKind::DomReadback
+        | ActionKind::DomFrameState => {
+            return Err(err(
+                "unsupported_action",
+                "DOM actions require a browser DOM adapter",
+            ));
+        }
     }
     let post_stamp = if used_xtest {
         // The input is already delivered: a baseline that cannot be read must

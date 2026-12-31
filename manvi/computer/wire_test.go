@@ -56,8 +56,14 @@ func TestWireFixtures(t *testing.T) {
 		t.Fatal(err)
 	}
 	types := map[string]func() any{
-		"overlay_command": func() any { return new(OverlayCommand) },
-		"overlay_receipt": func() any { return new(OverlayReceipt) },
+		"overlay_command":   func() any { return new(OverlayCommand) },
+		"overlay_receipt":   func() any { return new(OverlayReceipt) },
+		"dom_query_request": func() any { return new(DOMQueryRequest) },
+		"dom_query_result":  func() any { return new(DOMQueryResult) },
+		"dom_write_request": func() any { return new(DOMWriteRequest) },
+		"dom_write_result":  func() any { return new(DOMWriteResult) },
+		"readback_result":   func() any { return new(ReadbackResult) },
+		"flow_state":        func() any { return new(FlowStateSnapshot) },
 	}
 	var fixtures map[string][]json.RawMessage
 	if err := json.Unmarshal(raw, &fixtures); err != nil {

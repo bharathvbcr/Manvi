@@ -1197,6 +1197,15 @@ fn act(
         {
             pointer_motion |= act_in_background(&element, &final_node, action, expected_input)?;
         }
+        ActionKind::DomQuery
+        | ActionKind::DomWrite
+        | ActionKind::DomReadback
+        | ActionKind::DomFrameState => {
+            return Err(err(
+                "unsupported_action",
+                "DOM actions require a browser DOM adapter",
+            ));
+        }
         ActionKind::TypeText | ActionKind::Click | ActionKind::Scroll => {
             if !foreground {
                 return Err(err(

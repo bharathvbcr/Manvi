@@ -1061,6 +1061,12 @@ fn dispatch(
                     "Human input requires pausing automation first",
                 ));
             }
+            if action.kind.is_dom() {
+                return Err(error(
+                    "unsupported_action",
+                    "DOM actions require a browser DOM adapter",
+                ));
+            }
             let observed = observation(session, &action.observation_id)?;
             if !observed.complete {
                 return Err(error(
@@ -3832,5 +3838,16 @@ mod tests {
             .unwrap();
         assert_eq!(cleared["verb"], "clear");
         assert!(sessions["session"].overlay.is_none());
+    }
+
+    #[test]
+    fn dom_actions_are_refused_before_a_helper_starts() {
+        for kind in ["dom_query", "dom_write", "dom_readback", "dom_frame_state"] {
+            let (mut sessions, mut act) = fixture();
+            act.payload["kind"] = json!(kind);
+            let refused = dispatch_without_helper(&act, &mut sessions).unwrap_err();
+            assert_eq!(refused.code, "unsupported_action", "{kind}");
+            assert_eq!(refused.delivery, Delivery::NotSent);
+        }
     }
 }
