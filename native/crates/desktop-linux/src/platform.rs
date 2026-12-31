@@ -3,7 +3,7 @@ use atspi::{
     AccessibilityConnection, CoordType, Interface, ObjectRefOwned, Role, State,
     proxy::{
         accessible::ObjectRefExt, action::ActionProxy, component::ComponentProxy,
-        editable_text::EditableTextProxy, text::TextProxy,
+        editable_text::EditableTextProxy, text::TextProxy, value::ValueProxy,
     },
     zbus::{self, proxy::CacheProperties},
 };
@@ -11,29 +11,34 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use desktop_core::{
     Action, ActionKind, ActionReadback, Attach, Bounds, Delivery, DesktopError, MAX_DEPTH,
     MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, NodeHandle, OBSERVE_SETTLE_MS, Observation,
-    ObservationTimings, READBACK_POLL_INTERVAL_MS, READBACK_WINDOW_MS, Receipt, ReceiptTimings,
-    ResolvedTarget, Result, Screenshot, Surface, VisualAnchor, VisualMatch, Window, WorkerRequest,
-    bounded_text, elapsed_ms, err, evaluate_readback_snapshot, now_ms, revalidate_visual,
-    same_target, state_difference, state_fingerprint, validate_state,
+    ObservationTimings, Overlay, READBACK_POLL_INTERVAL_MS, READBACK_WINDOW_MS, Receipt,
+    ReceiptTimings, ResolvedTarget, Response, Result, Screenshot, SessionMode, Surface,
+    VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_text, elapsed_ms, err,
+    evaluate_readback_snapshot, now_ms, revalidate_visual, same_target, state_difference,
+    state_fingerprint, validate_state,
 };
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
-    io::Cursor,
+    io::{self, BufRead, BufReader, Cursor, Write},
     time::{Duration, Instant},
 };
 use x11rb::{
     connection::Connection,
     protocol::{
+        shape::{ConnectionExt as ShapeExt, SK, SO},
         xproto::{
-            AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, ImageFormat as XImageFormat,
-            ImageOrder, MapState, WindowClass,
+            AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt, CreateGCAux,
+            CreateWindowAux, EventMask, ImageFormat as XImageFormat, ImageOrder, MapState,
+            PropMode, Rectangle, StackMode, WindowClass,
         },
         xtest::ConnectionExt as XTestExt,
     },
     rust_connection::RustConnection,
 };
+
+const GUIDE_OVERLAY_ATOM: &str = "_MANVI_GUIDE_OVERLAY";
 
 fn native(e: impl std::fmt::Display) -> DesktopError {
     err("native_api", e.to_string())
@@ -228,6 +233,7 @@ impl Display {
                 "Cannot establish window stacking order",
             )
         })?;
+        let overlay_atom = self.atom(GUIDE_OVERLAY_ATOM)?;
         for id in &children[position + 1..] {
             let attrs = self
                 .connection
@@ -236,6 +242,15 @@ impl Display {
                 .reply()
                 .map_err(native)?;
             if attrs.map_state != MapState::VIEWABLE || attrs.class == WindowClass::INPUT_ONLY {
+                continue;
+            }
+            // Click-through guide overlays tag themselves so they never trigger window_occluded.
+            if let Ok(cookie) =
+                self.connection
+                    .get_property(false, *id, overlay_atom, AtomEnum::CARDINAL, 0, 1)
+                && let Ok(reply) = cookie.reply()
+                && reply.value32().and_then(|mut it| it.next()) == Some(1)
+            {
                 continue;
             }
             let geometry = self
@@ -770,6 +785,88 @@ async fn tree(
     }
     Ok((nodes, objects, complete))
 }
+async fn value_proxy<'a>(
+    connection: &'a AccessibilityConnection,
+    object: &'a ObjectRefOwned,
+) -> Result<ValueProxy<'a>> {
+    ValueProxy::builder(connection.connection())
+        .destination(object.name_as_str().ok_or_else(|| {
+            err(
+                "accessibility_target",
+                "AT-SPI target has no bus destination",
+            )
+        })?)
+        .map_err(native)?
+        .path(object.path_as_str())
+        .map_err(native)?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await
+        .map_err(native)
+}
+
+async fn try_atspi_value_scroll(
+    connection: &AccessibilityConnection,
+    candidate: &ObjectRefOwned,
+    scroll_y: i32,
+) -> Result<bool> {
+    let proxy = candidate
+        .as_accessible_proxy(connection.connection())
+        .await
+        .map_err(native)?;
+    let interfaces = proxy.get_interfaces().await.map_err(native)?;
+    if !interfaces.contains(Interface::Value) {
+        return Ok(false);
+    }
+    let val = value_proxy(connection, candidate).await?;
+    let current = val.current_value().await.map_err(native)?;
+    let min = val.minimum_value().await.map_err(native)?;
+    let max = val.maximum_value().await.map_err(native)?;
+    let step = val.minimum_increment().await.unwrap_or(0.0);
+    let delta = if step.is_finite() && step > 0.0 {
+        step * f64::from(-scroll_y)
+    } else if (max - min).is_finite() && max > min {
+        ((max - min) * 0.05) * f64::from(-scroll_y)
+    } else {
+        f64::from(-scroll_y)
+    };
+    // The range comes from the application: clamp would panic on a NaN or inverted one.
+    if !current.is_finite() || !min.is_finite() || !max.is_finite() || min > max {
+        return Ok(false);
+    }
+    let next = (current + delta).clamp(min, max);
+    val.set_current_value(next)
+        .await
+        .map_err(|e| native(e).uncertain())?;
+    Ok(true)
+}
+
+async fn try_atspi_background_scroll(
+    connection: &AccessibilityConnection,
+    object: &ObjectRefOwned,
+    scroll_y: i32,
+) -> Result<bool> {
+    if try_atspi_value_scroll(connection, object, scroll_y).await? {
+        return Ok(true);
+    }
+    let proxy = object
+        .as_accessible_proxy(connection.connection())
+        .await
+        .map_err(native)?;
+    if let Ok(children) = proxy.get_children().await {
+        for child in children.into_iter().take(64) {
+            if let Ok(cproxy) = child.as_accessible_proxy(connection.connection()).await
+                && cproxy.get_role().await.ok() == Some(Role::ScrollBar)
+                && try_atspi_value_scroll(connection, &child, scroll_y).await?
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn act(
     display: &Display,
     connection: &AccessibilityConnection,
@@ -778,7 +875,14 @@ async fn act(
     action: &Action,
     expected_state: &str,
     expected_nodes: &[Node],
+    mode: SessionMode,
 ) -> Result<Receipt> {
+    if mode == SessionMode::Guide {
+        return Err(err(
+            "mode_violation",
+            "Guide sessions cannot dispatch input actions",
+        ));
+    }
     action.validate()?;
     let fresh = display.window(u32::try_from(window.window_id).map_err(native)?)?;
     if fresh.process_identity != window.process_identity || !fresh.bounds.near(window.bounds, 1.0) {
@@ -801,6 +905,9 @@ async fn act(
     }
     let object = &objects[index];
     let dispatched_at_ms = now_ms();
+    if mode == SessionMode::DryRun {
+        return Ok(Receipt::dry_run(action, dispatched_at_ms, false));
+    }
     let dispatch_started = Instant::now();
     match action.kind {
         ActionKind::Press => {
@@ -838,6 +945,12 @@ async fn act(
                 .await
                 .map_err(native)?;
             if !interfaces.contains(Interface::EditableText) {
+                if mode == SessionMode::Background {
+                    return Err(err(
+                        "foreground_mismatch",
+                        "Background text entry requires AT-SPI EditableText support",
+                    ));
+                }
                 keyboard_text(display, connection, &fresh, object, node, action).await?;
             } else if !editable_proxy(connection, object)
                 .await?
@@ -861,36 +974,69 @@ async fn act(
                 .as_accessible_proxy(connection.connection())
                 .await
                 .map_err(native)?;
-            if !proxy
-                .get_state()
-                .await
-                .map_err(native)?
-                .contains(State::Focused)
-            {
-                return Err(err(
-                    "focus_required",
-                    "Text insertion requires the target already focused",
-                ));
-            }
             let text = action
                 .text
                 .as_deref()
                 .ok_or_else(|| err("invalid_action", "Text required"))?;
-            let caret = text_proxy(connection, object)
-                .await?
-                .caret_offset()
-                .await
-                .map_err(native)?;
             let interfaces = proxy.get_interfaces().await.map_err(native)?;
-            if !interfaces.contains(Interface::EditableText) {
-                keyboard_text(display, connection, &fresh, object, node, action).await?;
-            } else if !editable_proxy(connection, object)
-                .await?
-                .insert_text(caret, text, text.chars().count() as i32)
-                .await
-                .map_err(|e| native(e).uncertain())?
+            if mode == SessionMode::Background {
+                if !interfaces.contains(Interface::EditableText) {
+                    return Err(err(
+                        "foreground_mismatch",
+                        "Background text entry requires AT-SPI EditableText support",
+                    ));
+                }
+                let offset = if let Ok(tp) = text_proxy(connection, object).await {
+                    tp.character_count().await.unwrap_or(0).max(0)
+                } else {
+                    0
+                };
+                if !editable_proxy(connection, object)
+                    .await?
+                    .insert_text(offset, text, text.chars().count() as i32)
+                    .await
+                    .map_err(|e| native(e).uncertain())?
+                {
+                    return Err(err("action_failed", "AT-SPI rejected text insertion").uncertain());
+                }
+            } else {
+                if !proxy
+                    .get_state()
+                    .await
+                    .map_err(native)?
+                    .contains(State::Focused)
+                {
+                    return Err(err(
+                        "focus_required",
+                        "Text insertion requires the target already focused",
+                    ));
+                }
+                let caret = text_proxy(connection, object)
+                    .await?
+                    .caret_offset()
+                    .await
+                    .map_err(native)?;
+                if !interfaces.contains(Interface::EditableText) {
+                    keyboard_text(display, connection, &fresh, object, node, action).await?;
+                } else if !editable_proxy(connection, object)
+                    .await?
+                    .insert_text(caret, text, text.chars().count() as i32)
+                    .await
+                    .map_err(|e| native(e).uncertain())?
+                {
+                    return Err(err("action_failed", "AT-SPI rejected text insertion").uncertain());
+                }
+            }
+        }
+        ActionKind::Click | ActionKind::Scroll if mode == SessionMode::Background => {
+            if !matches!(action.kind, ActionKind::Scroll)
+                || !try_atspi_background_scroll(connection, object, action.scroll_y.unwrap_or(0))
+                    .await?
             {
-                return Err(err("action_failed", "AT-SPI rejected text insertion").uncertain());
+                return Err(err(
+                    "foreground_mismatch",
+                    "Physical pointer input is unavailable in background mode",
+                ));
             }
         }
         ActionKind::Click | ActionKind::Scroll => {
@@ -1190,7 +1336,20 @@ async fn act_visual(
     action: &Action,
     expected_state: &str,
     expected_nodes: &[Node],
+    mode: SessionMode,
 ) -> Result<Receipt> {
+    if mode == SessionMode::Guide {
+        return Err(err(
+            "mode_violation",
+            "Guide sessions cannot dispatch input actions",
+        ));
+    }
+    if mode == SessionMode::Background {
+        return Err(err(
+            "foreground_mismatch",
+            "Visual actions require foreground drive mode",
+        ));
+    }
     let fresh = display.window(u32::try_from(window.window_id).map_err(native)?)?;
     if fresh.process_identity != window.process_identity
         || !fresh.bounds.near(window.bounds, 0.0)
@@ -1201,7 +1360,7 @@ async fn act_visual(
             "Visual window identity or geometry changed",
         ));
     }
-    if !fresh.foreground {
+    if mode == SessionMode::Drive && !fresh.foreground {
         return Err(err(
             "foreground_mismatch",
             "Visual action requires the foreground window",
@@ -1217,10 +1376,13 @@ async fn act_visual(
     validate_state(expected_nodes, &nodes, expected_state)?;
     let capture = display.capture(&fresh)?;
     let (x, y) = revalidate_visual(&fresh, &capture, anchor, visual, action)?;
+    let dispatched_at_ms = now_ms();
+    if mode == SessionMode::DryRun {
+        return Ok(Receipt::dry_run(action, dispatched_at_ms, false));
+    }
     let mut derived = action.clone();
     derived.x = Some(x);
     derived.y = Some(y);
-    let dispatched_at_ms = now_ms();
     let dispatch_started = Instant::now();
     display.pointer(&fresh, visual.screen_bounds, &derived, || {
         let after = display.window(u32::try_from(window.window_id).map_err(native)?)?;
@@ -1394,6 +1556,7 @@ async fn execute_async(request: WorkerRequest) -> Result<Value> {
                         &action,
                         &expected_state,
                         &expected_nodes,
+                        request.mode,
                     )
                     .await?
                 }
@@ -1409,6 +1572,7 @@ async fn execute_async(request: WorkerRequest) -> Result<Value> {
                         &action,
                         &expected_state,
                         &expected_nodes,
+                        request.mode,
                     )
                     .await?
                 }
@@ -1468,6 +1632,268 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                     )
                 })?
         })
+}
+
+struct X11OverlayWindow {
+    display: Display,
+    window: u32,
+    gc: u32,
+}
+
+impl X11OverlayWindow {
+    fn new(display: Display) -> Result<Self> {
+        let screen = &display.connection.setup().roots[0];
+        let window = display.connection.generate_id().map_err(native)?;
+        let aux = CreateWindowAux::new()
+            .override_redirect(1)
+            .background_pixel(0x00FF_B300)
+            .border_pixel(0x00FF_B300);
+        display
+            .connection
+            .create_window(
+                screen.root_depth,
+                window,
+                display.root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                screen.root_visual,
+                &aux,
+            )
+            .map_err(native)?
+            .check()
+            .map_err(native)?;
+        let overlay_atom = display.atom(GUIDE_OVERLAY_ATOM)?;
+        let flag: [u8; 4] = 1u32.to_ne_bytes();
+        display
+            .connection
+            .change_property(
+                PropMode::REPLACE,
+                window,
+                overlay_atom,
+                AtomEnum::CARDINAL,
+                32,
+                1,
+                &flag,
+            )
+            .map_err(native)?
+            .check()
+            .map_err(native)?;
+        // Empty input shape ensures clicks and hit-testing pass straight through.
+        display
+            .connection
+            .shape_rectangles(
+                SO::SET,
+                SK::INPUT,
+                x11rb::protocol::xproto::ClipOrdering::UNSORTED,
+                window,
+                0,
+                0,
+                &[],
+            )
+            .map_err(native)?
+            .check()
+            .map_err(native)?;
+        let gc = display.connection.generate_id().map_err(native)?;
+        display
+            .connection
+            .create_gc(
+                gc,
+                window,
+                &CreateGCAux::new()
+                    .foreground(0x0011_1111)
+                    .background(0x00FF_B300),
+            )
+            .map_err(native)?
+            .check()
+            .map_err(native)?;
+        display.connection.flush().map_err(native)?;
+        Ok(Self {
+            display,
+            window,
+            gc,
+        })
+    }
+
+    fn show(&self, bounds: Bounds, label: &str) -> Result<()> {
+        let x = bounds.x.round().clamp(i16::MIN as f64, i16::MAX as f64) as i32;
+        let y = bounds.y.round().clamp(i16::MIN as f64, i16::MAX as f64) as i32;
+        let w = bounds.width.round().clamp(4.0, u16::MAX as f64) as u32;
+        let h = bounds.height.round().clamp(4.0, u16::MAX as f64) as u32;
+        let label_h: u16 = if label.is_empty() { 0 } else { 22 };
+        let total_h = (h + u32::from(label_h)).min(u32::from(u16::MAX));
+        let top_y = (y - i32::from(label_h)).max(0);
+        self.display
+            .connection
+            .configure_window(
+                self.window,
+                &ConfigureWindowAux::new()
+                    .x(x)
+                    .y(top_y)
+                    .width(w)
+                    .height(total_h)
+                    .stack_mode(StackMode::ABOVE),
+            )
+            .map_err(native)?
+            .check()
+            .map_err(native)?;
+        // Shape the bounding region to a 3px frame + optional label bar so the interior is transparent.
+        let bw: u16 = 3;
+        let uw = w as u16;
+        let uh = h as u16;
+        let mut rects = vec![
+            Rectangle {
+                x: 0,
+                y: label_h as i16,
+                width: uw,
+                height: bw,
+            },
+            Rectangle {
+                x: 0,
+                y: (label_h + uh.saturating_sub(bw)) as i16,
+                width: uw,
+                height: bw,
+            },
+            Rectangle {
+                x: 0,
+                y: label_h as i16,
+                width: bw,
+                height: uh,
+            },
+            Rectangle {
+                x: uw.saturating_sub(bw) as i16,
+                y: label_h as i16,
+                width: bw,
+                height: uh,
+            },
+        ];
+        if label_h > 0 {
+            rects.push(Rectangle {
+                x: 0,
+                y: 0,
+                width: uw,
+                height: label_h,
+            });
+        }
+        self.display
+            .connection
+            .shape_rectangles(
+                SO::SET,
+                SK::BOUNDING,
+                x11rb::protocol::xproto::ClipOrdering::UNSORTED,
+                self.window,
+                0,
+                0,
+                &rects,
+            )
+            .map_err(native)?
+            .check()
+            .map_err(native)?;
+        self.display
+            .connection
+            .map_window(self.window)
+            .map_err(native)?
+            .check()
+            .map_err(native)?;
+        if !label.is_empty() {
+            let ascii: Vec<u8> = label
+                .bytes()
+                .filter(|b| (0x20..=0x7E).contains(b))
+                .take(128)
+                .collect();
+            if !ascii.is_empty() {
+                let _ = self
+                    .display
+                    .connection
+                    .image_text8(self.window, self.gc, 6, 15, &ascii);
+            }
+        }
+        self.display.connection.flush().map_err(native)?;
+        Ok(())
+    }
+
+    fn hide(&self) -> Result<()> {
+        self.display
+            .connection
+            .unmap_window(self.window)
+            .map_err(native)?
+            .check()
+            .map_err(native)?;
+        self.display.connection.flush().map_err(native)?;
+        Ok(())
+    }
+}
+
+impl Drop for X11OverlayWindow {
+    fn drop(&mut self) {
+        let _ = self.display.connection.destroy_window(self.window);
+        let _ = self.display.connection.free_gc(self.gc);
+        let _ = self.display.connection.flush();
+    }
+}
+
+pub fn run_overlay_worker() -> Result<()> {
+    let mut overlay_window: Option<X11OverlayWindow> = None;
+    let stdin = io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+    let stdout = io::stdout();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|e| err("transport", e.to_string()))?;
+        if read == 0 {
+            break;
+        }
+        let reply = match serde_json::from_str::<Overlay>(&line) {
+            Ok(cmd) => match cmd.validate() {
+                Ok(()) => {
+                    if cmd.clear {
+                        if let Some(win) = &overlay_window {
+                            let _ = win.hide();
+                        }
+                        overlay_window = None;
+                        Response::success("overlay", json!({"cleared": true}))
+                    } else if let Some(bounds) = cmd.bounds {
+                        let res = (|| -> Result<Value> {
+                            if overlay_window.is_none() {
+                                let display = Display::new()?;
+                                overlay_window = Some(X11OverlayWindow::new(display)?);
+                            }
+                            if let Some(win) = &overlay_window {
+                                win.show(bounds, &cmd.label)?;
+                            }
+                            Ok(json!({"shown": true}))
+                        })();
+                        match res {
+                            Ok(val) => Response::success("overlay", val),
+                            Err(e) => Response::failure("overlay", e),
+                        }
+                    } else {
+                        Response::failure(
+                            "overlay",
+                            err("invalid_overlay", "Overlay bounds are required"),
+                        )
+                    }
+                }
+                Err(e) => Response::failure("overlay", e),
+            },
+            Err(e) => Response::failure("overlay", err("invalid_overlay", e.to_string())),
+        };
+        let mut bytes =
+            serde_json::to_vec(&reply).map_err(|e| err("serialization", e.to_string()))?;
+        bytes.push(b'\n');
+        let mut writer = stdout.lock();
+        writer
+            .write_all(&bytes)
+            .and_then(|()| writer.flush())
+            .map_err(|e| err("transport", e.to_string()))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1535,7 +1961,7 @@ fn diagnostic_selected_window_roots() {
     tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
         tokio::time::timeout(Duration::from_secs(10), async {
             let display = Display::new().unwrap();
-            let window = display.attach(&Attach { pid, window_id: None, focus: false, read_only_targets: Vec::new(), capabilities: Vec::new() }).unwrap();
+            let window = display.attach(&Attach { pid, window_id: None, focus: false, mode: SessionMode::Drive, read_only_targets: Vec::new(), capabilities: Vec::new() }).unwrap();
             println!("selected_x11_window={}", serde_json::to_string(&window).unwrap());
             let connection = AccessibilityConnection::new().await.unwrap();
             let registry = connection.root_accessible_on_registry().await.unwrap();

@@ -633,7 +633,7 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 			return previous, nil, errors.New("receipt does not match in-flight action")
 		}
 		switch event.Delivery {
-		case "sent":
+		case "sent", "dry_run":
 			if s.ActiveRecovery != "" {
 				s.ActiveRecovery = ""
 				s.Observation = Observation{}

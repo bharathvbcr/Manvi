@@ -31,7 +31,9 @@ func isUnknownCapabilitiesField(err error) bool {
 	if !errors.As(err, &be) || be.Code != "invalid_request" {
 		return false
 	}
-	return strings.Contains(be.Message, "unknown field") && strings.Contains(be.Message, "capabilities")
+	// serde names the offending field first and then lists the accepted ones, so
+	// only the quoted field right after "unknown field" identifies the refusal.
+	return strings.Contains(be.Message, "unknown field `capabilities`")
 }
 
 func (c *Client) deltaStateLocked(sessionID string) *sessionDeltaState {

@@ -100,11 +100,22 @@ impl Response {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionMode {
+    #[default]
+    Drive,
+    DryRun,
+    Background,
+    Guide,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Delivery {
     NotSent,
     Sent,
+    DryRun,
     Unknown,
 }
 
@@ -631,12 +642,52 @@ pub struct Attach {
     /// Trusted host navigation: raise the unique attached window before admission.
     #[serde(default)]
     pub focus: bool,
+    /// Execution mode enforced by the broker for the lifetime of this session.
+    #[serde(default)]
+    pub mode: SessionMode,
     /// Trusted host policy; only these exact named controls allow read-effect input without approval.
     #[serde(default)]
     pub read_only_targets: Vec<Selector>,
     /// Optional additive capabilities requested by the host (e.g. `"screen.delta"`).
     #[serde(default)]
     pub capabilities: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Overlay {
+    #[serde(default)]
+    pub bounds: Option<Bounds>,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub clear: bool,
+}
+
+impl Overlay {
+    pub fn validate(&self) -> Result<()> {
+        if self.label.len() > MAX_TEXT_BYTES || self.label.contains('\0') {
+            return Err(DesktopError::new(
+                "invalid_overlay",
+                "Overlay label exceeds limit or contains a NUL",
+            ));
+        }
+        if !self.clear {
+            let Some(bounds) = self.bounds else {
+                return Err(DesktopError::new(
+                    "invalid_overlay",
+                    "Overlay bounds are required unless clearing",
+                ));
+            };
+            if !bounds.valid() {
+                return Err(DesktopError::new(
+                    "invalid_overlay",
+                    "Overlay bounds must be finite and positive",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -775,10 +826,28 @@ pub struct Receipt {
     pub readback: Option<ActionReadback>,
 }
 
+impl Receipt {
+    /// Receipt for an action that was resolved and validated but, because of the
+    /// session mode, deliberately not dispatched.
+    pub fn dry_run(action: &Action, dispatched_at_ms: u64, pointer_motion: bool) -> Self {
+        Self {
+            action_id: action.action_id.clone(),
+            delivery: Delivery::DryRun,
+            dispatched_at_ms,
+            verified: false,
+            pointer_motion,
+            timings: None,
+            readback: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerRequest {
     pub op: String,
     pub broker_pid: Option<u32>,
+    #[serde(default)]
+    pub mode: SessionMode,
     pub attach: Option<Attach>,
     pub window: Option<Window>,
     pub action: Option<Action>,
@@ -790,6 +859,8 @@ pub struct WorkerRequest {
     pub expected_nodes: Option<Vec<Node>>,
     #[serde(default)]
     pub expected_input: Option<InputStamp>,
+    #[serde(default)]
+    pub overlay: Option<Overlay>,
 }
 
 pub fn state_fingerprint(nodes: &[Node]) -> Result<String> {
@@ -1403,5 +1474,78 @@ mod tests {
         let raw_r_with = serde_json::to_string(&receipt_with).unwrap();
         let decoded_r_with: Receipt = serde_json::from_str(&raw_r_with).unwrap();
         assert_eq!(decoded_r_with.timings, receipt_with.timings);
+    }
+    #[test]
+    fn session_mode_and_dry_run_delivery_serialize_as_snake_case() {
+        assert_eq!(SessionMode::default(), SessionMode::Drive);
+        assert_eq!(
+            serde_json::to_string(&SessionMode::DryRun).unwrap(),
+            "\"dry_run\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SessionMode::Background).unwrap(),
+            "\"background\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SessionMode::Guide).unwrap(),
+            "\"guide\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Delivery::DryRun).unwrap(),
+            "\"dry_run\""
+        );
+        let attach: Attach = serde_json::from_str(r#"{"pid":42}"#).unwrap();
+        assert_eq!(attach.mode, SessionMode::Drive);
+        let attach_bg: Attach = serde_json::from_str(r#"{"pid":42,"mode":"background"}"#).unwrap();
+        assert_eq!(attach_bg.mode, SessionMode::Background);
+    }
+    #[test]
+    fn overlay_validation_requires_valid_bounds_unless_clearing() {
+        let clear = Overlay {
+            bounds: None,
+            label: String::new(),
+            clear: true,
+        };
+        clear.validate().unwrap();
+        let missing_bounds = Overlay {
+            bounds: None,
+            label: "Click Submit".into(),
+            clear: false,
+        };
+        assert_eq!(
+            missing_bounds.validate().unwrap_err().code,
+            "invalid_overlay"
+        );
+        let invalid_bounds = Overlay {
+            bounds: Some(Bounds {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 20.0,
+            }),
+            label: "Click Submit".into(),
+            clear: false,
+        };
+        assert_eq!(
+            invalid_bounds.validate().unwrap_err().code,
+            "invalid_overlay"
+        );
+        let valid = Overlay {
+            bounds: Some(Bounds {
+                x: 10.0,
+                y: 20.0,
+                width: 120.0,
+                height: 36.0,
+            }),
+            label: "Click Submit".into(),
+            clear: false,
+        };
+        valid.validate().unwrap();
+        let nul_label = Overlay {
+            bounds: valid.bounds,
+            label: "Click\0Submit".into(),
+            clear: false,
+        };
+        assert_eq!(nul_label.validate().unwrap_err().code, "invalid_overlay");
     }
 }

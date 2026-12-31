@@ -5,27 +5,32 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use block2::RcBlock;
 use desktop_core::{
     Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError, InputStamp,
-    MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, NodeHandle, Observation,
+    MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, NodeHandle, Observation, Overlay,
     READBACK_POLL_INTERVAL_MS, READBACK_WINDOW_MS, ReadbackSource, Receipt, ReceiptTimings,
-    ResolvedTarget, Result, Screenshot, SettlePolicy, Surface, TreeRead, VisualAnchor, VisualMatch,
-    Window, WorkerRequest, elapsed_ms, err, now_ms, observe_bracketed, poll_action_readback,
-    revalidate_visual, same_target, settle_attach, validate_state,
+    ResolvedTarget, Response, Result, Screenshot, SessionMode, SettlePolicy, Surface, TreeRead,
+    VisualAnchor, VisualMatch, Window, WorkerRequest, elapsed_ms, err, now_ms, observe_bracketed,
+    poll_action_readback, revalidate_visual, same_target, settle_attach, validate_state,
 };
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
-use objc2::{AnyThread, MainThreadMarker};
+use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy,
-    NSBitmapImageFileType, NSBitmapImageRep, NSRunningApplication, NSWorkspace,
+    NSBackingStoreType, NSBitmapImageFileType, NSBitmapImageRep, NSColor, NSFloatingWindowLevel,
+    NSRunningApplication, NSScreen, NSTextField, NSWindow, NSWindowSharingType, NSWindowStyleMask,
+    NSWorkspace,
 };
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
-use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType, CGPoint, CGSize};
+use objc2_core_foundation::{
+    CFArray, CFBoolean, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
+};
 use objc2_core_graphics::{CGImage, CGPreflightScreenCaptureAccess};
-use objc2_foundation::{NSDictionary, NSError};
+use objc2_foundation::{NSDictionary, NSError, NSString};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
 };
 use serde_json::{Value, json};
 use std::{
+    io::{self, BufRead, BufReader, Write},
     ptr::NonNull,
     sync::mpsc,
     time::{Duration, Instant},
@@ -425,6 +430,7 @@ fn focus_window(window: &Window, admission: bool) -> Result<Window> {
                 pid: window.pid,
                 window_id: Some(window.window_id),
                 focus: false,
+                mode: SessionMode::Drive,
                 read_only_targets: vec![],
                 capabilities: vec![],
             },
@@ -641,6 +647,7 @@ impl LiveSource {
         Attach {
             pid: self.pid,
             window_id,
+            mode: SessionMode::Drive,
             read_only_targets: vec![],
             focus: false,
             capabilities: vec![],
@@ -688,6 +695,7 @@ fn current_window(expected: &Window) -> Result<Window> {
         &Attach {
             pid: expected.pid,
             window_id: Some(expected.window_id),
+            mode: SessionMode::Drive,
             read_only_targets: vec![],
             focus: false,
             capabilities: vec![],
@@ -750,6 +758,7 @@ fn visual_recipient(root: &AXUIElement, window: &Window, x: f64, y: f64) -> Resu
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn visual_act(
     window: &Window,
     visual: &VisualMatch,
@@ -758,7 +767,20 @@ fn visual_act(
     expected_state: &str,
     expected_nodes: &[Node],
     expected_input: &InputStamp,
+    mode: SessionMode,
 ) -> Result<Receipt> {
+    if mode == SessionMode::Guide {
+        return Err(err(
+            "mode_violation",
+            "Guide sessions cannot dispatch input actions",
+        ));
+    }
+    if mode == SessionMode::Background {
+        return Err(err(
+            "foreground_mismatch",
+            "Visual actions require foreground drive mode",
+        ));
+    }
     input_guard::check(expected_input)?;
     let fresh = current_window(window)?;
     if !fresh.bounds.near(window.bounds, 0.0) || fresh.scale != window.scale {
@@ -769,6 +791,7 @@ fn visual_act(
             pid: window.pid,
             window_id: Some(window.window_id),
             focus: false,
+            mode,
             read_only_targets: vec![],
             capabilities: vec![],
         },
@@ -784,7 +807,7 @@ fn visual_act(
         ));
     }
     let (root, nodes, complete, foreground) = tree(&captured)?;
-    if !complete || !foreground {
+    if !complete || (mode == SessionMode::Drive && !foreground) {
         return Err(err(
             "foreground_mismatch",
             "Visual action requires a complete observation of the foreground window",
@@ -798,6 +821,10 @@ fn visual_act(
         )
     })?;
     let (x, y) = revalidate_visual(&captured, &image, anchor, visual, action)?;
+    let dispatched_at_ms = now_ms();
+    if mode == SessionMode::DryRun {
+        return Ok(Receipt::dry_run(action, dispatched_at_ms, false));
+    }
     visual_recipient(&root, &captured, x, y)?;
     let mut input = Enigo::new(&Settings {
         open_prompt_to_get_permissions: false,
@@ -805,7 +832,6 @@ fn visual_act(
         ..Settings::default()
     })
     .map_err(|e| DesktopError::new("input_unavailable", e.to_string()))?;
-    let dispatched_at_ms = now_ms();
     let dispatch_started = Instant::now();
     input_guard::check(expected_input)?;
     input
@@ -818,6 +844,7 @@ fn visual_act(
             pid: window.pid,
             window_id: Some(window.window_id),
             focus: false,
+            mode,
             read_only_targets: vec![],
             capabilities: vec![],
         },
@@ -872,6 +899,7 @@ impl ReadbackSource for MacReadbackSource {
             &Attach {
                 pid: self.window.pid,
                 window_id: Some(self.window.window_id),
+                mode: SessionMode::Drive,
                 focus: false,
                 capabilities: vec![],
                 read_only_targets: vec![],
@@ -893,6 +921,116 @@ impl ReadbackSource for MacReadbackSource {
     }
 }
 
+fn try_ax_background_scroll(element: &AXUIElement, scroll_y: i32) -> Result<bool> {
+    if scroll_y == 0 {
+        return Ok(false);
+    }
+    let step_action = if scroll_y < 0 {
+        "AXIncrement"
+    } else {
+        "AXDecrement"
+    };
+    let page_action = if scroll_y < 0 {
+        "AXScrollDownByPage"
+    } else {
+        "AXScrollUpByPage"
+    };
+    let steps = scroll_y.unsigned_abs().min(20);
+    let mut cursor = Some(CFRetained::from(element));
+    for _ in 0..8 {
+        let Some(current) = cursor else {
+            break;
+        };
+        if let Some(bar) = element_attr(&current, "AXVerticalScrollBar")? {
+            let mut performed = false;
+            for _ in 0..steps {
+                let status = unsafe { bar.perform_action(&CFString::from_str(step_action)) };
+                if status == AXError::Success {
+                    performed = true;
+                } else {
+                    break;
+                }
+            }
+            if performed {
+                return Ok(true);
+            }
+        }
+        let page_status = unsafe { current.perform_action(&CFString::from_str(page_action)) };
+        if page_status == AXError::Success {
+            return Ok(true);
+        }
+        cursor = element_attr(&current, "AXParent")?;
+    }
+    Ok(false)
+}
+
+/// Accessibility-only input for background sessions. Returns whether bare
+/// pointer motion was seen; anything that needs the foreground is refused.
+fn background_input(
+    element: &AXUIElement,
+    target: &Node,
+    action: &Action,
+    expected_input: &InputStamp,
+) -> Result<bool> {
+    match action.kind {
+        ActionKind::TypeText => {
+            if !target.editable {
+                return Err(err(
+                    "foreground_mismatch",
+                    "Background typing requires an editable AXValue target",
+                ));
+            }
+            // A secure field reports a masked value, so appending to what it
+            // reports would write the mask characters back into it.
+            if target.secure {
+                return Err(err(
+                    "foreground_mismatch",
+                    "Background typing cannot append to a secure field; use set_value",
+                ));
+            }
+            let existing = string_attr(element, "AXValue")?.unwrap_or_default();
+            let addition = action
+                .text
+                .as_deref()
+                .ok_or_else(|| err("invalid_action", "Text required"))?;
+            let combined = format!("{existing}{addition}");
+            if combined.len() > MAX_TEXT_BYTES {
+                return Err(err("attribute_limit", "Combined text exceeds byte limit"));
+            }
+            let value = CFString::from_str(&combined);
+            let motion = input_guard::check_semantic(expected_input)?
+                == input_guard::Interference::PointerMotion;
+            let status = unsafe {
+                element.set_attribute_value(&CFString::from_str("AXValue"), value.as_ref())
+            };
+            if status != AXError::Success {
+                return Err(DesktopError::new(
+                    "action_failed",
+                    format!("Background AXValue write returned {}", status.0),
+                )
+                .uncertain());
+            }
+            Ok(motion)
+        }
+        ActionKind::Scroll => {
+            let motion = input_guard::check_semantic(expected_input)?
+                == input_guard::Interference::PointerMotion;
+            if !try_ax_background_scroll(element, action.scroll_y.unwrap_or(0))? {
+                return Err(err(
+                    "foreground_mismatch",
+                    "Background scroll requires Accessibility scroll support",
+                ));
+            }
+            Ok(motion)
+        }
+        _ => Err(err(
+            "foreground_mismatch",
+            "Physical input is unavailable in background mode",
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn act(
     window: &Window,
     expected: &Node,
@@ -900,7 +1038,14 @@ fn act(
     expected_state: &str,
     expected_nodes: &[Node],
     expected_input: &InputStamp,
+    mode: SessionMode,
 ) -> Result<Receipt> {
+    if mode == SessionMode::Guide {
+        return Err(err(
+            "mode_violation",
+            "Guide sessions cannot dispatch input actions",
+        ));
+    }
     // Element-addressed AX actions do not depend on where the pointer is, so
     // bare motion is recorded and the target revalidated below instead of
     // aborting. Anything that could commit a change is still refused here, and
@@ -954,6 +1099,9 @@ fn act(
         ));
     }
     let dispatch = now_ms();
+    if mode == SessionMode::DryRun {
+        return Ok(Receipt::dry_run(action, dispatch, pointer_motion));
+    }
     let dispatch_started = Instant::now();
     match action.kind {
         ActionKind::Press => {
@@ -990,6 +1138,11 @@ fn act(
                 )
                 .uncertain());
             }
+        }
+        ActionKind::TypeText | ActionKind::Click | ActionKind::Scroll
+            if mode == SessionMode::Background =>
+        {
+            pointer_motion |= background_input(&element, actual, action, expected_input)?;
         }
         ActionKind::TypeText | ActionKind::Click | ActionKind::Scroll => {
             if !foreground {
@@ -1250,6 +1403,7 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                     &expected_state,
                     &expected_nodes,
                     &expected_input,
+                    request.mode,
                 )?,
                 ResolvedTarget::Visual { visual } => visual_act(
                     &window,
@@ -1261,6 +1415,7 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                     &expected_state,
                     &expected_nodes,
                     &expected_input,
+                    request.mode,
                 )?,
             };
             serde_json::to_value(receipt)
@@ -1268,6 +1423,123 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
         }
         _ => Err(err("unknown_operation", "Unknown native helper operation")),
     }
+}
+
+pub fn run_overlay_worker() -> Result<()> {
+    let mtm = MainThreadMarker::new().ok_or_else(|| {
+        err(
+            "thread_invalid",
+            "Native overlay helper must execute on its main thread",
+        )
+    })?;
+    let app = NSApplication::sharedApplication(mtm);
+    if app.activationPolicy() != NSApplicationActivationPolicy::Prohibited
+        && !app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited)
+    {
+        return Err(err(
+            "appkit_initialization",
+            "Cannot prohibit overlay helper activation",
+        ));
+    }
+    let mut overlay_window: Option<objc2::rc::Retained<NSWindow>> = None;
+    let stdin = io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+    let stdout = io::stdout();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|e| err("transport", e.to_string()))?;
+        if read == 0 {
+            break;
+        }
+        let reply = match serde_json::from_str::<Overlay>(&line) {
+            Ok(cmd) => match cmd.validate() {
+                Ok(()) => {
+                    if cmd.clear {
+                        if let Some(win) = overlay_window.take() {
+                            win.orderOut(None);
+                            win.close();
+                        }
+                        Response::success("overlay", json!({"cleared": true}))
+                    } else if let Some(bounds) = cmd.bounds {
+                        // Convert top-left screen coordinates to AppKit bottom-left coordinates.
+                        let screen_height = NSScreen::mainScreen(mtm)
+                            .map(|s| s.frame().size.height)
+                            .unwrap_or(bounds.y + bounds.height);
+                        let label_h = if cmd.label.is_empty() { 0.0 } else { 24.0 };
+                        let cocoa_y = (screen_height - (bounds.y + bounds.height)).max(0.0);
+                        let rect = CGRect::new(
+                            CGPoint::new(bounds.x, cocoa_y),
+                            CGSize::new(bounds.width.max(4.0), (bounds.height + label_h).max(4.0)),
+                        );
+                        let win = match overlay_window.take() {
+                            Some(existing) => {
+                                existing.setFrame_display(rect, true);
+                                existing
+                            }
+                            None => unsafe {
+                                let w = NSWindow::initWithContentRect_styleMask_backing_defer(
+                                    NSWindow::alloc(mtm),
+                                    rect,
+                                    NSWindowStyleMask::Borderless,
+                                    NSBackingStoreType::Buffered,
+                                    false,
+                                );
+                                w.setOpaque(false);
+                                w.setBackgroundColor(Some(
+                                    &NSColor::colorWithSRGBRed_green_blue_alpha(
+                                        1.0, 0.7, 0.0, 0.22,
+                                    ),
+                                ));
+                                w.setHasShadow(false);
+                                // Click-through: excluded from copy_element_at_position hit-testing.
+                                w.setIgnoresMouseEvents(true);
+                                // Excluded from ScreenCaptureKit / window capture.
+                                w.setSharingType(NSWindowSharingType::None);
+                                w.setLevel(NSFloatingWindowLevel);
+                                w
+                            },
+                        };
+                        if !cmd.label.is_empty() {
+                            let label_field =
+                                NSTextField::labelWithString(&NSString::from_str(&cmd.label), mtm);
+                            label_field.setTextColor(Some(&NSColor::blackColor()));
+                            label_field.setBackgroundColor(Some(
+                                &NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.75, 0.0, 0.92),
+                            ));
+                            label_field.setDrawsBackground(true);
+                            win.setContentView(Some(&label_field));
+                        }
+                        win.orderFrontRegardless();
+                        overlay_window = Some(win);
+                        Response::success("overlay", json!({"shown": true}))
+                    } else {
+                        Response::failure(
+                            "overlay",
+                            err("invalid_overlay", "Overlay bounds are required"),
+                        )
+                    }
+                }
+                Err(e) => Response::failure("overlay", e),
+            },
+            Err(e) => Response::failure("overlay", err("invalid_overlay", e.to_string())),
+        };
+        let mut bytes =
+            serde_json::to_vec(&reply).map_err(|e| err("serialization", e.to_string()))?;
+        bytes.push(b'\n');
+        let mut writer = stdout.lock();
+        writer
+            .write_all(&bytes)
+            .and_then(|()| writer.flush())
+            .map_err(|e| err("transport", e.to_string()))?;
+    }
+    if let Some(win) = overlay_window.take() {
+        win.orderOut(None);
+        win.close();
+    }
+    Ok(())
 }
 
 #[cfg(test)]
