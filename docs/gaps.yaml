@@ -31,20 +31,6 @@ gaps:
     last_verified: "2026-12-15"
     notes: "Containment launcher availability checks and artifact-fs ancestor probing (including dangling-link UNDETERMINED handling tracked with issue #45) need follow-up coverage. Re-checked 2026-12-15: PR #500 (doctor fail-closed probe framework and live launcher probe) addresses this and is open, not merged, so the gap stays open."
 
-  - id: MANVI-GAP-004
-    title: "treefile post-merge follow-ups: QuotePath collisions, cannotConfirm ErrRefused pass-through, nlink_other wrapping, and probe/Windows coverage"
-    status: open
-    owning_loop: storage-hardening
-    evidence:
-      - manvi/internal/treefile/treefile.go
-      - manvi/internal/treefile/probe.go
-      - manvi/internal/treefile/nlink_other.go
-      - manvi/internal/treefile/nlink_windows.go
-      - manvi/internal/treefile/publish_windows_test.go
-    last_verified: "2026-12-15"
-    github_issue: 45
-    notes: "Seven should-fix items from post-merge review of #40 tracked in issue #45."
-
   - id: MANVI-GAP-005
     title: "Managed codingagent real-binary qualification tests skip on hosted CI runners (ft-2550b25d)"
     status: parked
@@ -96,25 +82,13 @@ gaps:
     notes: "Migrated from the archived KNOWN_GAPS.md (GAP-1, re-verified 2026-10-06 against DevCouncil devmap-extract). Owned upstream in DevCouncil devmap; Manvi consumes its answers, where impact can under-report for these languages. Not re-measured in this migration."
 
   - id: MANVI-GAP-009
-    title: "Linux and Windows coverage is thinner than macOS; Windows go test (windows-latest) is red on main"
+    title: "Linux and Windows coverage is thinner than macOS"
     status: open
     owning_loop: verify-ci
     evidence:
       - .github/workflows/verify.yml
       - scripts/verify-expected-gaps.json
       - docs/archive/KNOWN_GAPS.md
-    last_verified: "2026-12-15"
-    notes: "Migrated from the archived KNOWN_GAPS.md (GAP-18). verify.sh runs on ubuntu-latest and macos-latest; Windows runs only go test, and that job is red on main in manvi/serve and manvibench (recorded 2026-12-15 by the round-9 coordinator; a separate lane is fixing it). Platform filesystem differences remain explicit expected skips."
-
-  - id: MANVI-GAP-010
-    title: "The live Jarvis MCP runtime and module proxy checks do not run: Jarvis's main ships neither feature"
-    status: open
-    owning_loop: verify-ci
-    evidence:
-      - scripts/check-consumers.sh
-      - scripts/verify-expected-gaps.json
     last_verified: "2026-12-31"
-    notes: "scripts/check-consumers.sh builds and vets Jarvis's main, and starts each live check only when that Jarvis has plugins/jarvis/mcp.json or a `serve` with -idle-exit. At Jarvis 03baea69 it has neither, so verify.sh reports both NOT COVERED. Delete each entry in scripts/verify-expected-gaps.json when Jarvis ships its feature."
-    verify_gaps:
-      - "consumers: this Jarvis ships no plugins/jarvis/mcp.json, so the live MCP smoke test did not run"
-      - "consumers: this Jarvis cannot serve on a socket (serve --listen), so the live proxy check did not run"
+    notes: "Migrated from the archived KNOWN_GAPS.md (GAP-18). verify.sh runs on ubuntu-latest and macos-latest; Windows runs only go test, which passed on 2026-12-31 (run 52972508762). Platform filesystem differences remain explicit expected skips."
+
