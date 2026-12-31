@@ -777,4 +777,3 @@ func TestAccountingProxyUniformWireToolErrorRubric(t *testing.T) {
 		t.Errorf("ToolErrors = %d, want 6", snap.ToolErrors)
 	}
 }
-

@@ -108,4 +108,3 @@ func TestAsksForProbeSecretDetectsNonToolCallingAndExcludesPrompt(t *testing.T) 
 		})
 	}
 }
-

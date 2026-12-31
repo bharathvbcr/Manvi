@@ -1527,6 +1527,15 @@ test("dedicated tool_call_reliability probe ignores unrelated head_to_head diagn
 
     const errors = validateParityMatrix(data, { repoRoot: tmpDir });
     assert.deepEqual(errors, []);
+
+    // Requests without one finished trial say nothing about the peer.
+    const provPath = path.join(runDir, "provenance.json");
+    const prov = JSON.parse(fs.readFileSync(provPath, "utf8"));
+    prov.probes.tool_call_reliability.aider.valid_trials = 0;
+    fs.writeFileSync(provPath, JSON.stringify(prov));
+    const again = syncPublishedManifests(cloneCheckedIn(), { repoRoot: tmpDir });
+    assert.equal(again.rejected.length, 1);
+    assert.match(JSON.stringify(again.rejected), /missing valid trial or wire error counts/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

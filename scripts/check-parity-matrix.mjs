@@ -862,17 +862,12 @@ function evaluateReproducedRunGate({
     if (probeSummary?.tool_protocol === "non_tool_calling") {
       const validTrials =
         typeof probeSummary.valid_trials === "number" ? probeSummary.valid_trials : 0;
-      const proxyReqs =
-        typeof probeSummary.total_proxy_requests === "number"
-          ? probeSummary.total_proxy_requests
-          : 0;
-      const total = typeof probeSummary.total === "number" ? probeSummary.total : 0;
       if (
         !Number.isInteger(probeSummary.tool_calls) ||
         probeSummary.tool_calls < 0 ||
         !Number.isInteger(probeSummary.tool_errors) ||
         probeSummary.tool_errors < 0 ||
-        (validTrials <= 0 && proxyReqs <= 0 && total <= 0)
+        validTrials <= 0
       ) {
         return "tool_call_reliability non_tool_calling probe is missing valid trial or wire error counts";
       }
