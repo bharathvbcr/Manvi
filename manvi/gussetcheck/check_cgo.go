@@ -7,11 +7,69 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"runtime"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gussetfn"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/gusset"
 )
+
+const defaultMatchTimeout = 30 * time.Second
+
+func newMatcher(w io.Writer) policy.Matcher {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	return &engineMatcher{
+		logWriter: w,
+		timeout:   defaultMatchTimeout,
+	}
+}
+
+type engineMatcher struct {
+	logWriter io.Writer
+	timeout   time.Duration
+}
+
+func (m *engineMatcher) MatchAny(patterns []string, name string) (bool, error) {
+	ctx, cancel := m.context()
+	defer cancel()
+	ok, err := gussetfn.MatchAny(ctx, patterns, name)
+	if err != nil {
+		m.drainOnError()
+		return false, classify(err)
+	}
+	return ok, nil
+}
+
+func (m *engineMatcher) MatchAnyFold(patterns []string, name string) (bool, error) {
+	ctx, cancel := m.context()
+	defer cancel()
+	ok, err := gussetfn.MatchAnyFold(ctx, patterns, name)
+	if err != nil {
+		m.drainOnError()
+		return false, classify(err)
+	}
+	return ok, nil
+}
+
+func (m *engineMatcher) context() (context.Context, context.CancelFunc) {
+	d := m.timeout
+	if d <= 0 {
+		d = defaultMatchTimeout
+	}
+	return context.WithTimeout(context.Background(), d)
+}
+
+func (m *engineMatcher) drainOnError() {
+	dst := m.logWriter
+	if dst == nil {
+		dst = os.Stderr
+	}
+	_, _ = drainLogs(dst)
+}
 
 func selfTest(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
