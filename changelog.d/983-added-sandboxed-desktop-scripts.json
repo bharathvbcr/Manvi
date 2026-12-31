@@ -4,6 +4,6 @@
     "cli",
     "serve"
   ],
-  "summary": "The desktop broker can run commands and scripts in an OS sandbox given at attach: named paths and programs only, no network, no access to credential or state directories, a time limit that ends everything the script started, and a single-use approval for anything that writes. Linux and macOS are supported; Windows refuses scripts because it has no sandbox yet.",
+  "summary": "The desktop broker can run commands and scripts in an OS sandbox given at attach: named paths and programs only, no network, no access to credential or state directories, a time limit that ends everything the script started, and a single-use approval for anything that writes. Linux and macOS are supported; Windows refuses scripts because it has no sandbox yet. A deny list refuses destructive commands, such as raw disk writes and recursive deletes of the root folder, also inside a quoted argument (`sh -c 'dd …'`). Host script steps use the same list.",
   "pr": 983
 }
