@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "serve"
+  ],
+  "summary": "PR review DevMap impact analysis now merges raw blast `completeness_envelope` flags (failing closed on decode errors) and neighbor/callee completeness gaps (hidden edges, truncation, degraded entries, snapshot mismatches, query errors, seed caps, and secret-path skips) into `PRDevMapImpact.CompletenessEnvelope` and `Complete`, and reports low-confidence direct callees as coverage gaps."
+}
