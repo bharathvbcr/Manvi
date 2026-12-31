@@ -147,7 +147,42 @@ func (p PrivacyPolicy) plan(nodes []Node) maskPlan {
 		p.memory.overlap(nodes, &out)
 		p.memory.remember(nodes, out.sensitive)
 	}
+	p.hideRecognized(nodes, &out)
 	return out
+}
+
+// hideRecognized redacts the text the broker recognized over a protected control,
+// in this frame or where one lay earlier in the run. The broker reads the pixels
+// before this policy masks them, and knows only the password fields. Any overlap
+// counts, as in the broker's own check. When a control or a text has no usable
+// place, nothing says that they are apart, so the text is hidden too.
+func (p PrivacyPolicy) hideRecognized(nodes []Node, out *maskPlan) {
+	var regions []Bounds
+	if p.memory != nil {
+		regions = p.memory.places()
+	}
+	unplaced := false
+	for i, n := range nodes {
+		if !out.sensitive[i] || n.Source == ocrTextSource {
+			continue
+		}
+		if validBounds(n.Bounds) {
+			regions = append(regions, *n.Bounds)
+		} else {
+			unplaced = true
+		}
+	}
+	if len(regions) == 0 && !unplaced {
+		return
+	}
+	for i, n := range nodes {
+		if n.Source != ocrTextSource {
+			continue
+		}
+		if unplaced || !validBounds(n.Bounds) || slices.ContainsFunc(regions, func(b Bounds) bool { return overlapShare(*n.Bounds, b) > 0 }) {
+			out.hide[i].name, out.hide[i].value = true, true
+		}
+	}
 }
 
 func (p PrivacyPolicy) sensitive(n Node) bool { return p.sensitiveWith(p.matcher(), n) }
@@ -263,11 +298,20 @@ func overlapShare(a, b Bounds) float64 {
 	return (w * h) / (a.Width * a.Height)
 }
 
+// places is a copy of the remembered bounds.
+func (m *maskMemory) places() []Bounds {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.bounds)
+}
+
 func (m *maskMemory) overlap(nodes []Node, out *maskPlan) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for i, n := range nodes {
-		if out.sensitive[i] || !validBounds(n.Bounds) {
+		// Recognized text is not a control: hideRecognized judges it, and a line of
+		// it must not widen what the run remembers as one.
+		if out.sensitive[i] || n.Source == ocrTextSource || !validBounds(n.Bounds) {
 			continue
 		}
 		for _, b := range m.bounds {

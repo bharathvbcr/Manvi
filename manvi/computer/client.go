@@ -311,6 +311,9 @@ func (h NodeHandle) Equal(other NodeHandle) bool {
 	}
 }
 
+// ocrTextSource is Node.Source for text the broker recognized in pixels.
+const ocrTextSource = "ocr_text"
+
 type Node struct {
 	ID         string     `json:"id"`
 	Role       string     `json:"role"`
@@ -328,7 +331,7 @@ type Node struct {
 	Focused     bool    `json:"focused,omitempty"`
 	// Secure marks what the platform calls a password field.
 	Secure bool `json:"secure,omitempty"`
-	// Source is "ocr_text" for text recognized in the pixels of a window whose
+	// Source is ocrTextSource for text recognized in the pixels of a window whose
 	// accessibility tree says little, and empty for an accessibility element.
 	Source string `json:"source,omitempty"`
 }
