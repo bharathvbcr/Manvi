@@ -2455,6 +2455,14 @@ func (s *Server) checkCommandLine(p CommandCheckParams) (policy.Decision, *Error
 				Target:   p.Command,
 				TaskID:   id,
 			}
+			// gh can pin a head only for a merge, and this check asks no network,
+			// so for the rest the commit the person signed for is not compared.
+			// Say so, rather than let the allow read as if it had been.
+			if !strings.Contains(p.Command, "--match-head-commit") && slices.ContainsFunc(p.ApprovalTicket.Items, func(item policy.BulkPlanItem) bool {
+				return strings.TrimSpace(item.HeadOID) != ""
+			}) {
+				d.Reason += "; the signed head commit was not compared with the pull request's current head"
+			}
 		}
 	}
 

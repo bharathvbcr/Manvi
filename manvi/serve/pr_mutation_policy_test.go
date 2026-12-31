@@ -706,6 +706,10 @@ func TestPostureHostAdmitsSignedApprovalTicketsForAllFivePRWrites(t *testing.T) 
 			if !strings.Contains(d.Reason, ticket.TicketID) {
 				t.Errorf("run %d %s: Reason = %q, want ticket ID %q", run, tc.name, d.Reason, ticket.TicketID)
 			}
+			headUnchecked := strings.Contains(d.Reason, "head commit was not compared")
+			if want := tc.item.HeadOID != "" && tc.name != "merge"; headUnchecked != want {
+				t.Errorf("run %d %s: Reason = %q, says the head was not compared = %v, want %v", run, tc.name, d.Reason, headUnchecked, want)
+			}
 			if !strings.Contains(d.Reason, ticket.KeyID) {
 				t.Errorf("run %d %s: Reason = %q, want key ID %q", run, tc.name, d.Reason, ticket.KeyID)
 			}
@@ -727,7 +731,8 @@ func TestPostureHostApprovalTicketNegativeSecurityCases(t *testing.T) {
 	otherOID := "fedcba9876543210fedcba9876543210fedcba98"
 	mergeCmd := "gh pr merge 42 --squash --match-head-commit " + oid + " --repo acme/gitpulse"
 
-	ledger, err := policy.NewNonceLedger(filepath.Join(t.TempDir(), "nonces.json"))
+	ledgerPath := filepath.Join(t.TempDir(), "nonces.json")
+	ledger, err := policy.NewNonceLedger(ledgerPath)
 	if err != nil {
 		t.Fatalf("NewNonceLedger: %v", err)
 	}
@@ -765,6 +770,36 @@ func TestPostureHostApprovalTicketNegativeSecurityCases(t *testing.T) {
 		Command:        mergeCmd,
 		ApprovalTicket: validTicket,
 	})
+
+	// A restarted server reads the same ledger and still refuses it.
+	restarted, err := policy.NewNonceLedger(ledgerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.ApprovalTicketVerifier = policy.NewTicketVerifier([]ed25519.PublicKey{pub}, restarted)
+	assertHardDeny("replayed nonce after a restart", CommandCheckParams{
+		Command:        mergeCmd,
+		ApprovalTicket: validTicket,
+	})
+
+	// No trusted key: a ticket is never accepted unverified.
+	opts.ApprovalTicketVerifier = nil
+	assertHardDeny("no trusted keys", CommandCheckParams{
+		Command:        mergeCmd,
+		ApprovalTicket: validTicket,
+	})
+	opts.ApprovalTicketVerifier = verifier
+
+	// A line that does more than the one command is not what was signed.
+	chained, err := policy.SignApprovalTicket(priv, "acme/gitpulse", []policy.BulkPlanItem{
+		{Number: 42, Action: "merge", HeadOID: oid, Method: "squash"},
+	}, "human:waylode-desktop", now, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tail := range []string{" && rm -rf /", "; gh pr close 1 --repo acme/gitpulse", " > .env", " --admin"} {
+		assertHardDeny("extra "+tail, CommandCheckParams{Command: mergeCmd + tail, ApprovalTicket: chained})
+	}
 
 	// 3. Expired ticket -> Hard deny.
 	expiredTicket, err := policy.SignApprovalTicket(priv, "acme/gitpulse", []policy.BulkPlanItem{

@@ -241,7 +241,7 @@ var (
 	ServeFlagApprovalNonceLedger = CLIFlagSpec{
 		Name:        "approval-nonce-ledger",
 		Value:       "PATH",
-		Description: "file path for persisting consumed approval ticket nonces across restarts (defaults to $MANVI_STATE_DIR/approval-nonces.json when MANVI_STATE_DIR is set)",
+		Description: "absolute path of the file that records used approval tickets, so none works twice, even after a restart (default: $MANVI_STATE_DIR/approval-nonces.json when that directory is absolute; one of the two is required with --approval-public-key)",
 	}
 	ServeFlags = []CLIFlagSpec{
 		ServeFlagPosture,

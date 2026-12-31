@@ -222,8 +222,8 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 				return fmt.Errorf("--approval-nonce-ledger needs a file path")
 			}
 			i++
-			if strings.TrimSpace(args[i]) == "" || strings.ContainsRune(args[i], '\x00') {
-				return fmt.Errorf("--approval-nonce-ledger needs a valid file path")
+			if !filepath.IsAbs(args[i]) || strings.ContainsRune(args[i], '\x00') {
+				return fmt.Errorf("--approval-nonce-ledger needs an absolute file path")
 			}
 			approvalNonceLedger = filepath.Clean(args[i])
 		default:
@@ -588,11 +588,9 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 	}
 	var ticketVerifier *policy.TicketVerifier
 	if len(approvalPubKeys) > 0 {
-		nonceLedgerPath := approvalNonceLedger
-		if nonceLedgerPath == "" {
-			if stateDir := strings.TrimSpace(os.Getenv("MANVI_STATE_DIR")); stateDir != "" {
-				nonceLedgerPath = filepath.Join(stateDir, "approval-nonces.json")
-			}
+		nonceLedgerPath, err := approvalNonceLedgerPath(approvalNonceLedger, os.Getenv("MANVI_STATE_DIR"))
+		if err != nil {
+			return err
 		}
 		ledger, err := policy.NewNonceLedger(nonceLedgerPath)
 		if err != nil {
@@ -1135,6 +1133,22 @@ func loadPRReviewSigningKeyFromEnv() (string, ed25519.PrivateKey, error) {
 		return "", nil, fmt.Errorf("%s: key_id %q is reserved for ephemeral keys", prReviewSigningKeyFileEnv, keyID)
 	}
 	return keyID, privKey, nil
+}
+
+// approvalNonceLedgerPath says where used approval tickets are recorded: the
+// flag, else an absolute MANVI_STATE_DIR. With neither there is nowhere a
+// restarted server would look, and it would accept a ticket that was already
+// used, so trusting a key without one is refused at start. A relative state
+// directory does not count: it is inside whichever folder the host started in,
+// where the agent the tickets restrain can delete it.
+func approvalNonceLedgerPath(flag, stateDir string) (string, error) {
+	if flag != "" {
+		return flag, nil
+	}
+	if stateDir = strings.TrimSpace(stateDir); filepath.IsAbs(stateDir) {
+		return filepath.Join(stateDir, "approval-nonces.json"), nil
+	}
+	return "", errors.New("--approval-public-key needs --approval-nonce-ledger PATH, or an absolute MANVI_STATE_DIR, to record used tickets across restarts")
 }
 
 // parseApprovalPublicKey decodes a 32-byte Ed25519 public key from standard
