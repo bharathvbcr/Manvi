@@ -233,6 +233,11 @@ var (
 		Name:        "schedules",
 		Description: "with --listen, run scheduled session wake-ups unattended; refused with --posture host",
 	}
+	ServeFlagModule = CLIFlagSpec{
+		Name:        "module",
+		Value:       "/abs/module.json",
+		Description: "load a trust-fingerprinted external Unix-socket serve.Module declaration (repeatable)",
+	}
 	ServeFlags = []CLIFlagSpec{
 		ServeFlagPosture,
 		ServeFlagWorkbenchDB,
@@ -242,6 +247,7 @@ var (
 		ServeFlagAttach,
 		ServeFlagIdleExit,
 		ServeFlagSchedules,
+		ServeFlagModule,
 	}
 
 	ACPFlagStdio = CLIFlagSpec{

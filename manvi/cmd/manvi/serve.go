@@ -122,6 +122,19 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 	schedules := false
 	workbenchDB := ""
 	legacyWorkbenchCRUD := false
+	var moduleDeclPaths []string
+	if rawModules := strings.TrimSpace(os.Getenv("MANVI_SERVE_MODULES")); rawModules != "" {
+		for _, p := range filepath.SplitList(rawModules) {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			if !filepath.IsAbs(p) || strings.ContainsRune(p, '\x00') {
+				return fmt.Errorf("MANVI_SERVE_MODULES needs absolute module declaration paths")
+			}
+			moduleDeclPaths = append(moduleDeclPaths, filepath.Clean(p))
+		}
+	}
 	memguardSocket := strings.TrimSpace(os.Getenv("MANVI_MEMGUARD_SOCKET"))
 	if memguardSocket != "" {
 		// The variable gets the same check as --memguard-socket: a relative
@@ -202,6 +215,15 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 				return fmt.Errorf("--memguard-socket needs an absolute unix socket path")
 			}
 			memguardSocket = filepath.Clean(args[i])
+		case clidocs.ServeFlagModule.Flag():
+			if i+1 >= len(args) {
+				return fmt.Errorf("--module needs an absolute external module declaration path")
+			}
+			i++
+			if !filepath.IsAbs(args[i]) || strings.ContainsRune(args[i], '\x00') {
+				return fmt.Errorf("--module needs an absolute external module declaration path")
+			}
+			moduleDeclPaths = append(moduleDeclPaths, filepath.Clean(args[i]))
 		default:
 			nextIdx, handled, herr := applyHostResourceFlag(args, i, &hostResourceCfg)
 			if herr != nil {
@@ -562,6 +584,29 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 		// The operations stay registered so that a caller is told why.
 		modules = append(modules, serve.ScheduleModule{})
 	}
+	var externalProxies []*serve.ExternalModuleProxy
+	if len(moduleDeclPaths) > 0 {
+		cwd, _ := os.Getwd()
+		for _, declPath := range moduleDeclPaths {
+			decl, declErr := serve.LoadExternalModuleDecl(declPath)
+			if declErr != nil {
+				for _, p := range externalProxies {
+					_ = p.Close()
+				}
+				return declErr
+			}
+			proxy, proxyErr := serve.OpenExternalModuleProxy(ctx, cwd, decl, notes)
+			if proxyErr != nil {
+				for _, p := range externalProxies {
+					_ = p.Close()
+				}
+				return proxyErr
+			}
+			externalProxies = append(externalProxies, proxy)
+			modules = append(modules, proxy)
+			_, _ = fmt.Fprintf(notes, "manvi serve: loaded external module %q (namespace %s, %d ops)\n", decl.Name, decl.Namespace, len(proxy.Operations()))
+		}
+	}
 	options := serve.Options{
 		HardRules:       hardRules,
 		HardRulesOrigin: string(hardOrigin),
@@ -604,6 +649,9 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 			closeErr = errors.Join(closeErr, devmapPool.Close())
 			if client != nil {
 				client.Close()
+			}
+			for _, proxy := range externalProxies {
+				closeErr = errors.Join(closeErr, proxy.Close())
 			}
 		})
 		return closeErr
