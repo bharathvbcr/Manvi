@@ -5,6 +5,7 @@ package workflow
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,129 @@ import (
 const SchemaVersion = 1
 const SchemaVersionV2 = 2
 const MaxArtifactBytes = 1 << 20
+const MaxStructuredJSONBytes = 256 << 10
+const MaxFileAttachmentBytes = 512 << 10
+
+// AllowedFileMIMEType reports whether mime is on the file attachment allowlist.
+func AllowedFileMIMEType(mime string) bool {
+	return mime == "application/pdf"
+}
+
+// JSONData holds compact canonical JSON text for structured "object" and
+// "array" values while keeping Value comparable with ==.
+type JSONData string
+
+// MarshalJSON writes raw JSON bytes for structured values.
+func (j JSONData) MarshalJSON() ([]byte, error) {
+	if j == "" {
+		return []byte("null"), nil
+	}
+	if json.Valid([]byte(j)) {
+		return []byte(j), nil
+	}
+	return json.Marshal(string(j))
+}
+
+// UnmarshalJSON validates and compacts a raw JSON object or array value.
+func (j *JSONData) UnmarshalJSON(raw []byte) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*j = ""
+		return nil
+	}
+	if len(trimmed) > MaxStructuredJSONBytes {
+		return errors.New("structured JSON value exceeds maximum size")
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, trimmed); err != nil {
+		return errors.New("invalid structured JSON value")
+	}
+	*j = JSONData(compact.String())
+	return nil
+}
+
+// FileAttachment describes a bounded file parameter. Data carries base64 bytes
+// on write and is cleared once persisted to a content-addressed blob store.
+type FileAttachment struct {
+	Filename string `json:"filename,omitempty"`
+	MIMEType string `json:"mime_type,omitempty"`
+	Size     int64  `json:"size,omitempty"`
+	SHA256   string `json:"sha256,omitempty"`
+	Data     string `json:"data,omitempty"`
+}
+
+func isValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func validAttachmentFilename(name string) bool {
+	if name == "" || len(name) > 255 || name == "." || name == ".." {
+		return false
+	}
+	if strings.ContainsAny(name, `/\`) || strings.Contains(name, "..") || strings.ContainsRune(name, 0) {
+		return false
+	}
+	return true
+}
+
+// DecodeBytes decodes base64 Data and verifies byte bounds, PDF magic bytes,
+// declared Size, and SHA-256 digest.
+func (f FileAttachment) DecodeBytes() ([]byte, string, error) {
+	if f.Data == "" {
+		return nil, "", errors.New("file attachment data is empty")
+	}
+	raw, err := base64.StdEncoding.DecodeString(f.Data)
+	if err != nil {
+		return nil, "", errors.New("file attachment data is not valid base64")
+	}
+	if len(raw) == 0 || len(raw) > MaxFileAttachmentBytes {
+		return nil, "", fmt.Errorf("file attachment exceeds %d byte limit", MaxFileAttachmentBytes)
+	}
+	if f.Size != 0 && f.Size != int64(len(raw)) {
+		return nil, "", errors.New("file attachment size does not match data length")
+	}
+	if f.MIMEType == "application/pdf" && !bytes.HasPrefix(raw, []byte("%PDF-")) {
+		return nil, "", errors.New("file attachment does not have a valid PDF header")
+	}
+	sum := sha256.Sum256(raw)
+	digest := hex.EncodeToString(sum[:])
+	if f.SHA256 != "" && f.SHA256 != digest {
+		return nil, "", errors.New("file attachment sha256 mismatch")
+	}
+	return raw, digest, nil
+}
+
+// Validate checks file attachment metadata and, when Data is present, its bytes.
+func (f FileAttachment) Validate() error {
+	if !validAttachmentFilename(f.Filename) {
+		return errors.New("invalid file attachment filename")
+	}
+	if !AllowedFileMIMEType(f.MIMEType) {
+		return fmt.Errorf("unsupported file attachment mime_type %q", f.MIMEType)
+	}
+	if f.Data != "" {
+		if _, _, err := f.DecodeBytes(); err != nil {
+			return err
+		}
+		return nil
+	}
+	if f.Size <= 0 || f.Size > MaxFileAttachmentBytes {
+		return fmt.Errorf("file attachment size must be within 1..%d bytes", MaxFileAttachmentBytes)
+	}
+	if !isValidSHA256Hex(f.SHA256) {
+		return errors.New("file attachment requires a valid lowercase sha256 digest")
+	}
+	return nil
+}
 
 // IsOffDesktopStepKind reports whether kind runs on the host and not in a window.
 // All of them came with schema_version 2.
@@ -31,21 +155,23 @@ func IsOffDesktopStepKind(kind string) bool {
 }
 
 type Value struct {
-	Type     string `json:"type"`
-	Text     string `json:"text,omitempty"`
-	Integer  int64  `json:"integer,omitempty"`
-	Boolean  bool   `json:"boolean,omitempty"`
-	Currency string `json:"currency,omitempty"`
+	Type     string         `json:"type"`
+	Text     string         `json:"text,omitempty"`
+	Integer  int64          `json:"integer,omitempty"`
+	Boolean  bool           `json:"boolean,omitempty"`
+	Currency string         `json:"currency,omitempty"`
+	JSON     JSONData       `json:"json,omitzero"`
+	File     FileAttachment `json:"file,omitzero"`
 }
 
 func (v Value) Validate() error {
 	switch v.Type {
 	case "string":
-		if len(v.Text) > 65536 || v.Integer != 0 || v.Boolean || v.Currency != "" {
+		if len(v.Text) > 65536 || v.Integer != 0 || v.Boolean || v.Currency != "" || v.JSON != "" || v.File != (FileAttachment{}) {
 			return errors.New("invalid string value")
 		}
 	case "integer", "money":
-		if v.Text != "" || v.Boolean {
+		if v.Text != "" || v.Boolean || v.JSON != "" || v.File != (FileAttachment{}) {
 			return errors.New("invalid integer value")
 		}
 		if v.Type == "money" && !currencyPattern.MatchString(v.Currency) {
@@ -55,9 +181,30 @@ func (v Value) Validate() error {
 			return errors.New("integer cannot have currency")
 		}
 	case "boolean":
-		if v.Text != "" || v.Integer != 0 || v.Currency != "" {
+		if v.Text != "" || v.Integer != 0 || v.Currency != "" || v.JSON != "" || v.File != (FileAttachment{}) {
 			return errors.New("invalid boolean value")
 		}
+	case "object":
+		if v.Text != "" || v.Integer != 0 || v.Boolean || v.Currency != "" || v.File != (FileAttachment{}) {
+			return errors.New("invalid object value")
+		}
+		s := strings.TrimSpace(string(v.JSON))
+		if len(s) < 2 || len(s) > MaxStructuredJSONBytes || s[0] != '{' || s[len(s)-1] != '}' || !json.Valid([]byte(s)) {
+			return errors.New("object value must be a bounded JSON object")
+		}
+	case "array":
+		if v.Text != "" || v.Integer != 0 || v.Boolean || v.Currency != "" || v.File != (FileAttachment{}) {
+			return errors.New("invalid array value")
+		}
+		s := strings.TrimSpace(string(v.JSON))
+		if len(s) < 2 || len(s) > MaxStructuredJSONBytes || s[0] != '[' || s[len(s)-1] != ']' || !json.Valid([]byte(s)) {
+			return errors.New("array value must be a bounded JSON array")
+		}
+	case "file":
+		if v.Text != "" || v.Integer != 0 || v.Boolean || v.Currency != "" || v.JSON != "" {
+			return errors.New("invalid file value")
+		}
+		return v.File.Validate()
 	default:
 		return fmt.Errorf("unsupported value type %q", v.Type)
 	}
@@ -75,6 +222,10 @@ func (v Value) Display() string {
 		return "false"
 	case "money":
 		return fmt.Sprintf("%d %s", v.Integer, v.Currency)
+	case "object", "array":
+		return string(v.JSON)
+	case "file":
+		return v.File.Filename
 	default:
 		return fmt.Sprint(v.Integer)
 	}
@@ -84,6 +235,8 @@ type Parameter struct {
 	Name      string `json:"name"`
 	Type      string `json:"type"`
 	Sensitive bool   `json:"sensitive"`
+	MIMEType  string `json:"mime_type,omitempty"`
+	MaxBytes  int64  `json:"max_bytes,omitempty"`
 }
 type Ref struct {
 	Source  string `json:"source"`
