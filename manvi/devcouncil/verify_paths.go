@@ -507,10 +507,10 @@ func (r *Registry) untrackedAmong(ctx context.Context, paths []string) ([]string
 // runVerifyCommand runs the operator's own check and folds its result into the
 // report.
 //
-// Exit status is the verdict. A command that cannot be started at all is
-// degraded rather than failed: "the build is broken" and "the checker is not
-// installed" are different facts, and collapsing them teaches an operator to
-// ignore the one that matters.
+// Exit status is the verdict. A command that cannot be started, or whose result
+// was lost with the connection to Forge, is degraded rather than failed: "the
+// build is broken" and "the checker did not answer" are different facts, and
+// collapsing them teaches an operator to ignore the one that matters.
 func (r *Registry) runVerifyCommand(ctx context.Context, command string, report *PathReport) {
 	var offloadTimeout time.Duration
 	if r.willOffload(command) {
@@ -557,8 +557,13 @@ func (r *Registry) runVerifyCommand(ctx context.Context, command string, report 
 		return
 	case ran.runErr != nil:
 		report.Verdict = VerdictDegraded
-		report.Degraded = append(report.Degraded, fmt.Sprintf(
-			"the verification command could not be started (%v), so it did not run", ran.runErr))
+		// Not started, or started on Forge and lost: either way without an exit
+		// status, and what it did print may say why.
+		note := fmt.Sprintf("the verification command did not run to a result (%v), so it proved nothing", ran.runErr)
+		if out := strings.TrimSpace(ran.out); out != "" {
+			note += ":\n" + truncateOutput(out)
+		}
+		report.Degraded = append(report.Degraded, note)
 		return
 	case ran.exitCode != 0:
 		report.Verdict = VerdictFailed

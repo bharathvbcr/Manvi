@@ -571,6 +571,18 @@ func forgeLocalFallback(output string) forgeOffloadOutcome {
 	return forgeOffloadOutcome{fallbackReason: "forge-route local fallback (exit 78): " + detail}
 }
 
+// forgeContactLost reports an exit status that is the connection's or the
+// daemon's and not the job's.
+func forgeContactLost(exitCode int) bool {
+	return exitCode == forgeAttachExitSSHDrop || exitCode == forgeAttachExitNoDaemon
+}
+
+// forgeLostContactError says that a job's result is unknown, so that no caller
+// reads the transport's exit status as the command's.
+func forgeLostContactError(jobID string, exitCode int) error {
+	return fmt.Errorf("lost contact with Forge job %s (exit %d), so its result is unknown", cmp.Or(jobID, "(no ID reported)"), exitCode)
+}
+
 // forgeCall is one validated forge-route invocation: the binary, its
 // environment, the arguments that describe the job, whether the job has
 // artifacts to bring back, and the live output sink (nil for none).
@@ -663,6 +675,9 @@ func (r *Registry) runForegroundForge(ctx context.Context, call forgeCall) forge
 		return forgeOffloadOutcome{fallbackReason: "forge-route is too old for this offload: " + sanitizeAdvisoryLine(output)}
 	}
 	out := forgeOffloadOutcome{outText: output, exitCode: res.exitCode, offloaded: true, jobID: jobID}
+	if forgeContactLost(res.exitCode) {
+		out.runErr = forgeLostContactError(jobID, res.exitCode)
+	}
 	if call.artifacts {
 		out.retrieved = parseRetrievedArtifacts(output, r.deps.Root)
 	}
@@ -704,9 +719,11 @@ func (r *Registry) runDetachedForge(ctx context.Context, call forgeCall) (out fo
 	case res.exitCode == 2 && unsupportedForgeFlag(joinOutput(stderr, stdout), "heartbeat-ttl", "detach", "priority"):
 		return forgeOffloadOutcome{}, false
 	case res.exitCode != 0:
+		// The command has no exit status: this one is the submit's own.
 		return forgeOffloadOutcome{
 			outText:   joinOutput(stdout, stderr),
 			exitCode:  res.exitCode,
+			runErr:    fmt.Errorf("forge-route could not submit the job (exit %d)", res.exitCode),
 			offloaded: true,
 			jobID:     extractForgeJobID(stderr),
 		}, true
@@ -761,7 +778,7 @@ func (r *Registry) followForgeJob(ctx context.Context, call forgeCall, jobID str
 			return forgeOffloadOutcome{outText: withStatus, exitCode: -1, runErr: res.err}
 		case res.exitCode == 0:
 			return forgeOffloadOutcome{outText: string(text)}
-		case res.exitCode != forgeAttachExitSSHDrop && res.exitCode != forgeAttachExitNoDaemon:
+		case !forgeContactLost(res.exitCode):
 			return forgeOffloadOutcome{outText: withStatus, exitCode: res.exitCode}
 		}
 
@@ -770,7 +787,7 @@ func (r *Registry) followForgeJob(ctx context.Context, call forgeCall, jobID str
 		}
 		if failures == forgeAttachMaxRetries {
 			r.cancelForgeJob(ctx, call, jobID)
-			return forgeOffloadOutcome{outText: withStatus, exitCode: res.exitCode}
+			return forgeOffloadOutcome{outText: withStatus, exitCode: res.exitCode, runErr: forgeLostContactError(sanitizeForgeJobID(jobID), res.exitCode)}
 		}
 		delay := min(forgeAttachRetryDelay<<failures, forgeAttachMaxRetryDelay)
 		failures++
