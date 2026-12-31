@@ -166,7 +166,7 @@ them and their fields.
 | Kind | What it says | Who allows it |
 | --- | --- | --- |
 | `http_request` | `http`: method, URL, headers and body from references, `extract_path` | `OffDesktopPolicy.AllowedHosts`, checked again on every redirect |
-| `exec_script` | `exec`: binary, arguments from references, optional `sha256`, `extract_path` | `OffDesktopPolicy.AllowedBinaries` and `AllowedScriptDigests` |
+| `exec_script` | `exec`: binary, arguments from references, optional `sha256`, `extract_path` | `OffDesktopPolicy.AllowedBinaries` (absolute paths; `PATH` is not searched) and `AllowedScriptDigests` |
 | `run_command` | `argv` or `command` without shell syntax, `root`, `env_keys` | `ScriptPolicyConfig`, `policy.check.command`, `SafetyGate` |
 | `run_applescript` | `script`, `language`, `root` | the same, without the command gate |
 | `run_browser_script` | `script`, `origin`, `root`; needs a host-supplied executor | the same, plus `AllowedBrowserOrigins` |

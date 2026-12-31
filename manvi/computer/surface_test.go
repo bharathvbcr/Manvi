@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -17,7 +18,7 @@ func TestSanitizeSurfaceParityAndFailClosed(t *testing.T) {
 	scriptSurface := ScriptContextSurface("node", "ctx-ledger-1", "Run synthetic-secret-42")
 
 	secretVal := "synthetic-secret-42"
-	secretID := "acct-synthetic-secret-42"
+	secretID := "acct-" + secretVal
 
 	domObs := Observation{
 		ID:       "obs-dom-1",
@@ -192,7 +193,7 @@ func (w *headlessSurfaceWorker) Observe(_ context.Context, s Session) (Observati
 	defer w.mu.Unlock()
 	w.obsSeq++
 	o := ownedObservation(w.observation)
-	o.ID = "headless-obs-" + string(rune('0'+w.obsSeq))
+	o.ID = "headless-obs-" + strconv.Itoa(w.obsSeq)
 	o.Epoch = s.Epoch
 	return o, nil
 }

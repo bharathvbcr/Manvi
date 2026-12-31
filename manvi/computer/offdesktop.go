@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -33,7 +34,8 @@ const (
 // deterministic runner when executing schema_version 2 http_request and
 // exec_script steps. An empty allowlist denies all executions of that kind.
 type OffDesktopPolicy struct {
-	AllowedHosts         []string
+	AllowedHosts []string
+	// AllowedBinaries are absolute paths. A step names one by path or by name.
 	AllowedBinaries      []string
 	AllowedScriptDigests []string
 	AllowedEnv           []string
@@ -79,18 +81,23 @@ func (p *OffDesktopPolicy) allowsHost(host string) bool {
 	return false
 }
 
-func (p *OffDesktopPolicy) allowsBinary(binary, resolved string) bool {
-	if p == nil || len(p.AllowedBinaries) == 0 {
-		return false
+// program is the listed file that a step means by binary: the path itself, or
+// the name of a listed file. PATH is not searched, so what runs is what the host
+// listed, wherever the process was started from.
+func (p *OffDesktopPolicy) program(binary string) (string, bool) {
+	if p == nil {
+		return "", false
 	}
 	for _, allowed := range p.AllowedBinaries {
-		// A listed "git" is the one on PATH, and not a file named git in some
-		// directory the step names.
-		if a := strings.TrimSpace(allowed); a != "" && (a == binary || a == resolved) {
-			return true
+		if !filepath.IsAbs(allowed) {
+			continue
+		}
+		name := filepath.Base(allowed)
+		if binary == allowed || binary == name || binary+".exe" == name {
+			return allowed, true
 		}
 	}
-	return false
+	return "", false
 }
 
 func (p *OffDesktopPolicy) allowsScriptDigest(sum string) bool {
@@ -316,7 +323,7 @@ func runHTTPRequestStep(ctx context.Context, policy *OffDesktopPolicy, step work
 		notConnected := errors.As(err, &dial) && dial.Op == "dial"
 		return workflow.Value{}, "", !notConnected, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	maxBytes := policy.effectiveMaxBytes()
 	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
@@ -365,11 +372,8 @@ func runExecScriptStep(ctx context.Context, policy *OffDesktopPolicy, step workf
 	if spec == nil {
 		return workflow.Value{}, "", false, errors.New("exec_script step missing exec spec")
 	}
-	resolved, err := exec.LookPath(spec.Binary)
-	if err != nil {
-		return workflow.Value{}, "", false, fmt.Errorf("exec_script binary %q not found: %w", spec.Binary, err)
-	}
-	if !policy.allowsBinary(spec.Binary, resolved) {
+	resolved, ok := policy.program(spec.Binary)
+	if !ok {
 		return workflow.Value{}, "", false, fmt.Errorf("exec_script binary %q is not allowlisted", spec.Binary)
 	}
 	if spec.SHA256 != "" || len(policy.AllowedScriptDigests) > 0 {
@@ -436,7 +440,7 @@ func fileSHA256(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
 		return "", err

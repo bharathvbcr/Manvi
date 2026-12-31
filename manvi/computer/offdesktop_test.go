@@ -380,16 +380,19 @@ func TestHeadlessRunPausesAndResumes(t *testing.T) {
 }
 
 func TestOffDesktopPolicyNamesTheBinaryItself(t *testing.T) {
-	policy := &OffDesktopPolicy{AllowedBinaries: []string{"git", "/opt/tool"}}
-	for _, tc := range []struct {
-		binary, resolved string
-		want             bool
-	}{
-		{"git", "/usr/bin/git", true}, {"tool", "/opt/tool", true},
-		{"/tmp/x/git", "/tmp/x/git", false}, {"sh", "/bin/sh", false},
+	dir := t.TempDir()
+	tool := filepath.Join(dir, "tool")
+	policy := &OffDesktopPolicy{AllowedBinaries: []string{"git", tool}}
+	for binary, want := range map[string]string{
+		tool:                            tool,
+		"tool":                          tool,
+		filepath.Join(dir, "x", "tool"): "",
+		"./tool":                        "",
+		"git":                           "", // A name on the list is not a file.
+		"":                              "",
 	} {
-		if got := policy.allowsBinary(tc.binary, tc.resolved); got != tc.want {
-			t.Errorf("allowsBinary(%q, %q) = %v", tc.binary, tc.resolved, got)
+		if got, ok := policy.program(binary); got != want || ok != (want != "") {
+			t.Errorf("program(%q) = %q, %v", binary, got, ok)
 		}
 	}
 }

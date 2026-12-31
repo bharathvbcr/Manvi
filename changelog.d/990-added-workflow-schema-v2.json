@@ -4,6 +4,6 @@
     "cli",
     "serve"
   ],
-  "summary": "Workflow `schema_version: 2` adds the off-desktop steps `http_request` (`http`) and `exec_script` (`exec`), run under `computer.OffDesktopPolicy`, and execution `tiers` that `Program.SelectTier` picks from. A program without interface steps runs without a desktop. An overlay narrows and replaces inside tiers too, and a change that fails after it was sent ends as `outcome_unknown`.",
+  "summary": "Workflow `schema_version: 2` adds the off-desktop steps `http_request` (`http`) and `exec_script` (`exec`), run under `computer.OffDesktopPolicy` (whose `AllowedBinaries` are absolute paths), and execution `tiers` that `Program.SelectTier` picks from. A program without interface steps runs without a desktop. An overlay narrows and replaces inside tiers too, and a change that fails after it was sent ends as `outcome_unknown`.",
   "pr": 990
 }

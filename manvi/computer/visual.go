@@ -300,7 +300,7 @@ func frameRGBA(o Observation) ([]byte, error) {
 		return nil, err
 	}
 	cfg, err := png.DecodeConfig(bytes.NewReader(raw))
-	if err != nil || cfg.Width < 1 || cfg.Height < 1 || uint64(cfg.Width)*uint64(cfg.Height) > 8_000_000 || uint32(cfg.Width) != o.Screenshot.Width || uint32(cfg.Height) != o.Screenshot.Height {
+	if err != nil || cfg.Width < 1 || cfg.Height < 1 || uint64(cfg.Width)*uint64(cfg.Height) > 8_000_000 || int64(cfg.Width) != int64(o.Screenshot.Width) || int64(cfg.Height) != int64(o.Screenshot.Height) {
 		return nil, errors.New("invalid frame dimensions")
 	}
 	img, err := png.Decode(bytes.NewReader(raw))

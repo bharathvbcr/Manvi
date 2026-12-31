@@ -178,7 +178,7 @@ func sanitizeFrame(raw Observation, policy PrivacyPolicy, digest bool) (Observat
 		if err != nil {
 			return Observation{}, frameDigests{}, errors.New("invalid PNG screenshot")
 		}
-		if config.Width < 1 || config.Height < 1 || int64(config.Width)*int64(config.Height) > 8_000_000 || uint32(config.Width) != raw.Screenshot.Width || uint32(config.Height) != raw.Screenshot.Height {
+		if config.Width < 1 || config.Height < 1 || int64(config.Width)*int64(config.Height) > 8_000_000 || int64(config.Width) != int64(raw.Screenshot.Width) || int64(config.Height) != int64(raw.Screenshot.Height) {
 			return Observation{}, frameDigests{}, errors.New("screenshot dimensions are invalid")
 		}
 		var okBounds bool

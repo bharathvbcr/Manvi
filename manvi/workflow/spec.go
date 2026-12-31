@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"slices"
 	"strings"
@@ -80,7 +81,7 @@ func isValidSHA256Hex(s string) bool {
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return false
 		}
 	}
@@ -1101,7 +1102,7 @@ func validateSteps(
 					return nil, fmt.Errorf("http_request step %s requires http spec only", s.ID)
 				}
 				// A read runs without approval, so it may only be a request that asks.
-				if s.HTTP != nil && s.Effect == "read" && s.HTTP.Method != "GET" && s.HTTP.Method != "HEAD" {
+				if s.HTTP != nil && s.Effect == "read" && s.HTTP.Method != http.MethodGet && s.HTTP.Method != http.MethodHead {
 					return nil, fmt.Errorf("http_request step %s: a %s request needs effect change", s.ID, s.HTTP.Method)
 				}
 				if err := validateHTTPRequestSpec(s.ID, s.HTTP, params); err != nil {
@@ -1211,7 +1212,7 @@ func validateOutputBinding(s Step, outputDecls map[string]OutputDecl) error {
 
 func validateHTTPRequestSpec(stepID string, h *HTTPRequestSpec, params map[string]Parameter) error {
 	switch h.Method {
-	case "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD":
+	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead:
 	default:
 		return fmt.Errorf("step %s has unsupported HTTP method %q", stepID, h.Method)
 	}
@@ -1372,13 +1373,11 @@ func validateBrowserOrigin(origin string) error {
 	if strings.TrimSpace(origin) == "" {
 		return errors.New("explicit browser origin is required")
 	}
-	rest := ""
-	switch {
-	case strings.HasPrefix(origin, "https://"):
-		rest = strings.TrimPrefix(origin, "https://")
-	case strings.HasPrefix(origin, "http://"):
-		rest = strings.TrimPrefix(origin, "http://")
-	default:
+	rest, ok := strings.CutPrefix(origin, "https://")
+	if !ok {
+		rest, ok = strings.CutPrefix(origin, "http://")
+	}
+	if !ok {
 		return errors.New("browser origin must use http:// or https://")
 	}
 	if rest == "" || strings.ContainsAny(rest, "/*?# \t\r\n@") {

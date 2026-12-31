@@ -5,7 +5,9 @@ import (
 	"encoding/base64"
 	"errors"
 	"image"
+	"image/color"
 	"image/png"
+	"math"
 )
 
 const (
@@ -112,16 +114,16 @@ func sampleLumaGridSized(img image.Image, gridW, gridH int) LumaGrid {
 			dstRow := gy * gridW
 			for gx := 0; gx < gridW; gx++ {
 				sx := b.Min.X + clampInt((gx*srcW+srcW/2)/gridW, 0, srcW-1)
-				r, gr, bl, _ := img.At(sx, sy).RGBA()
-				cells[dstRow+gx] = rgbLuma(uint8(r>>8), uint8(gr>>8), uint8(bl>>8))
+				c, _ := color.RGBAModel.Convert(img.At(sx, sy)).(color.RGBA)
+				cells[dstRow+gx] = rgbLuma(c.R, c.G, c.B)
 			}
 		}
 	}
 	return LumaGrid{
 		Width:       gridW,
 		Height:      gridH,
-		FrameWidth:  uint32(srcW),
-		FrameHeight: uint32(srcH),
+		FrameWidth:  pixels(srcW),
+		FrameHeight: pixels(srcH),
 		Cells:       cells,
 	}
 }
@@ -203,10 +205,10 @@ func (g *LumaGate) EvaluateGrid(cur LumaGrid) LumaDiff {
 		DirtyCells: dirty,
 		MaxDelta:   maxDelta,
 		DirtyBounds: &PixelRect{
-			X:      uint32(px0),
-			Y:      uint32(py0),
-			Width:  uint32(px1 - px0),
-			Height: uint32(py1 - py0),
+			X:      pixels(px0),
+			Y:      pixels(py0),
+			Width:  pixels(px1 - px0),
+			Height: pixels(py1 - py0),
 		},
 	}
 }
@@ -264,7 +266,15 @@ func cloneLumaGrid(g LumaGrid) LumaGrid {
 }
 
 func rgbLuma(r, g, b uint8) uint8 {
-	return uint8((77*uint32(r) + 150*uint32(g) + 29*uint32(b)) >> 8)
+	return uint8((77*uint32(r) + 150*uint32(g) + 29*uint32(b)) >> 8 & 0xff)
+}
+
+// pixels is a length or coordinate inside an image, which is never negative.
+func pixels(n int) uint32 {
+	if n < 0 || n > math.MaxInt32 {
+		return 0
+	}
+	return uint32(n)
 }
 
 func absDiffU8(a, b uint8) uint8 {
