@@ -17,6 +17,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/internal/childgroup"
 	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
+	"github.com/bharathvbcr/Manvi/manvi/internal/proctree"
 )
 
 // procWaitDelay bounds how long a descendant may hold the stdio pipes after
@@ -113,8 +114,9 @@ func (r procResult) failedToRun() bool {
 //     started and left in that group does not survive the call: `sleep 30 &`
 //     used to outlive the tool call that ran it, unattached to anything that
 //     would clean it up.
-//     The limit is the group itself, and the group kill is unix-only:
-//     proc.ConfigureGroup and proc.KillGroup do nothing elsewhere. A
+//     On Windows a job object stands in for the group, and is ended when ctx
+//     ends but not on the other ways out: there a daemon such as devmap's has no
+//     way to leave it. The limit is the group itself. A
 //     descendant that leaves the group, by setsid or setpgid, or a
 //     double-forked daemon that does so, is not signalled and outlives the call,
 //     reparented to init/launchd. Nothing here bounds it afterwards: macOS has
@@ -226,7 +228,7 @@ func runProc(ctx context.Context, spec procSpec) procResult {
 
 	var exitCode int
 	runFn := func() error {
-		err := cmd.Start()
+		tree, err := proctree.Start(cmd)
 		if err == nil {
 			pgid := 0
 			if cmd.Process != nil {
@@ -240,13 +242,14 @@ func runProc(ctx context.Context, spec procSpec) procResult {
 					defer hooks.OnExit(pgid)
 				}
 			}
+			defer tree.Close()
 			err = cmd.Wait()
 		}
 		// Reaped on a clean or failed exit as well as on the deadline. Read
 		// here, inside the goroutine that owns cmd, because on a timeout this
 		// goroutine may still be writing it.
-		if cmd.Process != nil {
-			proc.KillGroup(cmd.Process.Pid)
+		if tree != nil && (runtime.GOOS != "windows" || ctx.Err() != nil) {
+			tree.Kill()
 		}
 		if cmd.ProcessState != nil {
 			exitCode = cmd.ProcessState.ExitCode()
