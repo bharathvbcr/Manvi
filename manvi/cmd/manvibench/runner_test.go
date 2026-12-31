@@ -125,7 +125,6 @@ func TestEndToEndManvibenchBinsearchAndComparePy(t *testing.T) {
 		Effort:           "low",
 		EffortCeiling:    "high",
 		AllowUncontained: !hasLiveOSBackend(),
-		Transcripts:      true,
 		Out:              &outBuf,
 		Notes:            &notesBuf,
 		ProviderOverride: provider,
@@ -172,7 +171,7 @@ func TestEndToEndManvibenchBinsearchAndComparePy(t *testing.T) {
 		t.Fatalf("missing summary.json: %v", err)
 	}
 	// Verify raw NDJSON transcript was persisted for offline ergonomics re-scoring
-	// (the run sets Transcripts: true; transcripts are opt-in).
+	// (transcripts are written unless DisableTranscripts is set).
 	transcriptPath := filepath.Join(res.OutDir, "transcripts", "binsearch.rep0.ndjson")
 	transcriptRaw, err := os.ReadFile(transcriptPath)
 	if err != nil {

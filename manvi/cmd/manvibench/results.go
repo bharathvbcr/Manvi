@@ -444,6 +444,19 @@ type episodeTranscript struct {
 	scrub func(string) string
 }
 
+// readEpisodeRow reads the row of an episode an earlier run recorded.
+func readEpisodeRow(path string) (EpisodeRow, error) {
+	raw, err := os.ReadFile(path) //nolint:gosec // G304: an episode file under the run's own results directory
+	if err != nil {
+		return EpisodeRow{}, fmt.Errorf("read recorded episode: %w", err)
+	}
+	var payload EpisodePayload
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return EpisodeRow{}, fmt.Errorf("read recorded episode %s: %w", path, err)
+	}
+	return payload.Row, nil
+}
+
 // writeEpisodeTranscript writes the episode's scrubbed raw transcript by
 // default unless disabled via cfg.DisableTranscripts (--transcripts=false).
 func writeEpisodeTranscript(cfg RunnerConfig, outdir, task string, rep int, model string, tr *episodeTranscript) (string, error) {
@@ -1674,6 +1687,7 @@ type ParityProbeSummary struct {
 	ToolCalls          *int       `json:"tool_calls,omitempty"`
 	ToolErrors         *int       `json:"tool_errors,omitempty"`
 	ToolProtocol       string     `json:"tool_protocol,omitempty"`
+	ErrorStoppedTrials *int       `json:"error_stopped_trials,omitempty"`
 	WallSpread         WallSpread `json:"-"`
 }
 
@@ -2076,6 +2090,9 @@ func ExportPublishedRun(
 				}
 				if ps.ToolErrors != nil {
 					entry["tool_errors"] = *ps.ToolErrors
+				}
+				if ps.ErrorStoppedTrials != nil && *ps.ErrorStoppedTrials > 0 {
+					entry["error_stopped_trials"] = *ps.ErrorStoppedTrials
 				}
 				if strings.TrimSpace(ps.ToolProtocol) != "" {
 					entry["tool_protocol"] = strings.TrimSpace(ps.ToolProtocol)

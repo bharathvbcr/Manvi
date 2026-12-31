@@ -1548,6 +1548,7 @@ test("dedicated tool_call_reliability probe ignores unrelated head_to_head diagn
         episodes: [
           { harness: "manvi", task: "binsearch", passed: false, stop_reason: "timeout", exit_code: 124, wall_s: 300 },
           { harness: "aider", task: "binsearch", passed: false, stop_reason: "completed", exit_code: 0, wall_s: 20 },
+          { harness: "aider", task: "classfix", passed: false, stop_reason: "exit_error", exit_code: 1, wall_s: 5 },
         ],
       })
     );
@@ -1595,6 +1596,13 @@ test("dedicated tool_call_reliability probe ignores unrelated head_to_head diagn
     const again = syncPublishedManifests(cloneCheckedIn(), { repoRoot: tmpDir });
     assert.equal(again.rejected.length, 1);
     assert.match(JSON.stringify(again.rejected), /missing valid trial or wire error counts/);
+
+    // Nor do trials that an error ended, whatever the counts are.
+    Object.assign(prov.probes.tool_call_reliability.aider, { valid_trials: 2, error_stopped_trials: 1 });
+    fs.writeFileSync(provPath, JSON.stringify(prov));
+    const stopped = syncPublishedManifests(cloneCheckedIn(), { repoRoot: tmpDir });
+    assert.equal(stopped.rejected.length, 1);
+    assert.match(stopped.rejected[0].reason, /unfinished error stop\(s\) for "aider" \(1\/2 probe trials\)/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -99,33 +99,31 @@ func TestAccountingProxyAdvancesSeedPerTurn(t *testing.T) {
 	}
 }
 
-// TestDefaultBenchMaxStepsRaisedAbove30 verifies Requirement 1:
-// default benchmark step budget is raised above the 30-request cap.
-func TestDefaultBenchMaxStepsRaisedAbove30(t *testing.T) {
-	if defaultBenchMaxSteps <= 30 {
-		t.Fatalf("defaultBenchMaxSteps = %d, want > 30", defaultBenchMaxSteps)
-	}
-}
-
-// TestLocalModelServerScriptConfiguresParallelSlots verifies Requirement 1:
-// scripts/local-model-server.sh passes -np with a multi-slot default.
-func TestLocalModelServerScriptConfiguresParallelSlots(t *testing.T) {
-	scriptsDir := filepath.Join(repoBenchRoot(t), "..", "scripts")
-	root, err := os.OpenRoot(scriptsDir)
-	if err != nil {
-		t.Fatalf("open %s: %v", scriptsDir, err)
-	}
-	defer func() { _ = root.Close() }()
-	raw, err := root.ReadFile("local-model-server.sh")
-	if err != nil {
-		t.Fatalf("read local-model-server.sh: %v", err)
-	}
-	content := string(raw)
-	if !strings.Contains(content, "-np") {
-		t.Fatalf("scripts/local-model-server.sh does not pass -np parallel slots to llama-server")
-	}
-	if !strings.Contains(content, "LOCAL_PROBE_SLOTS") {
-		t.Fatalf("scripts/local-model-server.sh does not declare configurable LOCAL_PROBE_SLOTS")
+// The ceiling is the harness's own, which leaves room for more than 30 steps,
+// and a lower one the operator set is not raised.
+func TestStepCeilingIsTheHarnessSetting(t *testing.T) {
+	for _, tc := range []struct {
+		env  string
+		okay func(int) bool
+	}{
+		{"", func(n int) bool { return n > 30 }},
+		{"7", func(n int) bool { return n == 7 }},
+	} {
+		t.Setenv("MANVI_MAX_STEPS", tc.env)
+		if tc.env == "" {
+			_ = os.Unsetenv("MANVI_MAX_STEPS")
+		}
+		got := 0
+		drv := &outcomeDriver{run: func(req EpisodeRequest) DriverOutcome {
+			got = req.MaxSteps
+			return DriverOutcome{Finished: true, StopReason: "end_turn"}
+		}}
+		if _, err := Run(t.Context(), outcomeRunConfig(t, drv, "classfix")); err != nil {
+			t.Fatal(err)
+		}
+		if !tc.okay(got) {
+			t.Errorf("MANVI_MAX_STEPS=%q: episode ran with %d steps", tc.env, got)
+		}
 	}
 }
 

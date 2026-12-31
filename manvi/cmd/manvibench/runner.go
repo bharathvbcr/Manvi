@@ -93,9 +93,8 @@ type RunnerConfig struct {
 	// AllowNetworkClone lets --manifest repo tasks clone repo.url
 	// (--allow-network-clone). Off, a run with such a task is refused.
 	AllowNetworkClone bool
-	// Transcripts records whether scrubbed raw NDJSON transcripts are enabled
-	// (default on; set DisableTranscripts=true or --transcripts=false to opt out).
-	Transcripts        bool
+	// DisableTranscripts turns off the scrubbed raw NDJSON transcript each
+	// episode writes (--transcripts=false).
 	DisableTranscripts bool
 	// SkipPreflight opts out of the pre-sweep confound gate.
 	SkipPreflight bool
@@ -350,6 +349,9 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		tasks   []Task
 		extProv ExternalSuiteProvenance
 	)
+	if strings.TrimSpace(cfg.Tier) != "" && strings.TrimSpace(cfg.ManifestPath) == "" {
+		return RunResult{}, errors.New("--tier selects tasks from a tiered --manifest; without one it would be ignored")
+	}
 	if strings.TrimSpace(cfg.ManifestPath) != "" {
 		tasks, extProv, err = LoadManifestTier(cfg.ManifestPath, cfg.Tasks, cfg.Tier)
 	} else {
@@ -421,7 +423,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 
 	maxSteps := cfg.MaxSteps
 	if maxSteps <= 0 {
-		maxSteps = max(harnessrun.MaxSteps(reg), defaultBenchMaxSteps)
+		maxSteps = harnessrun.MaxSteps(reg)
 	}
 
 	providerName := cfg.Provider
@@ -681,25 +683,24 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		pilotLimit = min(cfg.PilotTasks, len(tasks))
 	}
 	var pilotRows []EpisodeRow
-	pilotChecked := false
-	for roundIdx, round := range schedule {
-		if pilotLimit > 0 && !pilotChecked && roundIdx == pilotLimit {
-			pilotChecked = true
-			pRes := EvaluatePilotCalibration(pilotRows, PilotCalibrationConfig{
-				MinPassRate: cfg.PilotMinPassRate,
-				MaxCapShare: cfg.PilotMaxCapShare,
-			})
-			if !pRes.OK {
-				detail := strings.Join(pRes.Reasons, "; ")
-				if cfg.PilotAbort {
-					return RunResult{}, fmt.Errorf("pilot calibration failed after %d task(s): %s", pilotLimit, detail)
-				}
-				_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] WARNING: pilot calibration failed (%s); continuing because --pilot-abort=false\n", detail)
-			} else {
-				_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] pilot calibration ok: passed=%d/%d (%.1f%%), max_steps_cap=%.1f%%\n",
-					pRes.Passed, pRes.Total, pRes.PassRate*100, pRes.CapShare*100)
-			}
+	checkPilot := func() error {
+		pRes := EvaluatePilotCalibration(pilotRows, PilotCalibrationConfig{
+			MinPassRate: cfg.PilotMinPassRate,
+			MaxCapShare: cfg.PilotMaxCapShare,
+		})
+		if pRes.OK {
+			_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] pilot calibration ok: passed=%d/%d (%.1f%%), max_steps_cap=%.1f%%\n",
+				pRes.Passed, pRes.Total, pRes.PassRate*100, pRes.CapShare*100)
+			return nil
 		}
+		detail := strings.Join(pRes.Reasons, "; ")
+		if cfg.PilotAbort {
+			return fmt.Errorf("pilot calibration failed after %d task(s): %s", pilotLimit, detail)
+		}
+		_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] WARNING: pilot calibration failed (%s); continuing because --pilot-abort=false\n", detail)
+		return nil
+	}
+	for roundIdx, round := range schedule {
 		task := taskByName[round.Task]
 		var epSeed *int
 		if cfg.Seed != nil {
@@ -719,6 +720,13 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 			if !cfg.Force {
 				if _, err := os.Stat(epPath); err == nil {
 					kept++
+					if roundIdx < pilotLimit {
+						row, err := readEpisodeRow(epPath)
+						if err != nil {
+							return RunResult{}, err
+						}
+						pilotRows = append(pilotRows, row)
+					}
 					_, _ = fmt.Fprintf(cfg.Out, "  %-10s %-24s skip existing %s\n", harnessName, task.Meta.Name, EpisodeFilename(task.Meta.Name, round.Rep))
 					continue
 				}
@@ -758,7 +766,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 			if _, err := writeEpisodeTranscript(cfg, epDir, task.Meta.Name, round.Rep, payload.Model, transcript); err != nil {
 				return RunResult{}, err
 			}
-			if pilotLimit > 0 && roundIdx < pilotLimit {
+			if roundIdx < pilotLimit {
 				pilotRows = append(pilotRows, payload.Row)
 			}
 			written++
@@ -774,6 +782,11 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 				_, _ = fmt.Fprintf(cfg.Out, "  %-24s %s  steps=%-3d calls=%-3d %5.1fs  out_tok=%-6d %s\n",
 					task.Meta.Name, mark, payload.Row.Steps, payload.Row.ToolCalls,
 					payload.Row.WallS, payload.Row.OutputTokens, payload.Row.StopReason)
+			}
+		}
+		if roundIdx+1 == pilotLimit {
+			if err := checkPilot(); err != nil {
+				return RunResult{}, err
 			}
 		}
 	}

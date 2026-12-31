@@ -1,0 +1,7 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`manvibench` can check a local run before it spends hours on it. `--tier` picks one tier of a tiered `--manifest` such as `bench/manifests/local-calibration-v1.json`. `--pilot-tasks N` stops the sweep when the first N tasks pass too rarely or reach the step limit too often. Before a local sweep it refuses a model server with too few request slots for several agents, or with less context than `--num-ctx` (`--skip-preflight` turns this off). Published reports carry flags for these conditions."
+}

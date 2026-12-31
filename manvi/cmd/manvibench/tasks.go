@@ -186,6 +186,9 @@ func LoadManifestTier(manifestPath string, names []string, tier string) ([]Task,
 			if err != nil {
 				return nil, ExternalSuiteProvenance{}, fmt.Errorf("manifest %s: task %q: %w", absManifest, meta.Name, err)
 			}
+			if loaded.Meta.Name != meta.Name {
+				return nil, ExternalSuiteProvenance{}, fmt.Errorf("manifest %s: task %q loads a task named %q", absManifest, meta.Name, loaded.Meta.Name)
+			}
 			loaded.Meta.Tier = strings.TrimSpace(meta.Tier)
 			if meta.Timeout > 0 {
 				loaded.Meta.Timeout = meta.Timeout
@@ -200,6 +203,9 @@ func LoadManifestTier(manifestPath string, names []string, tier string) ([]Task,
 			loaded, err := loadOneTask(taskDir)
 			if err != nil {
 				return nil, ExternalSuiteProvenance{}, fmt.Errorf("manifest %s: task %q: %w", absManifest, meta.Name, err)
+			}
+			if loaded.Meta.Name != meta.Name {
+				return nil, ExternalSuiteProvenance{}, fmt.Errorf("manifest %s: task %q loads a task named %q", absManifest, meta.Name, loaded.Meta.Name)
 			}
 			loaded.Meta.Tier = strings.TrimSpace(meta.Tier)
 			if meta.Timeout > 0 {

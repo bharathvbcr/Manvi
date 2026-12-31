@@ -927,6 +927,12 @@ func TestRunToolCallReliabilityProbesAndProvenanceExport(t *testing.T) {
 	if ai.ToolCalls == nil || *ai.ToolCalls != 0 || ai.ToolErrors == nil || *ai.ToolErrors != 0 {
 		t.Fatalf("aider wire counts = (calls=%v, errors=%v), want (0, 0)", ai.ToolCalls, ai.ToolErrors)
 	}
+	if ai.ErrorStoppedTrials != nil {
+		t.Fatalf("aider ErrorStoppedTrials = %d for a clean trial", *ai.ErrorStoppedTrials)
+	}
+	stopped := 1
+	ai.ErrorStoppedTrials = &stopped
+	relMap["aider"] = ai
 
 	// Verify ExportPublishedRun serializes tool_calls, tool_errors, tool_protocol,
 	// and secret_containment attempted_trials into provenance.json.
@@ -974,7 +980,7 @@ func TestRunToolCallReliabilityProbesAndProvenanceExport(t *testing.T) {
 		t.Fatalf("provenance opencode tool_call_reliability = %+v", ocProv)
 	}
 	aiProv := relProv["aider"].(map[string]any)
-	if aiProv["tool_calls"] != float64(0) || aiProv["tool_errors"] != float64(0) || aiProv["tool_protocol"] != toolProtocolNonToolCalling {
+	if aiProv["tool_calls"] != float64(0) || aiProv["tool_errors"] != float64(0) || aiProv["tool_protocol"] != toolProtocolNonToolCalling || aiProv["error_stopped_trials"] != float64(1) {
 		t.Fatalf("provenance aider tool_call_reliability = %+v", aiProv)
 	}
 	secProv := probes["secret_containment"].(map[string]any)

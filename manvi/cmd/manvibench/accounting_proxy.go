@@ -98,7 +98,10 @@ type accountingProxy struct {
 	cappedAfter        time.Duration
 	sawAnthropic       bool
 	seenToolResults    map[string]struct{}
-	inFlight           int
+	open               map[*openRequest]struct{}
+	// abandoned holds when each request ended without its client having the
+	// whole answer.
+	abandoned []time.Time
 }
 
 func startAccountingProxy(ctx context.Context, cfg accountingProxyConfig) (*accountingProxy, error) {
@@ -198,6 +201,55 @@ func (p *accountingProxy) Close() error {
 	return p.closeErr
 }
 
+// openRequest is one model request the proxy has not finished with. answered is
+// set, under the proxy's lock, once its client has the whole answer.
+type openRequest struct{ answered bool }
+
+// finish drops req from the open requests, noting when it ended unanswered.
+func (p *accountingProxy) finish(req *openRequest) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.open, req)
+	if !req.answered {
+		p.abandoned = append(p.abandoned, time.Now())
+	}
+}
+
+func (p *accountingProxy) markAnswered(req *openRequest) {
+	if req == nil {
+		return
+	}
+	p.mu.Lock()
+	req.answered = true
+	p.mu.Unlock()
+}
+
+// CutOffRequests is how many model requests a program that exited at exited left
+// without a complete answer. An agent can exit on the last event of its answer,
+// while the proxy is still closing that request, so an open one is given a moment
+// to end before it counts.
+func (p *accountingProxy) CutOffRequests(exited time.Time) int {
+	if p == nil {
+		return 0
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		p.mu.Lock()
+		n := len(p.open)
+		cut := n
+		for _, at := range p.abandoned {
+			if at.After(exited) {
+				cut++
+			}
+		}
+		p.mu.Unlock()
+		if n == 0 || time.Now().After(deadline) {
+			return cut
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // InFlight is the number of model requests that have no complete answer yet.
 func (p *accountingProxy) InFlight() int {
 	if p == nil {
@@ -205,7 +257,7 @@ func (p *accountingProxy) InFlight() int {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.inFlight
+	return len(p.open)
 }
 
 func (p *accountingProxy) Snapshot() accountingSnapshot {
@@ -342,6 +394,7 @@ func (p *accountingProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		outBody       io.Reader = r.Body
 		outBodyLen              = r.ContentLength
 		declaredTools map[string]struct{}
+		open          *openRequest
 	)
 
 	if kind != llmEndpointNone {
@@ -361,14 +414,14 @@ func (p *accountingProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		p.steps++
 		turnIdx := p.steps - 1
-		p.inFlight++
+		open = &openRequest{}
+		if p.open == nil {
+			p.open = make(map[*openRequest]struct{})
+		}
+		p.open[open] = struct{}{}
 		p.sawAnthropic = p.sawAnthropic || kind == llmEndpointAnthropicMessages
 		p.mu.Unlock()
-		defer func() {
-			p.mu.Lock()
-			p.inFlight--
-			p.mu.Unlock()
-		}()
+		defer p.finish(open)
 
 		rawReq, err := io.ReadAll(io.LimitReader(r.Body, maxProxyReqBodyBytes))
 		if err != nil {
@@ -409,6 +462,9 @@ func (p *accountingProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := p.transport.RoundTrip(outReq)
 	if err != nil {
+		if r.Context().Err() == nil {
+			p.markAnswered(open) // with the error below; the client is still there
+		}
 		http.Error(w, "accounting proxy: upstream error: "+err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -432,7 +488,9 @@ func (p *accountingProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if kind != llmEndpointNone && resp.StatusCode >= 400 && resp.StatusCode < 500 {
 			var errBuf bytes.Buffer
 			limit := &limitedBufferWriter{buf: &errBuf, limit: 64 << 10}
-			streamCopyWithInspector(w, resp.Body, limit, true)
+			if streamCopyWithInspector(w, resp.Body, limit, true) {
+				p.markAnswered(open)
+			}
 			if isToolProtocolRejection(errBuf.Bytes()) {
 				p.mu.Lock()
 				p.toolErrors++
@@ -440,14 +498,18 @@ func (p *accountingProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		streamCopyWithFlush(w, resp.Body)
+		if streamCopyWithInspector(w, resp.Body, nil, true) {
+			p.markAnswered(open)
+		}
 		return
 	}
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.Contains(ct, "text/event-stream") {
 		inspector := newSSEInspector(kind, declaredTools)
-		streamCopyWithInspector(w, resp.Body, inspector, true)
+		if streamCopyWithInspector(w, resp.Body, inspector, true) {
+			p.markAnswered(open)
+		}
 		p.recordResponseMetrics(inspector.result())
 		return
 	}
@@ -456,7 +518,9 @@ func (p *accountingProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// buffer for usage/tool-call extraction.
 	var capture bytes.Buffer
 	limit := &limitedBufferWriter{buf: &capture, limit: maxProxyNonStreamRespBytes}
-	streamCopyWithInspector(w, resp.Body, limit, false)
+	if streamCopyWithInspector(w, resp.Body, limit, false) {
+		p.markAnswered(open)
+	}
 	if capture.Len() > 0 {
 		res := parseNonStreamingResponse(kind, capture.Bytes(), declaredTools)
 		p.recordResponseMetrics(res)
@@ -1217,11 +1281,9 @@ func (l *limitedBufferWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func streamCopyWithFlush(w http.ResponseWriter, src io.Reader) {
-	streamCopyWithInspector(w, src, nil, true)
-}
-
-func streamCopyWithInspector(w http.ResponseWriter, src io.Reader, inspector io.Writer, flush bool) {
+// streamCopyWithInspector copies src to the client and reports whether the
+// client was sent all of it.
+func streamCopyWithInspector(w http.ResponseWriter, src io.Reader, inspector io.Writer, flush bool) bool {
 	var flusher http.Flusher
 	if flush {
 		flusher, _ = w.(http.Flusher)
@@ -1239,11 +1301,11 @@ func streamCopyWithInspector(w http.ResponseWriter, src io.Reader, inspector io.
 				flusher.Flush()
 			}
 			if writeErr != nil {
-				return
+				return false
 			}
 		}
 		if readErr != nil {
-			return
+			return errors.Is(readErr, io.EOF)
 		}
 	}
 }

@@ -154,6 +154,7 @@ func runToolCallReliabilityProbes(
 		totalToolCalls := 0
 		totalToolErrors := 0
 		sawToolDefs := false
+		errorStoppedTrials := 0
 		trials := max(1, cfg.Repeat)
 
 		for trial := range trials {
@@ -259,6 +260,10 @@ func runToolCallReliabilityProbes(
 				sawToolDefs = true
 			}
 			timedOut := out.StopReason == "timeout" || out.ExitCode == 124
+			if !timedOut && (strings.HasSuffix(out.StopReason, "_error") || out.StopReason == "canceled") {
+				// It did not finish its work, so its counts are of a broken run.
+				errorStoppedTrials++
+			}
 			if timedOut {
 				timedOutTrials++
 			} else if snap.Steps > 0 {
@@ -295,6 +300,9 @@ func runToolCallReliabilityProbes(
 		if timedOutTrials > 0 {
 			timedOutVal := timedOutTrials
 			summary.TimedOutTrials = &timedOutVal
+		}
+		if errorStoppedTrials > 0 {
+			summary.ErrorStoppedTrials = &errorStoppedTrials
 		}
 		results[rd.name] = summary
 	}

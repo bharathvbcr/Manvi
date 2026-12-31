@@ -16,11 +16,6 @@ import (
 )
 
 const (
-	// defaultBenchMaxSteps is the default per-episode step ceiling for manvibench
-	// when --max-steps is not explicitly set. Raised from 30 to 60 so multi-file
-	// and debugging tasks are not prematurely capped on local models.
-	defaultBenchMaxSteps = 60
-
 	preflightHTTPTimeout = 5 * time.Second
 )
 

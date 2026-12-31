@@ -921,7 +921,7 @@ func (d *ManviCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Dr
 	res := runSubprocessWithEnv(ctx, bin, args, req.SandboxDir, req.Timeout, env)
 	pending := 0
 	if proxy != nil {
-		pending = proxy.InFlight()
+		pending = proxy.CutOffRequests(res.exited)
 		_ = proxy.Close() //nolint:contextcheck // the proxy is shut down after the episode, whose context may have ended
 	}
 	out := newMissingDriverOutcome()
@@ -1899,7 +1899,7 @@ func (d *GenericCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (
 	res := runSubprocessWithEnv(ctx, bin, args, proxyReq.SandboxDir, proxyReq.Timeout, env)
 	pending := 0
 	if proxy != nil {
-		pending = proxy.InFlight()
+		pending = proxy.CutOffRequests(res.exited)
 		_ = proxy.Close() //nolint:contextcheck // shutting down must outlive the episode's own context
 	}
 	out := newMissingDriverOutcome()
@@ -2543,6 +2543,8 @@ type subprocessResult struct {
 	stdout     string
 	stderr     string
 	errMsg     string
+	// exited is when the program ended, before what it left behind was killed.
+	exited time.Time
 }
 
 func runSubprocess(ctx context.Context, bin string, args []string, cwd string, timeout time.Duration) subprocessResult {
@@ -2593,6 +2595,7 @@ func runSubprocessWithEnv(ctx context.Context, bin string, args []string, cwd st
 	<-outDone
 
 	waitErr := cmd.Wait()
+	exited := time.Now()
 	// Always tear down any surviving child processes in the process group.
 	proc.KillGroup(pid)
 
@@ -2601,6 +2604,7 @@ func runSubprocessWithEnv(ctx context.Context, bin string, args []string, cwd st
 		wallS:  wallS,
 		stdout: stdoutBuf.String(),
 		stderr: stderrBuf.String(),
+		exited: exited,
 	}
 
 	if errors.Is(epCtx.Err(), context.DeadlineExceeded) {

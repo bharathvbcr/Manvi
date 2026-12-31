@@ -267,7 +267,6 @@ func runCLI(args []string) error {
 		ShareGPU:                   shareGPU,
 		AllowUncontained:           allowUncontained,
 		AllowUncontainedPeers:      allowUncontainedPeers,
-		Transcripts:                transcripts,
 		DisableTranscripts:         !transcripts,
 		SkipPreflight:              skipPreflight,
 		RequireNumCtx:              requireNumCtx,
