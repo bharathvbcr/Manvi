@@ -758,7 +758,8 @@ func (s *stream) Next() (llm.Chunk, error) {
 				// A stream that died mid-flight settles as that failure, so
 				// Response reports the server's silence instead of blaming
 				// the caller for exhausting nothing.
-				s.failure = err
+				s.failure = transport.StreamReadError(Name, err)
+				return llm.Chunk{}, s.failure
 			}
 			return llm.Chunk{}, err
 		}
@@ -871,18 +872,10 @@ func (s *stream) apply(kind string, ev wireEvent) (llm.Chunk, bool, error) {
 	if ev.Error != nil {
 		// status first, code as the fallback, and the parenthesis omitted
 		// entirely when neither is set — the same order errorInFrame uses, so
-		// the preflight scan and the decoder describe one failure identically.
-		// An empty "()" is not a reason; it is a reader that looked in the
-		// wrong field and printed the hole.
-		reason := ev.Error.Status
-		if reason == "" {
-			reason = ev.Error.Code
-		}
-		if reason == "" {
-			return llm.Chunk{}, false, fmt.Errorf("gemini: stream error: %s", ev.Error.Message)
-		}
-		return llm.Chunk{}, false, fmt.Errorf("gemini: stream error: %s (%s)",
-			ev.Error.Message, reason)
+		// the preflight scan and the decoder describe and classify one failure
+		// identically. An empty "()" is not a reason; it is a reader that looked
+		// in the wrong field and printed the hole.
+		return llm.Chunk{}, false, streamErrorFailure(ev.Error.Message, ev.Error.Status, ev.Error.Code)
 	}
 
 	switch kind {
