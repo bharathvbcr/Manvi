@@ -108,7 +108,7 @@ const FORBIDDEN_VERIFICATION_COMMAND_PATTERNS = [
   },
 ];
 const LOCAL_OLLAMA_PROVIDER_RE = /(?:^|\s)--provider(?:=|\s+)local-ollama(?:\s|$)/;
-const RUN_ID_FLAG_RE = /(?:^|\s)--run-id(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/;
+const RUN_ID_FLAG_RE = /(?:^|\s)--(?:publish-)?run-id(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/;
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
 const SEMVER_TAG_RE = /^(?:[a-z][a-z0-9._-]*[-/@])?v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
@@ -339,21 +339,42 @@ function validateVerificationPath(vp, prefix, repoRoot, errors, context = {}) {
   }
 
   const toolId = context.toolId ?? "";
-  if (CLOSED_SOURCE_PEERS.has(toolId)) {
-    if (mode === "external_zero_spend" || mode === "local_deterministic") {
+  if (command && LOCAL_OLLAMA_PROVIDER_RE.test(command)) {
+    errors.push(
+      `${prefix}: peer "${toolId}" verification_path "command" must not pass "--provider local-ollama"`
+    );
+  }
+  if (mode === "local_deterministic") {
+    if (command && !/\bmanvibench\b/.test(command)) {
       errors.push(
-        `${prefix}: closed-source peer "${toolId}" cannot use verification_path mode ${JSON.stringify(mode)} (expected "external_paid_cloud")`
+        `${prefix}: local_deterministic verification_path "command" must invoke manvibench`
       );
     }
-    if (command && LOCAL_OLLAMA_PROVIDER_RE.test(command)) {
+    if (command && !manifestErr && typeof obj.expected_manifest_path === "string") {
+      const manifestMatch = PUBLISHED_MANIFEST_REF_RE.exec(obj.expected_manifest_path.trim());
+      const expectedRunId = manifestMatch?.[1];
+      const runIdMatch = RUN_ID_FLAG_RE.exec(command);
+      const commandRunId = runIdMatch?.[1] ?? runIdMatch?.[2] ?? runIdMatch?.[3] ?? null;
+      if (!commandRunId) {
+        errors.push(
+          `${prefix}: local_deterministic verification_path "command" must pass "--publish-run-id ${expectedRunId}" matching expected_manifest_path`
+        );
+      } else if (expectedRunId && commandRunId !== expectedRunId) {
+        errors.push(
+          `${prefix}: verification_path "--publish-run-id" (${JSON.stringify(commandRunId)}) does not match expected_manifest_path run_id (${JSON.stringify(expectedRunId)})`
+        );
+      }
+    }
+    if (!Array.isArray(obj.suite_refs) || obj.suite_refs.length === 0) {
       errors.push(
-        `${prefix}: closed-source peer "${toolId}" verification_path "command" must not pass "--provider local-ollama"`
+        `${prefix}: local_deterministic verification_path "suite_refs" must be a non-empty array`
       );
     }
-  } else if (
-    OPEN_SOURCE_PEERS.has(toolId) &&
-    (mode === "local_deterministic" || mode === "external_zero_spend")
-  ) {
+  } else if (CLOSED_SOURCE_PEERS.has(toolId) && mode === "external_zero_spend") {
+    errors.push(
+      `${prefix}: closed-source peer "${toolId}" cannot use verification_path mode ${JSON.stringify(mode)} (expected "local_deterministic" or "external_paid_cloud")`
+    );
+  } else if (OPEN_SOURCE_PEERS.has(toolId) && mode === "external_zero_spend") {
     if (command && !/\bbench\/external\/local_peer_runner\.py\b/.test(command)) {
       errors.push(
         `${prefix}: open-source zero-spend verification_path "command" must invoke bench/external/local_peer_runner.py`
@@ -803,9 +824,15 @@ function evaluateReproducedRunGate({
   }
 
   if (dimId === "tool_call_reliability") {
-    const toolTimeouts = diagnostics?.timeoutsByHarness?.[toolId] ?? 0;
     const relProbes = provenance?.probes?.tool_call_reliability;
     const probeSummary = relProbes?.[toolId];
+    const isDedicatedProbe =
+      probeSummary != null &&
+      typeof probeSummary === "object" &&
+      (typeof probeSummary.tool_protocol === "string" ||
+        typeof probeSummary.valid_trials === "number" ||
+        typeof probeSummary.total_proxy_requests === "number");
+    const toolTimeouts = isDedicatedProbe ? 0 : (diagnostics?.timeoutsByHarness?.[toolId] ?? 0);
     if (
       toolTimeouts > 0 ||
       probeSummary?.timed_out === true ||
@@ -814,21 +841,42 @@ function evaluateReproducedRunGate({
     ) {
       return `tool_call_reliability run recorded timeout(s) for "${toolId}"`;
     }
-    if (diagnostics?.allZeroPassRate === true) {
-      return "degenerate 0% pass rate across all harnesses in head_to_head.json";
-    }
-    if (relProbes && typeof relProbes === "object") {
-      const entries = Object.values(relProbes).filter(
-        (entry) =>
-          entry &&
-          typeof entry === "object" &&
-          typeof entry.total === "number" &&
-          entry.total > 0 &&
-          typeof entry.passed === "number"
-      );
-      if (entries.length > 0 && entries.every((entry) => entry.passed === 0)) {
+    const probePassEntries =
+      relProbes && typeof relProbes === "object"
+        ? Object.values(relProbes).filter(
+            (entry) =>
+              entry &&
+              typeof entry === "object" &&
+              typeof entry.total === "number" &&
+              entry.total > 0 &&
+              typeof entry.passed === "number"
+          )
+        : [];
+    if (probePassEntries.length > 0) {
+      if (probePassEntries.every((entry) => entry.passed === 0)) {
         return "degenerate 0% pass rate across all harnesses in provenance.json";
       }
+    } else if (!isDedicatedProbe && diagnostics?.allZeroPassRate === true) {
+      return "degenerate 0% pass rate across all harnesses in head_to_head.json";
+    }
+    if (probeSummary?.tool_protocol === "non_tool_calling") {
+      const validTrials =
+        typeof probeSummary.valid_trials === "number" ? probeSummary.valid_trials : 0;
+      const proxyReqs =
+        typeof probeSummary.total_proxy_requests === "number"
+          ? probeSummary.total_proxy_requests
+          : 0;
+      const total = typeof probeSummary.total === "number" ? probeSummary.total : 0;
+      if (
+        !Number.isInteger(probeSummary.tool_calls) ||
+        probeSummary.tool_calls < 0 ||
+        !Number.isInteger(probeSummary.tool_errors) ||
+        probeSummary.tool_errors < 0 ||
+        (validTrials <= 0 && proxyReqs <= 0 && total <= 0)
+      ) {
+        return "tool_call_reliability non_tool_calling probe is missing valid trial or wire error counts";
+      }
+      return null;
     }
     if (!(probeSummary?.tool_calls > 0) || !Number.isInteger(probeSummary.tool_errors)) {
       // Passes and wall time under this name say nothing about tool calls.
@@ -873,9 +921,22 @@ function formatIngestedCellSummary(run, metric, provenance, diagnostics) {
     }
   }
   if (metric.stage === "tool_call_reliability") {
-    parts.splice(1, 0, `${probeSummary?.tool_errors} of ${probeSummary?.tool_calls} tool calls failed`);
-    for (const stop of diagnostics.errorStops.filter((s) => s.harness === metric.tool)) {
-      parts.push(describeErrorStop(stop));
+    if (probeSummary?.tool_protocol === "non_tool_calling") {
+      const nonToolLabel =
+        probeSummary.tool_errors > 0
+          ? `non-tool-calling protocol (${probeSummary.tool_errors} wire errors, 0 structured tool calls)`
+          : "non-tool-calling protocol (0 structured tool calls)";
+      parts.splice(1, 0, nonToolLabel);
+    } else {
+      parts.splice(1, 0, `${probeSummary?.tool_errors} of ${probeSummary?.tool_calls} tool calls failed`);
+    }
+    const isDedicatedProbe =
+      metric.corpus === "tool-call-reliability-probe-v1" ||
+      typeof probeSummary?.tool_protocol === "string";
+    if (!isDedicatedProbe) {
+      for (const stop of diagnostics.errorStops.filter((s) => s.harness === metric.tool)) {
+        parts.push(describeErrorStop(stop));
+      }
     }
   }
   return parts.join("; ");

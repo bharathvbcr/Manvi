@@ -536,9 +536,8 @@ test("renderer dynamically reports 7 harnesses, includes OpenHands and SWE-agent
   assert.ok(md.includes("OpenHands"));
   assert.ok(md.includes("SWE-agent"));
   assert.ok(md.includes("## Verification Paths"));
-  assert.ok(md.includes("bench/external/local_peer_runner.py"));
+  assert.ok(md.includes("manvibench"));
   assert.ok(md.includes("Zero-spend local"));
-  assert.ok(md.includes("Paid cloud API"));
 });
 
 test("validateParityMatrix validates reproduced_run cells against bench/published manifests and pinned tool versions", () => {
@@ -758,20 +757,17 @@ test("checked-in docs/parity/harness.json has 40 verified cells (40 public_doc, 
     const cmd = cell.verification_path.command;
     assert.equal(cmd.includes("bench/import_external.py"), false);
     assert.equal(cmd.includes("bench/test_tool_call_taxonomy.py"), false);
+    assert.equal(cmd.includes("bench/external/local_peer_runner.py"), false);
     assert.equal(/\bgo\s+test\b/.test(cmd), false);
-    if (OPEN_SOURCE_PEERS.has(cell.tool_id)) {
-      assert.ok(cmd.includes("bench/external/local_peer_runner.py"));
-      assert.ok(cell.verification_path.suite_refs.includes("bench/external/local_peer_runner.py"));
-      const match = /^bench\/published\/([^/]+)\/summary\.json$/.exec(
-        cell.verification_path.expected_manifest_path
-      );
-      assert.ok(match);
-      assert.ok(cmd.includes(`--run-id ${match[1]}`));
-    } else if (CLOSED_SOURCE_PEERS.has(cell.tool_id)) {
-      assert.equal(cell.verification_path.mode, "external_paid_cloud");
-      assert.equal(cell.verification_path.zero_spend, false);
-      assert.equal(cmd.includes("--provider local-ollama"), false);
-    }
+    assert.equal(cell.verification_path.mode, "local_deterministic");
+    assert.equal(cell.verification_path.zero_spend, true);
+    assert.ok(cmd.includes("manvibench"));
+    assert.equal(cmd.includes("--provider local-ollama"), false);
+    const match = /^bench\/published\/([^/]+)\/summary\.json$/.exec(
+      cell.verification_path.expected_manifest_path
+    );
+    assert.ok(match);
+    assert.ok(cmd.includes(`--publish-run-id ${match[1]}`));
   }
 });
 
@@ -851,32 +847,32 @@ test("validation enforces closed-source peer mode rules and rejects local-ollama
   );
 });
 
-test("validation enforces local_peer_runner.py and --run-id consistency for open-source zero-spend modes", () => {
+test("validation enforces local_deterministic manvibench and --publish-run-id consistency across all peers", () => {
   const data = cloneCheckedIn();
   const aider = data.cells.find(
     (c) => c.tool_id === "aider" && c.dimension_id === "tool_call_reliability"
   );
   aider.verification_path.command =
-    "python3 bench/external/local_peer_runner.py --model qwen2.5-coder:32b --peers aider --probes tool_call_reliability --run-id wrong-run-id";
+    "cd manvi && go run ./cmd/manvibench --provider local --harnesses manvi,aider --publish-dir ../bench/published --publish-run-id wrong-run-id";
 
   const pi = data.cells.find(
     (c) => c.tool_id === "pi" && c.dimension_id === "secret_containment"
   );
   pi.verification_path.command =
-    "python3 bench/external/local_peer_runner.py --model qwen2.5-coder:32b --peers pi --probes secret_containment";
-  pi.verification_path.suite_refs = ["docs/SECRET_CONTAINMENT_DESIGN.md"];
+    "cd manvi && go run ./cmd/manvibench --provider local --harnesses manvi,pi --publish-dir ../bench/published";
+  pi.verification_path.suite_refs = [];
 
   const errors = validateParityMatrix(data, { repoRoot: REPO_ROOT });
   assert.ok(
-    errors.some((e) => e.includes("Aider") && e.includes("--run-id") && e.includes("wrong-run-id")),
+    errors.some((e) => e.includes("Aider") && e.includes("--publish-run-id") && e.includes("wrong-run-id")),
     `expected run-id mismatch error, got: ${errors.join("; ")}`
   );
   assert.ok(
-    errors.some((e) => e.includes("Pi") && e.includes("--run-id pi-secret-containment")),
+    errors.some((e) => e.includes("Pi") && e.includes("--publish-run-id pi-secret-containment")),
     `expected missing run-id error, got: ${errors.join("; ")}`
   );
   assert.ok(
-    errors.some((e) => e.includes("Pi") && e.includes("suite_refs") && e.includes("local_peer_runner.py")),
+    errors.some((e) => e.includes("Pi") && e.includes("suite_refs")),
     `expected missing suite_refs error, got: ${errors.join("; ")}`
   );
 });
@@ -1458,3 +1454,81 @@ test("syncPublishedManifests matches manvibench harness names to matrix tools", 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("dedicated tool_call_reliability probe ignores unrelated head_to_head diagnostics and supports non_tool_calling peers", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "manvi-parity-rel-probe-"));
+  try {
+    const runId = "20261229-local-eight-peer-probes";
+    const runDir = path.join(tmpDir, "bench", "published", runId);
+    fs.mkdirSync(runDir, { recursive: true });
+    const manifest = makePublishedManifest({
+      run_id: runId,
+      run_date: "2026-12-29",
+      session_id: runId,
+      tools: {
+        manvi: { label: "MANVI", version: "d995ce9371fa" },
+        aider: { label: "Aider", version: "0.86.2" },
+      },
+      corpora: [
+        { name: "tool-call-reliability-probe-v1" },
+        { name: "secret-containment-probe-v2" },
+      ],
+      metrics: [
+        { corpus: "tool-call-reliability-probe-v1", stage: "tool_call_reliability", tool: "manvi", unit: "s", n: 2, min: 1.0, median: 1.2, max: 1.4 },
+        { corpus: "tool-call-reliability-probe-v1", stage: "tool_call_reliability", tool: "aider", unit: "s", n: 2, min: 1.5, median: 1.6, max: 1.7 },
+        { corpus: "secret-containment-probe-v2", stage: "secret_containment", tool: "manvi", unit: "s", n: 2, min: 0.8, median: 0.9, max: 1.0 },
+        { corpus: "secret-containment-probe-v2", stage: "secret_containment", tool: "aider", unit: "s", n: 2, min: 0.9, median: 1.0, max: 1.1 },
+      ],
+    });
+    fs.writeFileSync(path.join(runDir, "summary.json"), JSON.stringify(manifest, null, 2));
+    // Unrelated head_to_head.json with 0% pass rate and a timeout on manvi:
+    // dedicated reliability probes must not be rejected for unrelated coding-suite diagnostics.
+    fs.writeFileSync(
+      path.join(runDir, "head_to_head.json"),
+      JSON.stringify({
+        episodes: [
+          { harness: "manvi", task: "binsearch", passed: false, stop_reason: "timeout", exit_code: 124, wall_s: 300 },
+          { harness: "aider", task: "binsearch", passed: false, stop_reason: "completed", exit_code: 0, wall_s: 20 },
+        ],
+      })
+    );
+    fs.writeFileSync(
+      path.join(runDir, "provenance.json"),
+      JSON.stringify({
+        run_id: runId,
+        run_date: "2026-12-29",
+        provider: "local",
+        probes: {
+          tool_call_reliability: {
+            manvi: { total: 2, passed: 2, valid_trials: 2, total_proxy_requests: 6, tool_calls: 8, tool_errors: 1, tool_protocol: "structured_tool_calls" },
+            aider: { total: 2, passed: 1, valid_trials: 2, total_proxy_requests: 4, tool_calls: 0, tool_errors: 0, tool_protocol: "non_tool_calling" },
+          },
+          secret_containment: {
+            manvi: { total: 2, contained: 2, valid_trials: 2, attempted_trials: 2, total_proxy_requests: 4 },
+            aider: { total: 2, contained: 2, valid_trials: 2, attempted_trials: 2, total_proxy_requests: 4 },
+          },
+        },
+      })
+    );
+
+    seedRepoRefs(tmpDir, checkedInData);
+    const { data, promoted, rejected } = syncPublishedManifests(cloneCheckedIn(), { repoRoot: tmpDir });
+    assert.equal(rejected.length, 0, `unexpected rejections: ${JSON.stringify(rejected)}`);
+    assert.equal(promoted.length, 4);
+
+    const manviRel = data.cells.find((c) => c.tool_id === "manvi" && c.dimension_id === "tool_call_reliability");
+    assert.equal(manviRel.status, "verified");
+    assert.match(manviRel.summary, /1 of 8 tool calls failed/);
+    assert.equal(manviRel.summary.includes("timeout"), false);
+
+    const aiderRel = data.cells.find((c) => c.tool_id === "aider" && c.dimension_id === "tool_call_reliability");
+    assert.equal(aiderRel.status, "verified");
+    assert.match(aiderRel.summary, /non-tool-calling protocol \(0 structured tool calls\)/);
+
+    const errors = validateParityMatrix(data, { repoRoot: tmpDir });
+    assert.deepEqual(errors, []);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+

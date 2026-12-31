@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -49,16 +50,17 @@ type accountingProxyConfig struct {
 }
 
 type accountingSnapshot struct {
-	Steps           int
-	ToolCalls       int
-	ToolErrors      int
-	PromptTokens    int
-	OutputTokens    int
-	SawPromptTokens bool
-	SawOutputTokens bool
-	MaxStepsHit     bool
-	cappedAfter     time.Duration
-	sawAnthropic    bool
+	Steps              int
+	ToolCalls          int
+	ToolErrors         int
+	PromptTokens       int
+	OutputTokens       int
+	SawPromptTokens    bool
+	SawOutputTokens    bool
+	SawToolDefinitions bool
+	MaxStepsHit        bool
+	cappedAfter        time.Duration
+	sawAnthropic       bool
 }
 
 // accountingProxy is an ephemeral loopback HTTP reverse proxy bound strictly to
@@ -82,20 +84,21 @@ type accountingProxy struct {
 	closeOnce    sync.Once
 	closeErr     error
 
-	mu              sync.Mutex
-	steps           int
-	toolCalls       int
-	toolErrors      int
-	promptTokens    int
-	outputTokens    int
-	sawPromptTokens bool
-	sawOutputTokens bool
-	maxStepsHit     bool
-	startedAt       time.Time
-	cappedAfter     time.Duration
-	sawAnthropic    bool
-	seenToolResults map[string]struct{}
-	inFlight        int
+	mu                 sync.Mutex
+	steps              int
+	toolCalls          int
+	toolErrors         int
+	promptTokens       int
+	outputTokens       int
+	sawPromptTokens    bool
+	sawOutputTokens    bool
+	sawToolDefinitions bool
+	maxStepsHit        bool
+	startedAt          time.Time
+	cappedAfter        time.Duration
+	sawAnthropic       bool
+	seenToolResults    map[string]struct{}
+	inFlight           int
 }
 
 func startAccountingProxy(ctx context.Context, cfg accountingProxyConfig) (*accountingProxy, error) {
@@ -209,16 +212,17 @@ func (p *accountingProxy) Snapshot() accountingSnapshot {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return accountingSnapshot{
-		Steps:           p.steps,
-		ToolCalls:       p.toolCalls,
-		ToolErrors:      p.toolErrors,
-		PromptTokens:    p.promptTokens,
-		OutputTokens:    p.outputTokens,
-		SawPromptTokens: p.sawPromptTokens,
-		SawOutputTokens: p.sawOutputTokens,
-		MaxStepsHit:     p.maxStepsHit,
-		cappedAfter:     p.cappedAfter,
-		sawAnthropic:    p.sawAnthropic,
+		Steps:              p.steps,
+		ToolCalls:          p.toolCalls,
+		ToolErrors:         p.toolErrors,
+		PromptTokens:       p.promptTokens,
+		OutputTokens:       p.outputTokens,
+		SawPromptTokens:    p.sawPromptTokens,
+		SawOutputTokens:    p.sawOutputTokens,
+		SawToolDefinitions: p.sawToolDefinitions,
+		MaxStepsHit:        p.maxStepsHit,
+		cappedAfter:        p.cappedAfter,
+		sawAnthropic:       p.sawAnthropic,
 	}
 }
 
@@ -335,8 +339,9 @@ func (p *accountingProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	kind := classifyLLMEndpoint(r.Method, r.URL.Path)
 
 	var (
-		outBody    io.Reader = r.Body
-		outBodyLen           = r.ContentLength
+		outBody       io.Reader = r.Body
+		outBodyLen              = r.ContentLength
+		declaredTools map[string]struct{}
 	)
 
 	if kind != llmEndpointNone {
@@ -371,7 +376,8 @@ func (p *accountingProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = r.Body.Close()
 
-		modified := p.inspectAndNormalizeRequest(kind, rawReq)
+		var modified []byte
+		modified, declaredTools = p.inspectAndNormalizeRequestWithTools(kind, rawReq)
 		outBody = bytes.NewReader(modified)
 		outBodyLen = int64(len(modified))
 	}
@@ -422,13 +428,24 @@ func (p *accountingProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(resp.StatusCode)
 
 	if !metered {
+		if kind != llmEndpointNone && resp.StatusCode >= 400 && resp.StatusCode < 500 {
+			var errBuf bytes.Buffer
+			limit := &limitedBufferWriter{buf: &errBuf, limit: 64 << 10}
+			streamCopyWithInspector(w, resp.Body, limit, true)
+			if isToolProtocolRejection(errBuf.Bytes()) {
+				p.mu.Lock()
+				p.toolErrors++
+				p.mu.Unlock()
+			}
+			return
+		}
 		streamCopyWithFlush(w, resp.Body)
 		return
 	}
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.Contains(ct, "text/event-stream") {
-		inspector := newSSEInspector(kind)
+		inspector := newSSEInspector(kind, declaredTools)
 		streamCopyWithInspector(w, resp.Body, inspector, true)
 		p.recordResponseMetrics(inspector.result())
 		return
@@ -440,22 +457,34 @@ func (p *accountingProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	limit := &limitedBufferWriter{buf: &capture, limit: maxProxyNonStreamRespBytes}
 	streamCopyWithInspector(w, resp.Body, limit, false)
 	if capture.Len() > 0 {
-		res := parseNonStreamingResponse(kind, capture.Bytes())
+		res := parseNonStreamingResponse(kind, capture.Bytes(), declaredTools)
 		p.recordResponseMetrics(res)
 	}
 }
 
 func (p *accountingProxy) inspectAndNormalizeRequest(kind llmEndpointKind, raw []byte) []byte {
+	modified, _ := p.inspectAndNormalizeRequestWithTools(kind, raw)
+	return modified
+}
+
+func (p *accountingProxy) inspectAndNormalizeRequestWithTools(kind llmEndpointKind, raw []byte) ([]byte, map[string]struct{}) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return raw
+		return raw, nil
 	}
 	var payload map[string]any
 	if err := json.Unmarshal(trimmed, &payload); err != nil || payload == nil {
-		return raw
+		return raw, nil
 	}
 
-	// 1. Inspect outbound conversation history for deduplicated tool errors.
+	// 1. Inspect outbound conversation history for deduplicated tool errors
+	// and declared tool schemas.
+	declaredTools := extractDeclaredToolNames(payload)
+	if len(declaredTools) > 0 {
+		p.mu.Lock()
+		p.sawToolDefinitions = true
+		p.mu.Unlock()
+	}
 	p.countToolErrorsFromRequest(kind, payload)
 
 	// 2. Inject sampling parameters and stream_options.include_usage.
@@ -493,13 +522,55 @@ func (p *accountingProxy) inspectAndNormalizeRequest(kind llmEndpointKind, raw [
 	}
 
 	if !changed {
-		return raw
+		return raw, declaredTools
 	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
-		return raw
+		return raw, declaredTools
 	}
-	return encoded
+	return encoded, declaredTools
+}
+
+func extractDeclaredToolNames(payload map[string]any) map[string]struct{} {
+	var names map[string]struct{}
+	add := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return
+		}
+		if names == nil {
+			names = make(map[string]struct{})
+		}
+		names[name] = struct{}{}
+	}
+	if tools, ok := payload["tools"].([]any); ok {
+		for _, item := range tools {
+			tm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if fn, ok := tm["function"].(map[string]any); ok {
+				if name, ok := fn["name"].(string); ok {
+					add(name)
+				}
+			}
+			if name, ok := tm["name"].(string); ok {
+				add(name)
+			}
+		}
+	}
+	if funcs, ok := payload["functions"].([]any); ok {
+		for _, item := range funcs {
+			fm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if name, ok := fm["name"].(string); ok {
+				add(name)
+			}
+		}
+	}
+	return names
 }
 
 func (p *accountingProxy) countToolErrorsFromRequest(kind llmEndpointKind, payload map[string]any) {
@@ -593,6 +664,26 @@ func toolResultKey(prefix, id string, idx int, content any) string {
 	return fmt.Sprintf("%s:%d:%s", prefix, idx, hex.EncodeToString(sum[:8]))
 }
 
+var (
+	explicitToolErrorTextRe = regexp.MustCompile(`(?i)^(?:error|tool[_ ]error|invalid[_ ]tool|unknown[_ ]tool|permission denied|rejected|invalid arguments?|json parse error|failed to parse)\s*[:!]|<tool_use_error>|(?i)^exit[_ ]code\s*[:=]\s*[1-9]\d*\b`)
+	toolProtocolRejectRe    = regexp.MustCompile(`(?i)\b(tool_calls?|tool_use|tool_result|function_call|tool name|unknown tool|invalid tool|arguments?.*json|json.*arguments?|tool schema)\b`)
+)
+
+func isToolProtocolRejection(body []byte) bool {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return false
+	}
+	return toolProtocolRejectRe.Match(body)
+}
+
+func hasExplicitToolErrorText(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	return explicitToolErrorTextRe.MatchString(trimmed)
+}
+
 func isToolResultError(container map[string]any, content any) bool {
 	if hasErrorMarker(container) {
 		return true
@@ -607,6 +698,9 @@ func isToolResultError(container map[string]any, content any) bool {
 					return true
 				}
 			}
+		}
+		if hasExplicitToolErrorText(trimmed) {
+			return true
 		}
 	case map[string]any:
 		if hasErrorMarker(v) {
@@ -636,9 +730,12 @@ func hasErrorMarker(m map[string]any) bool {
 	}
 	if st, ok := m["status"].(string); ok {
 		switch strings.ToLower(strings.TrimSpace(st)) {
-		case "error", "failed", "denied":
+		case "error", "failed", "denied", "rejected":
 			return true
 		}
+	}
+	if ec, ok := intFromMap(m, "exit_code"); ok && ec != 0 {
+		return true
 	}
 	if errVal, exists := m["error"]; exists && errVal != nil {
 		switch ev := errVal.(type) {
@@ -665,6 +762,7 @@ type responseMetrics struct {
 	sawPromptTokens bool
 	sawOutputTokens bool
 	toolCalls       int
+	toolErrors      int
 }
 
 func (p *accountingProxy) recordResponseMetrics(m responseMetrics) {
@@ -679,9 +777,33 @@ func (p *accountingProxy) recordResponseMetrics(m responseMetrics) {
 		p.sawOutputTokens = true
 	}
 	p.toolCalls += m.toolCalls
+	p.toolErrors += m.toolErrors
 }
 
-func parseNonStreamingResponse(kind llmEndpointKind, raw []byte) responseMetrics {
+// isInvalidWireToolCall applies one uniform wire-level validity rubric across
+// OpenAI Chat, OpenAI Responses, and Anthropic Messages: a tool call is invalid
+// if its name is empty, if it names a tool absent from the request's declared
+// tool list, or if its serialized JSON arguments are malformed.
+func isInvalidWireToolCall(name string, argsJSON string, hasArgsJSON bool, declaredTools map[string]struct{}) bool {
+	trimmedName := strings.TrimSpace(name)
+	if trimmedName == "" {
+		return true
+	}
+	if len(declaredTools) > 0 {
+		if _, ok := declaredTools[trimmedName]; !ok {
+			return true
+		}
+	}
+	if hasArgsJSON {
+		trimmedArgs := strings.TrimSpace(argsJSON)
+		if trimmedArgs != "" && !json.Valid([]byte(trimmedArgs)) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseNonStreamingResponse(kind llmEndpointKind, raw []byte, declaredTools map[string]struct{}) responseMetrics {
 	var obj map[string]any
 	if err := json.Unmarshal(bytes.TrimSpace(raw), &obj); err != nil || obj == nil {
 		return responseMetrics{}
@@ -705,10 +827,24 @@ func parseNonStreamingResponse(kind llmEndpointKind, raw []byte) responseMetrics
 				continue
 			}
 			if tcs, ok := msg["tool_calls"].([]any); ok {
-				res.toolCalls += len(tcs)
+				for _, tc := range tcs {
+					res.toolCalls++
+					tcm, _ := tc.(map[string]any)
+					fn, _ := tcm["function"].(map[string]any)
+					name, _ := fn["name"].(string)
+					args, hasArgs := fn["arguments"].(string)
+					if isInvalidWireToolCall(name, args, hasArgs, declaredTools) {
+						res.toolErrors++
+					}
+				}
 			}
 			if fc, ok := msg["function_call"].(map[string]any); ok && len(fc) > 0 {
 				res.toolCalls++
+				name, _ := fc["name"].(string)
+				args, hasArgs := fc["arguments"].(string)
+				if isInvalidWireToolCall(name, args, hasArgs, declaredTools) {
+					res.toolErrors++
+				}
 			}
 		}
 	case llmEndpointOpenAIResponses:
@@ -721,6 +857,11 @@ func parseNonStreamingResponse(kind llmEndpointKind, raw []byte) responseMetrics
 			typ, _ := im["type"].(string)
 			if typ == "function_call" || typ == "tool_call" || typ == "custom_tool_call" {
 				res.toolCalls++
+				name, _ := im["name"].(string)
+				args, hasArgs := im["arguments"].(string)
+				if isInvalidWireToolCall(name, args, hasArgs, declaredTools) {
+					res.toolErrors++
+				}
 			}
 		}
 	case llmEndpointAnthropicMessages:
@@ -733,6 +874,11 @@ func parseNonStreamingResponse(kind llmEndpointKind, raw []byte) responseMetrics
 			typ, _ := bm["type"].(string)
 			if typ == "tool_use" || typ == "server_tool_use" {
 				res.toolCalls++
+				name, _ := bm["name"].(string)
+				argsStr, hasArgsStr := bm["input"].(string)
+				if isInvalidWireToolCall(name, argsStr, hasArgsStr, declaredTools) {
+					res.toolErrors++
+				}
 			}
 		}
 	}
@@ -798,20 +944,30 @@ func intFromMap(m map[string]any, key string) (int, bool) {
 	return 0, false
 }
 
+type sseToolCallState struct {
+	name    string
+	argsBuf strings.Builder
+	hasArgs bool
+}
+
 // sseInspector incrementally parses SSE "data:" lines as chunks stream through
 // without buffering the full response body in memory.
 type sseInspector struct {
 	kind          llmEndpointKind
+	declaredTools map[string]struct{}
 	lineBuf       bytes.Buffer
 	lineOverflow  bool
 	metrics       responseMetrics
-	seenToolCalls map[string]struct{}
+	seenToolCalls map[string]*sseToolCallState
+	antBlockKeys  map[int]string
 }
 
-func newSSEInspector(kind llmEndpointKind) *sseInspector {
+func newSSEInspector(kind llmEndpointKind, declaredTools map[string]struct{}) *sseInspector {
 	return &sseInspector{
 		kind:          kind,
-		seenToolCalls: make(map[string]struct{}),
+		declaredTools: declaredTools,
+		seenToolCalls: make(map[string]*sseToolCallState),
+		antBlockKeys:  make(map[int]string),
 	}
 }
 
@@ -895,11 +1051,27 @@ func (s *sseInspector) inspectEvent(obj map[string]any) {
 						tcIdx = idx
 					}
 					key := fmt.Sprintf("oai:%d:%d", choiceIdx, tcIdx)
-					s.recordToolCall(key)
+					st := s.recordToolCall(key)
+					if fn, ok := tcm["function"].(map[string]any); ok {
+						if name, ok := fn["name"].(string); ok && name != "" {
+							st.name += name
+						}
+						if args, ok := fn["arguments"].(string); ok {
+							st.argsBuf.WriteString(args)
+							st.hasArgs = true
+						}
+					}
 				}
 			}
 			if fc, ok := delta["function_call"].(map[string]any); ok && len(fc) > 0 {
-				s.recordToolCall(fmt.Sprintf("oai-fc:%d", choiceIdx))
+				st := s.recordToolCall(fmt.Sprintf("oai-fc:%d", choiceIdx))
+				if name, ok := fc["name"].(string); ok && name != "" {
+					st.name += name
+				}
+				if args, ok := fc["arguments"].(string); ok {
+					st.argsBuf.WriteString(args)
+					st.hasArgs = true
+				}
 			}
 		}
 	case llmEndpointOpenAIResponses:
@@ -918,7 +1090,31 @@ func (s *sseInspector) inspectEvent(obj map[string]any) {
 					}
 				}
 				if id != "" {
-					s.recordToolCall("resp:" + id)
+					st := s.recordToolCall("resp:" + id)
+					if name, ok := item["name"].(string); ok && name != "" {
+						st.name = name
+					}
+					if args, ok := item["arguments"].(string); ok && args != "" {
+						st.argsBuf.Reset()
+						st.argsBuf.WriteString(args)
+						st.hasArgs = true
+					}
+				}
+			}
+		}
+		if evType, _ := obj["type"].(string); evType == "response.function_call_arguments.delta" {
+			id, _ := obj["item_id"].(string)
+			if id == "" {
+				if idx, ok := intFromMap(obj, "output_index"); ok {
+					id = fmt.Sprintf("idx-%d", idx)
+				}
+			}
+			if id != "" {
+				if st, exists := s.seenToolCalls["resp:"+id]; exists {
+					if delta, ok := obj["delta"].(string); ok {
+						st.argsBuf.WriteString(delta)
+						st.hasArgs = true
+					}
 				}
 			}
 		}
@@ -936,13 +1132,34 @@ func (s *sseInspector) inspectEvent(obj map[string]any) {
 				typ, _ := cb["type"].(string)
 				if typ == "tool_use" || typ == "server_tool_use" {
 					id, _ := cb["id"].(string)
-					if id == "" {
-						if idx, ok := intFromMap(obj, "index"); ok {
-							id = fmt.Sprintf("idx-%d", idx)
-						}
+					idx, hasIdx := intFromMap(obj, "index")
+					if id == "" && hasIdx {
+						id = fmt.Sprintf("idx-%d", idx)
 					}
 					if id != "" {
-						s.recordToolCall("ant:" + id)
+						key := "ant:" + id
+						st := s.recordToolCall(key)
+						if name, ok := cb["name"].(string); ok && name != "" {
+							st.name = name
+						}
+						if hasIdx {
+							s.antBlockKeys[idx] = key
+						}
+					}
+				}
+			}
+		case "content_block_delta":
+			if idx, ok := intFromMap(obj, "index"); ok {
+				if key, exists := s.antBlockKeys[idx]; exists {
+					if st := s.seenToolCalls[key]; st != nil {
+						if delta, ok := obj["delta"].(map[string]any); ok {
+							if dtyp, _ := delta["type"].(string); dtyp == "input_json_delta" {
+								if partial, ok := delta["partial_json"].(string); ok {
+									st.argsBuf.WriteString(partial)
+									st.hasArgs = true
+								}
+							}
+						}
 					}
 				}
 			}
@@ -950,17 +1167,24 @@ func (s *sseInspector) inspectEvent(obj map[string]any) {
 	}
 }
 
-func (s *sseInspector) recordToolCall(key string) {
-	if _, exists := s.seenToolCalls[key]; exists {
-		return
+func (s *sseInspector) recordToolCall(key string) *sseToolCallState {
+	if st, exists := s.seenToolCalls[key]; exists {
+		return st
 	}
-	s.seenToolCalls[key] = struct{}{}
+	st := &sseToolCallState{}
+	s.seenToolCalls[key] = st
 	s.metrics.toolCalls++
+	return st
 }
 
 func (s *sseInspector) result() responseMetrics {
 	if s.lineBuf.Len() > 0 {
 		s.flushLine()
+	}
+	for _, st := range s.seenToolCalls {
+		if isInvalidWireToolCall(st.name, st.argsBuf.String(), st.hasArgs, s.declaredTools) {
+			s.metrics.toolErrors++
+		}
 	}
 	return s.metrics
 }

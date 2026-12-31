@@ -1614,6 +1614,9 @@ type ParityProbeSummary struct {
 	AttemptedTrials    *int       `json:"attempted_trials,omitempty"`
 	TotalProxyRequests *int       `json:"total_proxy_requests,omitempty"`
 	TimedOutTrials     *int       `json:"timed_out_trials,omitempty"`
+	ToolCalls          *int       `json:"tool_calls,omitempty"`
+	ToolErrors         *int       `json:"tool_errors,omitempty"`
+	ToolProtocol       string     `json:"tool_protocol,omitempty"`
 	WallSpread         WallSpread `json:"-"`
 }
 
@@ -1987,6 +1990,15 @@ func ExportPublishedRun(
 				}
 				if ps.TimedOutTrials != nil && *ps.TimedOutTrials > 0 {
 					entry["timed_out_trials"] = *ps.TimedOutTrials
+				}
+				if ps.ToolCalls != nil {
+					entry["tool_calls"] = *ps.ToolCalls
+				}
+				if ps.ToolErrors != nil {
+					entry["tool_errors"] = *ps.ToolErrors
+				}
+				if strings.TrimSpace(ps.ToolProtocol) != "" {
+					entry["tool_protocol"] = strings.TrimSpace(ps.ToolProtocol)
 				}
 				stageMap[toolID] = entry
 			}
