@@ -110,9 +110,6 @@ type Run struct {
 	intervSeq     uint64
 }
 
-// mayFocus reports whether the run may activate the window; only drive may.
-func (o RunOptions) mayFocus() bool { return o.Mode == "" || o.Mode == ModeDrive }
-
 func StartRun(ctx context.Context, opts RunOptions) (*Run, error) {
 	if opts.Program == nil || opts.Desktop == nil {
 		return nil, errors.New("program and desktop required")
@@ -984,7 +981,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 				capturedSession := session
 				resume := control.Kind == "resume" || control.Kind == "handback"
 				go func() {
-					if opts.mayFocus() {
+					if opts.Mode.RequiresForeground() {
 						if f, ok := opts.Desktop.(Focuser); ok {
 							_, err := f.Focus(workCtx, capturedSession)
 							if err != nil {
@@ -1390,6 +1387,19 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 				a.Text = &text
 			}
 		}
+		if !opts.Mode.AllowsInput() {
+			if err := opts.OnRecord(Record{
+				Kind: "planned_action", Stage: string(opts.Mode), StepKind: command.Step.Kind,
+				ActionID: command.ActionID, Actor: "planner", Epoch: session.Epoch,
+				Reason: fmt.Sprintf("mode %s planned %s without OS input", opts.Mode, a.Kind),
+			}); err != nil {
+				r.err = err
+				return r
+			}
+		} else if !opts.Mode.AllowsActionKind(a.Kind) {
+			r.err = &BrokerError{Code: "background_mode_unsupported", Delivery: "not_sent", Message: fmt.Sprintf("mode %s does not permit %s", opts.Mode, a.Kind)}
+			return r
+		}
 		if a.Kind == "key_chord" {
 			if err := workflow.ValidateKeyChord(command.Step.Modifiers, command.Step.Key); err != nil {
 				r.err = err
@@ -1427,7 +1437,7 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 			return r
 		}
 		if a.Effect == "change" {
-			if opts.mayFocus() {
+			if opts.Mode.RequiresForeground() {
 				f, ok := opts.Desktop.(Focuser)
 				if !ok {
 					r.err = errors.New("desktop cannot focus for approval revalidation")
@@ -1490,7 +1500,7 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 		r.event = workflow.Event{Kind: "receipt", ActionID: command.ActionID, Delivery: receipt.Delivery, Timings: eventTimingsFromReceipt(&receipt)}
 		return r
 	}
-	if command.Refocus && opts.mayFocus() {
+	if command.Refocus && opts.Mode.RequiresForeground() {
 		f, ok := opts.Desktop.(Focuser)
 		if !ok {
 			r.err = errors.New("desktop cannot focus for pre-dispatch recovery")
