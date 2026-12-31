@@ -48,10 +48,12 @@ type ScriptPolicyConfig struct {
 
 // CommandPolicyRequest mirrors serve.CommandCheckParams so manvi/computer can
 // evaluate commands through policy.check.command without importing manvi/serve.
-// It has no way to say the host built the command: the words come from a
-// workflow artifact, and only the serve plane may waive a refusal for its host.
 type CommandPolicyRequest struct {
-	Command          string
+	Command string
+	// HostArgv is for a host that asks the gate about a command it built itself.
+	// ScriptRunner never sets it: a step comes from an artifact, which cannot
+	// speak for the host.
+	HostArgv         []string
 	AllowedCommands  []string
 	EnforceAllowlist bool
 	Root             string

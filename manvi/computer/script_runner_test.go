@@ -491,6 +491,9 @@ func TestScriptRunnerPolicyReadsWhatRuns(t *testing.T) {
 	sr := commandRunner(root, "echo")
 	sr.CommandGate = stubCommandGate{fn: func(_ context.Context, req CommandPolicyRequest) (CommandPolicyDecision, error) {
 		read = req.Command
+		if req.HostArgv != nil {
+			t.Errorf("a step of an artifact spoke for the host: %q", req.HostArgv)
+		}
 		return CommandPolicyDecision{Action: "allow"}, nil
 	}}
 	step := workflow.Step{ID: "s", Kind: "run_command", Effect: "read", Root: root}
