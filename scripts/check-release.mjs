@@ -498,6 +498,26 @@ export function workflowProblems(sources) {
   if (!releaseYaml.includes("scripts/release-sign-macos.sh") || !releaseYaml.includes("scripts/release-sbom.sh")) {
     errors.push("release.yml does not sign (scripts/release-sign-macos.sh) and write an SBOM (scripts/release-sbom.sh) for each artifact");
   }
+  const releaseClean = releaseYaml.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+  const jobsIdx = releaseClean.indexOf("\njobs:");
+  const topSection = jobsIdx >= 0 ? releaseClean.slice(0, jobsIdx) : releaseClean;
+  if (/^\s*id-token:\s*write\b/m.test(topSection)) {
+    errors.push("release.yml grants id-token: write at the top level; scope it strictly to the publish job");
+  }
+  const publishIdx = releaseClean.search(/^  publish:\s*$/m);
+  const publishSection = publishIdx >= 0 ? releaseClean.slice(publishIdx) : "";
+  if (!/^\s*id-token:\s*write\b/m.test(publishSection)) {
+    errors.push("release.yml publish job does not grant id-token: write for keyless Cosign signing");
+  }
+  if (!/uses:\s*sigstore\/cosign-installer@[0-9a-f]{40}\b/.test(publishSection)) {
+    errors.push("release.yml publish job does not install Cosign with a SHA-pinned sigstore/cosign-installer action");
+  }
+  if (
+    !publishScript.includes("cosign sign-blob --yes --bundle dist/SHA256SUMS.bundle dist/SHA256SUMS") ||
+    !publishScript.includes("cosign sign-blob --yes --bundle dist/PROVENANCE.json.bundle dist/PROVENANCE.json")
+  ) {
+    errors.push("release publish does not sign dist/SHA256SUMS and dist/PROVENANCE.json with cosign sign-blob --yes --bundle");
+  }
   if (/^\s*-\s*["']?manvi\/v/m.test(releaseYaml)) {
     errors.push("release.yml triggers on manvi/v* tags; only root v* tags may trigger releases to avoid duplicate builds");
   }

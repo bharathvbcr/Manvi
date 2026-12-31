@@ -364,6 +364,30 @@ describe("workflow", () => {
       missingNightlyCreds.some((line) => line.includes("nightly-verify.yml") && line.includes("persist-credentials")),
       missingNightlyCreds.join("\n"),
     );
+
+    const topIdToken = workflowProblems({
+      ...current,
+      releaseYaml: current.releaseYaml.replace("permissions:\n  contents: read", "permissions:\n  contents: read\n  id-token: write"),
+    });
+    assert.ok(topIdToken.some((line) => line.includes("id-token: write at the top level")), topIdToken.join("\n"));
+
+    const noPublishIdToken = workflowProblems({
+      ...current,
+      releaseYaml: current.releaseYaml.replace(/\n\s+id-token:\s*write\b/, ""),
+    });
+    assert.ok(noPublishIdToken.some((line) => line.includes("publish job does not grant id-token: write")), noPublishIdToken.join("\n"));
+
+    const unpinnedCosign = workflowProblems({
+      ...current,
+      releaseYaml: current.releaseYaml.replace(/sigstore\/cosign-installer@[0-9a-f]{40}/, "sigstore/cosign-installer@v4.1.4"),
+    });
+    assert.ok(unpinnedCosign.some((line) => line.includes("SHA-pinned sigstore/cosign-installer")), unpinnedCosign.join("\n"));
+
+    const noSignBlob = workflowProblems({
+      ...current,
+      publishScript: current.publishScript.replaceAll("cosign sign-blob --yes --bundle", "echo skipped"),
+    });
+    assert.ok(noSignBlob.some((line) => line.includes("cosign sign-blob --yes --bundle")), noSignBlob.join("\n"));
   });
 });
 
