@@ -5,6 +5,7 @@ import (
 	"context"
 	json "encoding/json/v2"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -243,7 +244,7 @@ func TestMacLeaseRejectsRelativeAndInRootSocket(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			reg := &Registry{deps: Deps{Root: root, LeaseBrokerSock: tc.sock}}
-			_, acquired, note, err := reg.acquireMacLease(context.Background(), "go test ./...", "gate", "manvi:test")
+			_, _, acquired, note, err := reg.acquireMacLease(context.Background(), "go test ./...", "gate", "manvi:test")
 			if err == nil {
 				t.Fatalf("expected error for untrusted socket %q, got nil (acquired=%v note=%q)", tc.sock, acquired, note)
 			}
@@ -389,7 +390,7 @@ func TestMacLeaseAcquireSendsTTLRenewsPast2xTTLAndStopsOnRelease(t *testing.T) {
 	})
 
 	reg := &Registry{deps: Deps{Root: t.TempDir(), LeaseBrokerSock: sock}}
-	release, acquired, note, err := reg.acquireMacLease(context.Background(), "go test ./...", "gate", "manvi:verify")
+	_, release, acquired, note, err := reg.acquireMacLease(context.Background(), "go test ./...", "gate", "manvi:verify")
 	if err != nil || !acquired || note != "" {
 		t.Fatalf("acquireMacLease failed: acquired=%v note=%q err=%v", acquired, note, err)
 	}
@@ -518,7 +519,7 @@ func TestMacLeaseFallsBackCleanlyWhenOlderBrokerRejectsTTLSec(t *testing.T) {
 	})
 
 	reg := &Registry{deps: Deps{Root: t.TempDir(), LeaseBrokerSock: sock}}
-	release, acquired, _, err := reg.acquireMacLease(context.Background(), "go test ./...", "gate", "manvi:verify")
+	_, release, acquired, _, err := reg.acquireMacLease(context.Background(), "go test ./...", "gate", "manvi:verify")
 	if err != nil || !acquired {
 		t.Fatalf("expected fallback acquire to succeed, got acquired=%v err=%v", acquired, err)
 	}
@@ -640,29 +641,33 @@ func TestMacLeaseBackgroundRenewFailureSurfacesDegradedWarning(t *testing.T) {
 				LeaseBrokerSock: sock,
 			}}
 
-			// 1. Direct acquireMacLease exposes the renewal warning from release().
-			release, acquired, note, err := reg.acquireMacLease(context.Background(), "go test ./...", "gate", "manvi:verify")
+			// 1. Direct acquireMacLease exposes the renewal failure as the lease context's cause.
+			leaseCtx, release, acquired, note, err := reg.acquireMacLease(context.Background(), "go test ./...", "gate", "manvi:verify")
 			if err != nil || !acquired || note != "" {
 				t.Fatalf("acquireMacLease failed: acquired=%v note=%q err=%v", acquired, note, err)
 			}
 			select {
 			case <-renewHit:
 			case <-time.After(2 * time.Second):
-				_ = release()
+				release()
 				t.Fatal("timed out waiting for background renew call")
 			}
-			// Give goroutine a moment to record the failure before release cancels renewCtx.
-			time.Sleep(25 * time.Millisecond)
-			warn := release()
+			select {
+			case <-leaseCtx.Done():
+			case <-time.After(2 * time.Second):
+				t.Error("the lease context was not cancelled by the refused renewal")
+			}
+			release()
+			warn := fmt.Sprint(macLeaseLostCause(leaseCtx))
 			for _, want := range []string{leaseID, tc.wantCode, tc.errMsg} {
 				if !strings.Contains(warn, want) {
-					t.Errorf("release() renewal warning = %q, want substring %q", warn, want)
+					t.Errorf("lease loss = %q, want substring %q", warn, want)
 				}
 			}
 
 			// 2. runVerifyCommand appends the renewal warning to report.Degraded.
 			report := PathReport{Verdict: VerdictPassed}
-			reg.runVerifyCommand(context.Background(), "sleep 0.15", &report)
+			reg.runVerifyCommand(context.Background(), "sleep 5", &report)
 			joined := strings.Join(report.Degraded, "\n")
 			for _, want := range []string{leaseID, tc.wantCode, tc.errMsg} {
 				if !strings.Contains(joined, want) {

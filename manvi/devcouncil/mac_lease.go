@@ -51,6 +51,33 @@ func (e *macLeaseRetryableError) Retryable() bool {
 	return true
 }
 
+// macLeaseLostError is set as the cancellation cause on the lease context when
+// the broker rejects OpRenew with Code 2 or Code 75.
+type macLeaseLostError struct {
+	leaseID string
+	code    int
+	detail  string
+}
+
+func (e *macLeaseLostError) Error() string {
+	detail := strings.TrimSpace(e.detail)
+	if detail == "" {
+		detail = "lease renewal rejected"
+	}
+	return fmt.Sprintf("mac lease %s lost (code %d): %s", e.leaseID, e.code, detail)
+}
+
+func macLeaseLostCause(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	var lost *macLeaseLostError
+	if errors.As(context.Cause(ctx), &lost) {
+		return lost
+	}
+	return nil
+}
+
 // macLeaseRequest matches forge-sched/internal/lease.Request (protocol v1)
 // for the acquire and release operations Manvi speaks over Unix sockets.
 type macLeaseRequest struct {
@@ -252,11 +279,11 @@ func macLeasePriority(defaultPriority string) string {
 // legacy WAYLODE_LEASE_BIN/GITPULSE_LEASE_BIN shim. Refusals, timeouts,
 // malformed replies, version mismatches, or untrusted socket paths/owners/peers
 // return a retryable error and do not run the command.
-func (r *Registry) acquireMacLease(ctx context.Context, command, defaultPriority, holder string) (release func() string, acquired bool, degradedNote string, err error) {
-	noop := func() string { return "" }
+func (r *Registry) acquireMacLease(ctx context.Context, command, defaultPriority, holder string) (leaseCtx context.Context, release func(), acquired bool, degradedNote string, err error) {
+	noop := func() {}
 	sock := r.macLeaseBrokerSock()
 	if sock == "" {
-		return noop, false, "", nil
+		return ctx, noop, false, "", nil
 	}
 
 	root := ""
@@ -264,18 +291,18 @@ func (r *Registry) acquireMacLease(ctx context.Context, command, defaultPriority
 		root = r.deps.Root
 	}
 	if err := validateMacLeaseSockPath(sock, root); err != nil {
-		return noop, false, "", &macLeaseRetryableError{err: err}
+		return ctx, noop, false, "", &macLeaseRetryableError{err: err}
 	}
 
 	info, statErr := os.Stat(sock)
 	if statErr != nil {
 		if isMacLeaseBrokerAbsent(statErr) {
-			return noop, false, fmt.Sprintf("mac lease broker absent (%s): %v; falling back to legacy lease shim", sock, statErr), nil
+			return ctx, noop, false, fmt.Sprintf("mac lease broker absent (%s): %v; falling back to legacy lease shim", sock, statErr), nil
 		}
-		return noop, false, "", &macLeaseRetryableError{err: fmt.Errorf("stat lease broker socket %s: %w", sock, statErr)}
+		return ctx, noop, false, "", &macLeaseRetryableError{err: fmt.Errorf("stat lease broker socket %s: %w", sock, statErr)}
 	}
 	if ownerErr := unixpeer.VerifySocketOwner(info); ownerErr != nil {
-		return noop, false, "", &macLeaseRetryableError{err: fmt.Errorf("untrusted lease broker socket %s: %w", sock, ownerErr)}
+		return ctx, noop, false, "", &macLeaseRetryableError{err: fmt.Errorf("untrusted lease broker socket %s: %w", sock, ownerErr)}
 	}
 
 	// Give acquire its own capped 10-minute wait independent of the command
@@ -322,30 +349,27 @@ func (r *Registry) acquireMacLease(ctx context.Context, command, defaultPriority
 	}
 	if callErr != nil {
 		if isMacLeaseBrokerAbsent(callErr) {
-			return noop, false, fmt.Sprintf("mac lease broker absent (%s): %v; falling back to legacy lease shim", sock, callErr), nil
+			return ctx, noop, false, fmt.Sprintf("mac lease broker absent (%s): %v; falling back to legacy lease shim", sock, callErr), nil
 		}
-		return noop, false, "", &macLeaseRetryableError{err: callErr}
+		return ctx, noop, false, "", &macLeaseRetryableError{err: callErr}
 	}
 	if !resp.OK || resp.Lease == nil || strings.TrimSpace(resp.Lease.ID) == "" {
 		msg := strings.TrimSpace(resp.Error)
 		if msg == "" {
 			msg = "missing lease grant"
 		}
-		return noop, false, "", &macLeaseRetryableError{
+		return ctx, noop, false, "", &macLeaseRetryableError{
 			err: fmt.Errorf("mac lease broker refused acquire (%s): %s (code %d)", sock, msg, resp.Code),
 		}
 	}
 
 	leaseID := resp.Lease.ID
+	derivedCtx, cancelLease := context.WithCancelCause(ctx)
 	var stopRenew context.CancelFunc
 	var renewDone chan struct{}
-	var (
-		renewWarnMu sync.Mutex
-		renewWarn   string
-	)
 	if ttlSec > 0 && renewInterval > 0 {
 		var renewCtx context.Context
-		renewCtx, stopRenew = context.WithCancel(context.Background())
+		renewCtx, stopRenew = context.WithCancel(derivedCtx)
 		renewDone = make(chan struct{})
 		go func() {
 			defer close(renewDone)
@@ -367,13 +391,11 @@ func (r *Registry) acquireMacLease(ctx context.Context, command, defaultPriority
 						return
 					}
 					if rErr == nil && !rResp.OK && (rResp.Code == 2 || rResp.Code == 75) {
-						msg := strings.TrimSpace(rResp.Error)
-						if msg == "" {
-							msg = "renewal refused"
-						}
-						renewWarnMu.Lock()
-						renewWarn = fmt.Sprintf("mac lease %s renewal failed (code %d): %s; command continued without active lease protection", leaseID, rResp.Code, msg)
-						renewWarnMu.Unlock()
+						cancelLease(&macLeaseLostError{
+							leaseID: leaseID,
+							code:    rResp.Code,
+							detail:  rResp.Error,
+						})
 						return
 					}
 				}
@@ -382,12 +404,13 @@ func (r *Registry) acquireMacLease(ctx context.Context, command, defaultPriority
 	}
 
 	var once sync.Once
-	return func() string {
+	return derivedCtx, func() {
 		once.Do(func() {
 			if stopRenew != nil {
 				stopRenew()
 				<-renewDone
 			}
+			cancelLease(nil)
 			relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			_, _ = macLeaseClient{socket: sock}.do(relCtx, macLeaseRequest{
@@ -395,9 +418,6 @@ func (r *Registry) acquireMacLease(ctx context.Context, command, defaultPriority
 				ID: leaseID,
 			})
 		})
-		renewWarnMu.Lock()
-		defer renewWarnMu.Unlock()
-		return renewWarn
 	}, true, "", nil
 }
 

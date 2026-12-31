@@ -200,7 +200,7 @@ func (r *Registry) execLocalPhase(ctx context.Context, command string, timeout t
 	// Acquire a PID-bound Mac host build lease outside containedShellArgv
 	// (never inside the Seatbelt/bwrap sandbox) using its own capped wait
 	// independent of the 5-minute command execution timeout.
-	releaseLease, leaseAcquired, leaseNote, leaseErr := r.acquireMacLease(ctx, command, "adhoc", "manvi:exec")
+	leaseCtx, releaseLease, leaseAcquired, leaseNote, leaseErr := r.acquireMacLease(ctx, command, "adhoc", "manvi:exec")
 	if leaseErr != nil {
 		refused := tools.Errorf("acquiring Mac build lease: %v", leaseErr)
 		return phaseOutcome{refused: &refused}
@@ -208,13 +208,9 @@ func (r *Registry) execLocalPhase(ctx context.Context, command string, timeout t
 	if leaseNote != "" {
 		*leaseNotes = append(*leaseNotes, leaseNote)
 	}
-	defer func() {
-		if renewWarn := releaseLease(); renewWarn != "" {
-			*leaseNotes = append(*leaseNotes, renewWarn)
-		}
-	}()
+	defer releaseLease()
 
-	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
+	cmdCtx, cancel := context.WithTimeout(leaseCtx, timeout)
 	defer cancel()
 
 	// Containment is built after the gate and before anything runs, and an
@@ -230,6 +226,11 @@ func (r *Registry) execLocalPhase(ctx context.Context, command string, timeout t
 	advisory.applyClamp(clamp)
 
 	outText, exitCode, timedOut, runErr := runArgvWithEnv(cmdCtx, r.deps.Root, wrapped.Argv, env, wrapped.ExtraFiles...)
+	if lostErr := macLeaseLostCause(leaseCtx); lostErr != nil {
+		*leaseNotes = append(*leaseNotes, fmt.Sprintf("mac build lease lost during execution (%v); command cancelled", lostErr))
+		timedOut = false
+		runErr = lostErr
+	}
 	return phaseOutcome{out: outText, exitCode: exitCode, timedOut: timedOut, timeout: timeout, runErr: runErr}
 }
 
