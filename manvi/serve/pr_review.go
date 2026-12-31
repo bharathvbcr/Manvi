@@ -1673,7 +1673,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 			isoDetail += findingCheck.recordNote()
 		}
 
-		finalizeLappiMissRate(&lappiFP, ownFindings)
+		finalizeLappiMissRate(&lappiFP, ownFindings, prGateHasBlockers(gate) || prVerificationHasFailure(verification))
 	}
 
 	reviewKind := prReviewKind(triageDecision, completedCount)

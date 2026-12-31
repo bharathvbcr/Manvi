@@ -197,13 +197,17 @@ func TestPRReviewSaysWhatReadTheChange(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			dm := &countingPRDevmapClient{
+				blastJSON: blastFixture{root: repo, since: base, head: head, complete: true}.json(t),
+			}
 			mod, _ := newFakeBedrockModule(t, `{"summary":"ok","findings":[]}`, c.triager)
+			mod.Deps.Devmap = func(context.Context, string) DevmapClient { return dm }
 			mod.Deps.SigningKeyID, mod.Deps.SigningKey = "kind-test-key", priv
 			res, rpcErr := mod.RunPRReview(context.Background(), PRReviewParams{
 				CheckoutPath: repo, BaseSHA: base, HeadSHA: head, LappiMode: c.mode,
-				DisableDevCouncil: true, DisableDevMap: true,
-				EgressConsent:  &PRReviewEgressConsent{Approved: true, Provider: PRReviewEndpointAWSBedrock},
-				BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+				DisableDevCouncil: true,
+				EgressConsent:     &PRReviewEgressConsent{Approved: true, Provider: PRReviewEndpointAWSBedrock},
+				BudgetEnvelope:    PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
 			})
 			if rpcErr != nil {
 				t.Fatalf("%+v", rpcErr)
@@ -285,12 +289,19 @@ func TestPRReviewWithNoReviewerFinishedIsNotAModelsReview(t *testing.T) {
 	repo, base, head, _ := makeTestGitRepo(t)
 	run := func(t *testing.T, mode string, triager PRLappiTriager) PRReviewResult {
 		t.Helper()
-		mod := &PRReviewModule{Deps: PRReviewDeps{LappiTriage: triager, NewProvider: func(context.Context) (llm.Provider, string, error) {
-			return deadProvider{&stubBYOKProvider{name: "local"}}, "qwen", nil
-		}}, noGateRigor: true}
+		dm := &countingPRDevmapClient{
+			blastJSON: blastFixture{root: repo, since: base, head: head, complete: true}.json(t),
+		}
+		mod := &PRReviewModule{Deps: PRReviewDeps{
+			LappiTriage: triager,
+			Devmap:      func(context.Context, string) DevmapClient { return dm },
+			NewProvider: func(context.Context) (llm.Provider, string, error) {
+				return deadProvider{&stubBYOKProvider{name: "local"}}, "qwen", nil
+			},
+		}, noGateRigor: true}
 		res, rpcErr := mod.RunPRReview(t.Context(), PRReviewParams{CheckoutPath: repo, BaseSHA: base, HeadSHA: head,
-			DisableDevCouncil: true, DisableDevMap: true,
-			LappiMode: mode, BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 1_000_000}})
+			DisableDevCouncil: true,
+			LappiMode:         mode, BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 1_000_000}})
 		if rpcErr != nil {
 			t.Fatalf("%+v", rpcErr)
 		}

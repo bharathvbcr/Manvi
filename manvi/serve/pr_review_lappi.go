@@ -71,7 +71,7 @@ func lappiExchangeTimeout(timeoutMS int) time.Duration {
 
 // finalizeLappiMissRate populates the miss-rate comparison signal on fp after
 // the full multi-persona review completes.
-func finalizeLappiMissRate(fp *PRLappiFirstPass, findingCount int) {
+func finalizeLappiMissRate(fp *PRLappiFirstPass, findingCount int, deterministicBlockers bool) {
 	if fp == nil {
 		return
 	}
@@ -79,6 +79,6 @@ func finalizeLappiMissRate(fp *PRLappiFirstPass, findingCount int) {
 	if fp.Status == PRLappiStatusSkipped || fp.Status == PRLappiStatusNotRun {
 		return
 	}
-	missed := fp.Decision == lappi.PRTriageDecisionPass && findingCount > 0
+	missed := fp.Decision == lappi.PRTriageDecisionPass && (findingCount > 0 || deterministicBlockers)
 	fp.MissedFinding = &missed
 }
