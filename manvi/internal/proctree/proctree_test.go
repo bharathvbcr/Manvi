@@ -20,14 +20,14 @@ func TestMain(m *testing.M) {
 	case "":
 		os.Exit(m.Run())
 	case "child":
-		if err := os.WriteFile(mark+".started", nil, 0o600); err != nil {
+		if err := os.WriteFile(mark+".started", nil, 0o600); err != nil { //nolint:gosec // this test binary on the test's own path
 			os.Exit(1)
 		}
 		time.Sleep(childDelay)
-		_ = os.WriteFile(mark, nil, 0o600)
+		_ = os.WriteFile(mark, nil, 0o600) //nolint:gosec // this test binary on the test's own path
 	default:
 		self, _ := os.Executable()
-		child := exec.Command(self)
+		child := exec.CommandContext(context.Background(), self) //nolint:gosec // this test binary on the test's own path
 		child.Env = append(os.Environ(), "PROCTREE_TEST_ROLE=child")
 		if err := child.Start(); err != nil {
 			os.Exit(1)
@@ -45,7 +45,7 @@ func TestMain(m *testing.M) {
 const childDelay = 1500 * time.Millisecond
 
 func exists(path string) bool {
-	_, err := os.Stat(path)
+	_, err := os.Stat(path) //nolint:gosec // this test binary on the test's own path
 	return err == nil
 }
 
@@ -55,7 +55,7 @@ func command(t *testing.T, ctx context.Context, role, mark string) *exec.Cmd {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.CommandContext(ctx, self)
+	cmd := exec.CommandContext(ctx, self) //nolint:gosec // this test binary on the test's own path
 	cmd.Env = append(os.Environ(), "PROCTREE_TEST_ROLE="+role, "PROCTREE_TEST_MARK="+mark)
 	cmd.WaitDelay = 5 * time.Second
 	proc.ConfigureGroup(cmd)
@@ -113,7 +113,7 @@ func TestCloseEndsNothing(t *testing.T) {
 }
 
 func TestAProgramThatIsNotThereIsAnErrorOfTheStart(t *testing.T) {
-	cmd := exec.CommandContext(t.Context(), filepath.Join(t.TempDir(), "none.exe"))
+	cmd := exec.CommandContext(t.Context(), filepath.Join(t.TempDir(), "none.exe")) //nolint:gosec // this test binary on the test's own path
 	proc.ConfigureGroup(cmd)
 	if err := Run(cmd); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("Run = %v, want not found", err)
