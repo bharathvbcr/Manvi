@@ -1353,27 +1353,86 @@ test("validateParityMatrix and syncPublishedManifests reject quarantined, unprov
   }
 });
 
-test("a promoted tool-call cell says when its episodes ended in an error", () => {
-  // The committed run's tool-call figures are withdrawn, so read a copy without that.
+test("tool_call_reliability rejects unfinished errorStops across promotion, validation, and demotion, and promotes clean runs", () => {
+  // The committed run's tool-call figures are withdrawn, so read a copy without quarantine.json.
   const runId = "20261222-local-qwen3-4b-manvi-vs-aider-opencode-pi";
-  const resultsDir = fs.mkdtempSync(path.join(os.tmpdir(), "manvi-parity-error-stop-"));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "manvi-parity-error-stop-"));
   try {
-    fs.cpSync(path.join(REPO_ROOT, "bench", "published", runId), path.join(resultsDir, runId), { recursive: true });
-    const provenancePath = path.join(resultsDir, runId, "provenance.json");
+    const resultsDir = path.join(tmpDir, "bench", "published");
+    const runDir = path.join(resultsDir, runId);
+    fs.mkdirSync(resultsDir, { recursive: true });
+    fs.cpSync(path.join(REPO_ROOT, "bench", "published", runId), runDir, { recursive: true });
+    const provenancePath = path.join(runDir, "provenance.json");
     const provenance = JSON.parse(fs.readFileSync(provenancePath, "utf8"));
-    const sync = () => syncPublishedManifests(cloneCheckedIn(), { repoRoot: REPO_ROOT, resultsDir });
+    const sync = (data = cloneCheckedIn()) => syncPublishedManifests(data, { repoRoot: tmpDir, resultsDir });
+
+    // Clean harness (aider has 0 errorStops) still requires tool_calls/tool_errors counts.
     assert.ok(
-      sync().rejected.some((r) => r.tool_id === "manvi" && r.reason.includes("no count of tool calls")),
+      sync().rejected.some((r) => r.tool_id === "aider" && r.reason.includes("no count of tool calls")),
       "passes and wall time alone must not pass as tool-call reliability"
     );
+
+    // Populate tool_calls and tool_errors for both manvi (2/2 loop_error) and aider (clean 2/2 passed).
     Object.assign(provenance.probes.tool_call_reliability.manvi, { tool_calls: 9, tool_errors: 2 });
+    Object.assign(provenance.probes.tool_call_reliability.aider, { tool_calls: 12, tool_errors: 0 });
     fs.writeFileSync(provenancePath, JSON.stringify(provenance));
-    const cell = sync().data.cells.find(
+
+    const synced = sync();
+    const manviRejection = synced.rejected.find(
+      (r) => r.tool_id === "manvi" && r.dimension_id === "tool_call_reliability"
+    );
+    assert.ok(manviRejection, "manvi with 2/2 loop_error stops must be rejected");
+    assert.match(manviRejection.reason, /manvi/);
+    assert.match(manviRejection.reason, /2\/2/);
+    assert.match(manviRejection.reason, /loop_error/);
+
+    const manviCell = synced.data.cells.find(
       (c) => c.tool_id === "manvi" && c.dimension_id === "tool_call_reliability"
     );
-    assert.match(cell.summary, /; 2 of 9 tool calls failed; passed 0\/2; 2\/2 episodes ended as loop_error at 280\.00 s/);
+    assert.equal(manviCell.status, "unverified", "manvi cell with errorStops must remain unverified");
+
+    // Clean harness with empty errorStops still promotes.
+    const aiderCell = synced.data.cells.find(
+      (c) => c.tool_id === "aider" && c.dimension_id === "tool_call_reliability"
+    );
+    assert.equal(aiderCell.status, "verified", "clean aider run with empty errorStops should promote");
+    assert.match(aiderCell.summary, /0 of 12 tool calls failed; passed 2\/2/);
+
+    // validateParityMatrix flags a verified cell backed by a run with unfinished errorStops.
+    const manifest = JSON.parse(fs.readFileSync(path.join(runDir, "summary.json"), "utf8"));
+    const verifiedWithErrors = cloneCheckedIn();
+    const forcedCell = verifiedWithErrors.cells.find(
+      (c) => c.tool_id === "manvi" && c.dimension_id === "tool_call_reliability"
+    );
+    Object.assign(forcedCell, {
+      status: "verified",
+      summary: "Measured local run on classfix: 280.00 s (n=2); 2 of 9 tool calls failed; passed 0/2",
+      pinned_version: manifest.tools.manvi.version,
+      verified_date: manifest.run_date,
+      source_type: "reproduced_run",
+      source_ref: `bench/published/${runId}/summary.json`,
+    });
+    delete forcedCell.blocker_reason;
+    const valErrs = validateParityMatrix(verifiedWithErrors, { repoRoot: tmpDir });
+    assert.ok(
+      valErrs.some((e) => e.includes("Manvi") && e.includes("loop_error") && e.includes("2/2")),
+      `expected validateParityMatrix to flag unfinished errorStops, got: ${valErrs.join("; ")}`
+    );
+
+    // syncPublishedManifests demotes a pre-existing verified cell backed by a run with errorStops.
+    const demotedSync = sync(verifiedWithErrors);
+    assert.equal(
+      demotedSync.data.cells.find((c) => c.tool_id === "manvi" && c.dimension_id === "tool_call_reliability").status,
+      "unverified"
+    );
+    assert.ok(
+      demotedSync.demoted.some(
+        (d) => d.tool_id === "manvi" && d.dimension_id === "tool_call_reliability" && d.reason.includes("loop_error")
+      ),
+      "expected demoted record naming loop_error"
+    );
   } finally {
-    fs.rmSync(resultsDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 

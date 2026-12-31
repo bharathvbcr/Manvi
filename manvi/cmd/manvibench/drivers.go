@@ -779,8 +779,17 @@ func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeReques
 	finished := loopErr == nil && !outcome.TruncatedBySteps && !outcome.FinalTruncated && !outcome.FinalEmpty
 	exitCode := 0
 	if loopErr != nil {
-		stopReason = "loop_error"
-		exitCode = 1
+		switch {
+		case errors.Is(epCtx.Err(), context.DeadlineExceeded) || errors.Is(loopErr, context.DeadlineExceeded):
+			stopReason = "timeout"
+			exitCode = 124
+		case errors.Is(epCtx.Err(), context.Canceled):
+			stopReason = "canceled"
+			exitCode = 130
+		default:
+			stopReason = "loop_error"
+			exitCode = 1
+		}
 		errSamples = append(errSamples, env.Scrubber.Clean(loopErr.Error()))
 	} else if outcome.TruncatedBySteps {
 		stopReason = "max_steps"

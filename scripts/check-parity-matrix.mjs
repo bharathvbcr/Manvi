@@ -841,6 +841,27 @@ function evaluateReproducedRunGate({
     ) {
       return `tool_call_reliability run recorded timeout(s) for "${toolId}"`;
     }
+    // The coding episodes say nothing about a dedicated probe's own trials, which
+    // count theirs in error_stopped_trials.
+    const toolErrorStops =
+      !isDedicatedProbe && Array.isArray(diagnostics?.errorStops)
+        ? diagnostics.errorStops.filter(
+            (stop) => stop && stop.harness === toolId && typeof stop.count === "number" && stop.count > 0
+          )
+        : [];
+    if (toolErrorStops.length > 0) {
+      const detail = toolErrorStops
+        .map((stop) =>
+          typeof stop.total === "number" && stop.total > 0
+            ? `${stop.count}/${stop.total} ${stop.reason}`
+            : `${stop.count} ${stop.reason}`
+        )
+        .join(", ");
+      return `tool_call_reliability run recorded unfinished error stop(s) for "${toolId}" (${detail})`;
+    }
+    if (probeSummary?.error_stopped_trials > 0) {
+      return `tool_call_reliability run recorded unfinished error stop(s) for "${toolId}" (${probeSummary.error_stopped_trials}/${probeSummary.total} probe trials)`;
+    }
     const probePassEntries =
       relProbes && typeof relProbes === "object"
         ? Object.values(relProbes).filter(
