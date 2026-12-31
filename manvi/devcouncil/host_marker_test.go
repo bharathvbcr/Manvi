@@ -32,6 +32,12 @@ func TestAnAgentToolCallCannotClaimAHostCommand(t *testing.T) {
 // Only the serve plane reads the marker, and only its command check. Everything
 // that judges an agent's command (manvi check, the MCP tools, managed runs, the
 // hooks) goes through gate.Gate, which has no way to pass one.
+//
+// computer/script_runner.go is the one place that can fill it in, on its way to
+// that check: a host that embeds the workflow runner may vouch for the
+// run_command steps it wrote (ScriptPolicyConfig.AcceptHostBuilt, off unless the
+// host sets it). TestRunCommandIsJudgedByWhatRuns in computer holds that an
+// artifact's own claim goes nowhere without it.
 func TestOnlyTheServeCommandCheckReadsTheHostMarker(t *testing.T) {
 	found := map[string]bool{}
 	err := filepath.WalkDir("..", func(path string, entry fs.DirEntry, err error) error {
@@ -52,7 +58,14 @@ func TestOnlyTheServeCommandCheckReadsTheHostMarker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(found) != 1 || !found["../serve/policy.go"] {
-		t.Errorf("the host marker is read in %v, want only ../serve/policy.go", found)
+	if len(found) != 2 || !found["../serve/policy.go"] || !found["../computer/script_runner.go"] {
+		t.Errorf("the host marker is named in %v, want only ../serve/policy.go and ../computer/script_runner.go", found)
+	}
+	runner, err := os.ReadFile(filepath.Join("..", "computer", "script_runner.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(runner), "req.HostArgv"); n != 1 || !strings.Contains(string(runner), "if step.HostBuilt && sr.Policy.AcceptHostBuilt {\n\t\t\treq.HostArgv = ") {
+		t.Errorf("computer/script_runner.go sets the marker outside the host's AcceptHostBuilt switch (%d uses)", n)
 	}
 }
