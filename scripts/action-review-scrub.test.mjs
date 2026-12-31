@@ -92,6 +92,7 @@ function runActionReview({
     const shimDir = path.join(dir, "shims");
     const githubOutput = path.join(dir, "github-output.txt");
     const curlMarker = path.join(dir, "curl-called.txt");
+    const curlPayloadCopy = path.join(dir, "curl-payload.json");
     const stepSummary = path.join(dir, "step-summary.md");
     const manviCall = path.join(dir, "manvi-call.txt");
 
@@ -117,7 +118,20 @@ cat ${JSON.stringify(manviPayloadPath)}\nexit ${manviExit}\n`,
     // Intercept curl so tests never touch the network and can assert no API call occurred.
     writeExecutable(
       path.join(shimDir, "curl"),
-      `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(curlMarker)}\nexit 0\n`,
+      `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> ${JSON.stringify(curlMarker)}
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--data-binary" ] || [ "$prev" = "-d" ]; then
+    case "$arg" in
+      @*) cp "\${arg#@}" ${JSON.stringify(curlPayloadCopy)} ;;
+      *) printf '%s' "$arg" > ${JSON.stringify(curlPayloadCopy)} ;;
+    esac
+  fi
+  prev="$arg"
+done
+exit 0
+`,
     );
 
     const baseSha = "a".repeat(40);
@@ -176,7 +190,11 @@ cat ${JSON.stringify(manviPayloadPath)}\nexit ${manviExit}\n`,
     const artifactPath = outputs.review_artifact || "";
     const artifactExists = artifactPath !== "" && existsSync(artifactPath);
     const artifactContent = artifactExists ? readFileSync(artifactPath, "utf8") : "";
+    const metaPath = outputs.review_meta || "";
+    const metaContent = metaPath !== "" && existsSync(metaPath) ? readFileSync(metaPath, "utf8") : "";
     const curlCalled = existsSync(curlMarker);
+    const curlArgs = curlCalled ? readFileSync(curlMarker, "utf8") : "";
+    const curlPayload = existsSync(curlPayloadCopy) ? readFileSync(curlPayloadCopy, "utf8") : "";
     const summary = existsSync(stepSummary) ? readFileSync(stepSummary, "utf8") : "";
     const call = existsSync(manviCall) ? readFileSync(manviCall, "utf8").split("\n") : [];
     const modeAt = call.indexOf("arg=--lappi-mode");
@@ -187,7 +205,10 @@ cat ${JSON.stringify(manviPayloadPath)}\nexit ${manviExit}\n`,
       outputs,
       artifactExists,
       artifactContent,
+      metaContent,
       curlCalled,
+      curlArgs,
+      curlPayload,
       summary,
       manviCall: call,
       lappiMode: modeAt === -1 ? "" : call[modeAt + 1].slice("arg=".length),
@@ -474,4 +495,156 @@ test("the job summary carries the scrubbed review for a fork, and nothing when t
 
   const unset = runActionReview({ manviExit: 11, manviOutput, dcredactScript: PASSING_DCREDACT, isFork: true, env: { GITHUB_STEP_SUMMARY: "" } });
   assert.equal(unset.reviewRes.status, 0, unset.reviewRes.stderr);
+});
+
+test("action.yml streams >128 KiB review payloads to curl via file without hitting E2BIG, and skips empty reviews", () => {
+  const comments = Array.from({ length: 50 }, (_, i) => ({
+    path: `pkg/file_${i}.go`,
+    line: i + 1,
+    side: "RIGHT",
+    body: `Comment ${i + 1}: ` + "a".repeat(3500),
+  }));
+  const res = runActionReview({
+    manviExit: 0,
+    manviOutput: reviewOf("no_concerns_found", "Large review summary.", { comments }),
+    dcredactScript: PASSING_DCREDACT,
+    isFork: false,
+    postReview: "true",
+  });
+
+  assert.equal(res.reviewRes.status, 0, `review step must not fail with E2BIG; stderr=${res.reviewRes.stderr}`);
+  assert.equal(res.curlCalled, true, "same-repo large review must invoke curl");
+  assert.match(res.curlArgs, /--data-binary @[^\s]+pr-review-payload\.json/, `expected --data-binary @file; got: ${res.curlArgs}`);
+  assert.ok(Buffer.byteLength(res.curlPayload, "utf8") > 131072, "payload should exceed Linux MAX_ARG_STRLEN (128 KiB)");
+  const posted = JSON.parse(res.curlPayload);
+  assert.equal(posted.comments.length, 50);
+  assert.equal(posted.body, "Large review summary.");
+
+  const empty = runActionReview({
+    manviExit: 0,
+    manviOutput: reviewOf("no_concerns_found", "", { comments: [] }),
+    dcredactScript: PASSING_DCREDACT,
+    isFork: false,
+    postReview: "true",
+  });
+  assert.equal(empty.reviewRes.status, 0, empty.reviewRes.stderr);
+  assert.equal(empty.curlCalled, false, "empty summary with no comments must skip curl");
+});
+
+test("action.yml caps summary and comments by UTF-8 bytes without splitting multi-byte chars or [REDACTED markers", () => {
+  // 25,000 3-byte UTF-8 chars = 75,000 bytes (fewer than 60,000 chars, so char slicing misses it).
+  const multiByteSummary = "é".repeat(30000) + "中".repeat(10000);
+  const resMulti = runActionReview({
+    manviOutput: reviewOf("no_concerns_found", multiByteSummary),
+    dcredactScript: PASSING_DCREDACT,
+    isFork: true,
+  });
+  assert.equal(resMulti.reviewRes.status, 0, resMulti.reviewRes.stderr);
+  const artMulti = JSON.parse(resMulti.artifactContent);
+  assert.ok(Buffer.byteLength(artMulti.body, "utf8") <= 60000, `summary bytes=${Buffer.byteLength(artMulti.body, "utf8")}`);
+  assert.ok(!artMulti.body.includes("\uFFFD"), "truncated UTF-8 must not contain replacement characters");
+
+  // Place [REDACTED] straddling the 60,000-byte summary boundary and the 16,000-byte comment boundary.
+  const summaryWithToken = "x".repeat(59996) + "SECRET_TOKEN" + " tail";
+  const commentWithToken = "y".repeat(15996) + "SECRET_TOKEN" + " tail";
+  const resToken = runActionReview({
+    manviOutput: reviewOf("no_concerns_found", summaryWithToken, {
+      comments: [{ path: "a.go", line: 10, side: "RIGHT", body: commentWithToken }],
+    }),
+    dcredactScript: PASSING_DCREDACT,
+    isFork: true,
+  });
+  assert.equal(resToken.reviewRes.status, 0, resToken.reviewRes.stderr);
+  const artToken = JSON.parse(resToken.artifactContent);
+  assert.equal(artToken.body, "x".repeat(59996), "summary must step back before partial [REDACTED marker");
+  assert.equal(artToken.comments.length, 1);
+  assert.equal(artToken.comments[0].body, "y".repeat(15996), "comment must cap at 16000 UTF-8 bytes and step back before partial [REDACTED marker");
+});
+
+test("action.yml preserves comma-joined and space-separated escalation_reason values and normalizes control chars", () => {
+  const cases = [
+    {
+      name: "comma-joined preconditions",
+      input: "diff_too_large,secret_paths_withheld",
+      expected: "diff_too_large,secret_paths_withheld",
+    },
+    {
+      name: "space-separated with parens",
+      input: "disabled by caller (--no-lappi)",
+      expected: "disabled by caller (--no-lappi)",
+    },
+    {
+      name: "redaction error with colon and spaces",
+      input: "redaction_error: egress scrubber unavailable",
+      expected: "redaction_error: egress scrubber unavailable",
+    },
+    {
+      name: "control chars and newlines normalize to spaces",
+      input: "precondition_a,\nprecondition_b\t(retry)",
+      expected: "precondition_a, precondition_b (retry)",
+    },
+    {
+      name: "reasons up to 256 chars preserved",
+      input: "r".repeat(200),
+      expected: "r".repeat(200),
+    },
+  ];
+
+  for (const c of cases) {
+    const res = runActionReview({
+      manviOutput: reviewOf("needs_review", "Check meta.", {
+        lappi_first_pass: {
+          status: "escalated",
+          decision: "escalate",
+          reading: "not_asked",
+          escalated: true,
+          escalation_reason: c.input,
+        },
+      }),
+      dcredactScript: PASSING_DCREDACT,
+      isFork: true,
+    });
+    assert.equal(res.reviewRes.status, 0, `${c.name}: ${res.reviewRes.stderr}`);
+    const meta = JSON.parse(res.metaContent);
+    assert.equal(meta.lappi?.escalation_reason, c.expected, c.name);
+    assert.ok(!res.outputs.lappi_first_pass.includes("\n"), `${c.name}: GITHUB_OUTPUT must stay single-line`);
+  }
+});
+
+test("action.yml scrubs lappi_first_pass through dcredact and fails closed on dcredact error", () => {
+  const lappiWithSecret = {
+    status: "escalated",
+    decision: "escalate",
+    reading: "model_answered",
+    escalated: true,
+    backend: "http://user:SECRET_TOKEN@lappi.internal",
+    escalation_reason: "lappi client not configured",
+    nested: { note: "leaked SECRET_TOKEN here", items: ["ok", "SECRET_TOKEN"] },
+  };
+
+  const ok = runActionReview({
+    manviOutput: reviewOf("needs_review", "Summary.", { lappi_first_pass: lappiWithSecret }),
+    dcredactScript: PASSING_DCREDACT,
+    isFork: true,
+  });
+  assert.equal(ok.reviewRes.status, 0, ok.reviewRes.stderr);
+  assert.ok(!ok.outputs.lappi_first_pass.includes("SECRET_TOKEN"), "raw secret must not leak in lappi_first_pass output");
+  const parsedFp = JSON.parse(ok.outputs.lappi_first_pass);
+  assert.equal(parsedFp.backend, "http://user:[REDACTED]@lappi.internal");
+  assert.equal(parsedFp.nested.note, "leaked [REDACTED] here");
+  assert.deepEqual(parsedFp.nested.items, ["ok", "[REDACTED]"]);
+
+  const failed = runActionReview({
+    manviOutput: reviewOf("no_concerns_found", "Summary.", { lappi_first_pass: lappiWithSecret }),
+    dcredactScript: FAILING_DCREDACT,
+    isFork: true,
+  });
+  assert.equal(failed.reviewRes.status, 0, failed.reviewRes.stderr);
+  assert.equal(failed.outputs.verdict, "error");
+  assert.equal(failed.outputs.exit_code, "1");
+  assert.equal(failed.outputs.lappi_first_pass, "{}", "lappi_first_pass must reset to {} on dcredact failure");
+  assert.equal(failed.outputs.lappi_status, "unknown", "lappi_status must reset to unknown on dcredact failure");
+  assert.ok(!failed.outputs.lappi_first_pass.includes("SECRET_TOKEN"), "no secret may leak on dcredact failure");
+  const failedMeta = JSON.parse(failed.metaContent);
+  assert.equal(failedMeta.lappi, undefined, "pr-gate-meta.json must not carry unredacted lappi telemetry on dcredact failure");
 });
