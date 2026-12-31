@@ -51,7 +51,7 @@ echo job-7
 
 func forgeCalls(t *testing.T, path, verb string) []string {
 	t.Helper()
-	raw, err := os.ReadFile(path)
+	raw, err := readStubFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}

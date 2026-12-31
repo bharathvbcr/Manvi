@@ -303,7 +303,7 @@ func (r *Registry) execLocalPhase(ctx context.Context, command string, opts unif
 	opts.advisory.applyClamp(clamp)
 
 	outText, exitCode, timedOut, runErr := runArgvWithEnv(cmdCtx, r.deps.Root, wrapped.Argv, env, wrapped.ExtraFiles...)
-	leaseLossErr, leaseWarning := lease.endedCommand(exitCode, runErr)
+	leaseWarning, leaseLossErr := lease.endedCommand(exitCode, runErr)
 	if leaseWarning != "" {
 		*leaseNotes = append(*leaseNotes, leaseWarning)
 	}

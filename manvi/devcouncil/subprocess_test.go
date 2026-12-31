@@ -685,7 +685,7 @@ func TestRunProcKeepTailRetainsHeadMarkerAndTailWithoutSIGPIPE(t *testing.T) {
 		if headIdx < 0 || noteIdx < 0 || tailIdx < 0 {
 			t.Fatalf("missing expected segments: headIdx=%d noteIdx=%d tailIdx=%d note=%q", headIdx, noteIdx, tailIdx, res.stdoutNote)
 		}
-		if !(headIdx < noteIdx && noteIdx < tailIdx) {
+		if headIdx >= noteIdx || noteIdx >= tailIdx {
 			t.Fatalf("segments out of order: headIdx=%d noteIdx=%d tailIdx=%d", headIdx, noteIdx, tailIdx)
 		}
 		if strings.Count(out, res.stdoutNote) != 1 {

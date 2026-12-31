@@ -207,7 +207,7 @@ echo '{"ok":true,"gate_mode":"enforce"}'
 	if res := f.call("devcouncil_dev_inspect", map[string]any{"section": "status"}); res.IsError {
 		t.Fatalf("status failed: %s", res.Text)
 	}
-	got, _ := os.ReadFile(argsFile)
+	got, _ := readStubFile(argsFile)
 	if !strings.Contains(string(got), "doctor\n--json\n--project-root\n"+f.root) {
 		t.Fatalf("status args = %q", string(got))
 	}
@@ -216,7 +216,7 @@ echo '{"ok":true,"gate_mode":"enforce"}'
 	if res := f.call("devcouncil_dev_inspect", map[string]any{"section": "gaps", "task_id": "TASK-7"}); res.IsError {
 		t.Fatalf("gaps failed: %s", res.Text)
 	}
-	got, _ = os.ReadFile(argsFile)
+	got, _ = readStubFile(argsFile)
 	for _, want := range []string{"tool", "call", "devcouncil_get_gaps", "--project-root", f.root, `{"task_id":"TASK-7"}`} {
 		if !strings.Contains(string(got), want) {
 			t.Fatalf("gaps args = %q, missing %q", string(got), want)
@@ -227,7 +227,7 @@ echo '{"ok":true,"gate_mode":"enforce"}'
 	if res := f.call("devcouncil_dev_inspect", map[string]any{"section": "check"}); res.IsError {
 		t.Fatalf("check failed: %s", res.Text)
 	}
-	got, _ = os.ReadFile(argsFile)
+	got, _ = readStubFile(argsFile)
 	if !strings.Contains(string(got), "doctor\n--json\n--mcp\n--project-root\n"+f.root) {
 		t.Fatalf("check args = %q", string(got))
 	}

@@ -341,7 +341,7 @@ func TestMacLeaseAcquireSendsTTLRenewsPast2xTTLAndStopsOnRelease(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	sock := filepath.Join(dir, "lease.sock")
-	ln, err := net.Listen("unix", sock)
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", sock)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -511,7 +511,7 @@ func TestMacLeaseFallsBackCleanlyWhenOlderBrokerRejectsTTLSec(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	sock := filepath.Join(dir, "lease.sock")
-	ln, err := net.Listen("unix", sock)
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", sock)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -635,7 +635,7 @@ func TestMacLeaseBackgroundRenewFailureSurfacesDegradedWarning(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = os.RemoveAll(dir) })
 			sock := filepath.Join(dir, "lease.sock")
-			ln, err := net.Listen("unix", sock)
+			ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", sock)
 			if err != nil {
 				t.Fatal(err)
 			}

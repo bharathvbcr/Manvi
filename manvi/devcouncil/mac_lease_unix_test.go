@@ -63,7 +63,7 @@ func startTestMacLeaseBroker(t *testing.T, heavyCap, lightCap int) (string, *tes
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	sock := filepath.Join(dir, "lease.sock")
-	ln, err := net.Listen("unix", sock)
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", sock)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +102,7 @@ func startCustomUnixServer(t *testing.T, handler func(net.Conn)) string {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	sock := filepath.Join(dir, "lease.sock")
-	ln, err := net.Listen("unix", sock)
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", sock)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -832,7 +832,7 @@ func TestMacLeaseRenewCode75CancelsVerifyAndExecCommand(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = os.RemoveAll(dir) })
 		sock := filepath.Join(dir, "lease.sock")
-		ln, err := net.Listen("unix", sock)
+		ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", sock)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1068,19 +1068,19 @@ func TestMacLeaseLossCancelsExecAndVerifyCommands(t *testing.T) {
 func TestMacLeaseLossAfterCommandEndedKeepsItsResult(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	lease := macLeaseHandle{ctx: ctx, release: func() {}, acquired: true}
-	if cancelled, warning := lease.endedCommand(0, nil); cancelled != nil || warning != "" {
+	if warning, cancelled := lease.endedCommand(0, nil); cancelled != nil || warning != "" {
 		t.Fatalf("a held lease reported cancelled=%v warning=%q", cancelled, warning)
 	}
 	cancel(&macLeaseLostError{reason: "renewal rejected (code 75)"})
 	for _, exitCode := range []int{0, 1} {
-		cancelled, warning := lease.endedCommand(exitCode, nil)
+		warning, cancelled := lease.endedCommand(exitCode, nil)
 		if cancelled != nil || !strings.Contains(warning, "code 75") {
 			t.Errorf("exit %d: cancelled=%v warning=%q, want the result kept with a warning", exitCode, cancelled, warning)
 		}
 	}
 	for name, got := range map[string]error{
-		"killed":    func() error { e, _ := lease.endedCommand(-1, nil); return e }(),
-		"cancelled": func() error { e, _ := lease.endedCommand(0, context.Canceled); return e }(),
+		"killed":    func() error { _, e := lease.endedCommand(-1, nil); return e }(),
+		"cancelled": func() error { _, e := lease.endedCommand(0, context.Canceled); return e }(),
 	} {
 		if got == nil {
 			t.Errorf("%s: the lease loss was not reported as the cause", name)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -36,9 +37,14 @@ esac
 `+body))
 }
 
+// readStubFile reads what a stub program left at path.
+func readStubFile(path string) ([]byte, error) {
+	return fs.ReadFile(os.DirFS(filepath.Dir(path)), filepath.Base(path))
+}
+
 // offloadParts spreads an outcome for assertions on all of its parts.
-func offloadParts(o forgeOffloadOutcome) (outText string, exitCode int, timedOut bool, runErr error, offloaded bool, fallbackReason string) {
-	return o.outText, o.exitCode, o.timedOut, o.runErr, o.offloaded, o.fallbackReason
+func offloadParts(o forgeOffloadOutcome) (outText string, exitCode int, timedOut, offloaded bool, fallbackReason string, runErr error) {
+	return o.outText, o.exitCode, o.timedOut, o.offloaded, o.fallbackReason, o.runErr
 }
 
 func TestLooksOffloadableCommand(t *testing.T) {
@@ -920,7 +926,7 @@ exit 78
 			t.Fatal(err)
 		}
 		reg := &Registry{deps: Deps{Root: dir, ForgeRouteBin: fakeBin}}
-		_, _, timedOut, runErr, offloaded, reason := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", "", nil))
+		_, _, timedOut, offloaded, reason, runErr := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", "", nil))
 		if offloaded || timedOut || runErr != nil {
 			t.Fatalf("got offloaded=%v timedOut=%v runErr=%v, want local fallback", offloaded, timedOut, runErr)
 		}
@@ -942,7 +948,7 @@ exit 78
 			t.Fatal(err)
 		}
 		reg := &Registry{deps: Deps{Root: dir, ForgeRouteBin: fakeBin}}
-		_, _, timedOut, runErr, offloaded, reason := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", "", nil))
+		_, _, timedOut, offloaded, reason, runErr := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", "", nil))
 		if offloaded || timedOut || runErr != nil {
 			t.Fatalf("got offloaded=%v timedOut=%v runErr=%v, want local fallback", offloaded, timedOut, runErr)
 		}
@@ -959,7 +965,7 @@ exit 78
 			t.Fatal(err)
 		}
 		reg := &Registry{deps: Deps{Root: dir, ForgeRouteBin: fakeBin}}
-		_, _, timedOut, runErr, offloaded, reason := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", "", nil))
+		_, _, timedOut, offloaded, reason, runErr := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", "", nil))
 		if offloaded || timedOut || runErr != nil {
 			t.Fatalf("got offloaded=%v timedOut=%v runErr=%v, want local fallback", offloaded, timedOut, runErr)
 		}
@@ -1056,7 +1062,7 @@ func TestTryForgeOffloadStreamsLiveOutputAndKeepsFailureTail(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		go func() {
-			out, code, timedOut, runErr, offloaded, fb := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", "", nil))
+			out, code, timedOut, offloaded, fb, runErr := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", "", nil))
 			done <- offloadOutcome{out, code, timedOut, runErr, offloaded, fb}
 		}()
 
@@ -1117,7 +1123,7 @@ func TestTryForgeOffloadStreamsLiveOutputAndKeepsFailureTail(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 
-		out, code, timedOut, runErr, offloaded, fb := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", "", nil))
+		out, code, timedOut, offloaded, fb, runErr := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", "", nil))
 		if !offloaded || timedOut || runErr != nil || code != 2 || fb != "" {
 			t.Fatalf("unexpected outcome: offloaded=%v code=%d timedOut=%v err=%v fb=%q", offloaded, code, timedOut, runErr, fb)
 		}
@@ -1154,7 +1160,7 @@ func TestTryForgeOffloadStreamsLiveOutputAndKeepsFailureTail(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 
-		out, code, timedOut, runErr, offloaded, fb := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", "", nil))
+		out, code, timedOut, offloaded, fb, runErr := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", "", nil))
 		if !offloaded || timedOut || runErr != nil || code != 0 || fb != "" {
 			t.Fatalf("unexpected outcome: offloaded=%v code=%d timedOut=%v err=%v fb=%q", offloaded, code, timedOut, runErr, fb)
 		}
@@ -1190,7 +1196,7 @@ func TestTryForgeOffloadStreamsLiveOutputAndKeepsFailureTail(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 
-		out, code, timedOut, runErr, offloaded, fb := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", "", nil))
+		out, code, timedOut, offloaded, fb, runErr := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", "", nil))
 		if offloaded || timedOut || runErr != nil || code != 0 || out != "" {
 			t.Fatalf("unexpected fallback outcome: offloaded=%v code=%d timedOut=%v err=%v out=%q", offloaded, code, timedOut, runErr, out)
 		}
@@ -1281,7 +1287,7 @@ exit 0
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	out, code, timedOut, runErr, offloaded, fallbackReason := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", "", nil))
+	out, code, timedOut, offloaded, fallbackReason, runErr := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", "", nil))
 	if !offloaded || timedOut || runErr != nil || code != 0 || fallbackReason != "" {
 		t.Fatalf("tryForgeOffloadDetailed = (code=%d timedOut=%v err=%v offloaded=%v fallback=%q out=%q), want exit 0 offloaded",
 			code, timedOut, runErr, offloaded, fallbackReason, out)
@@ -1290,7 +1296,7 @@ exit 0
 	if out != wantOut {
 		t.Fatalf("combined stdout = %q, want deduplicated %q", out, wantOut)
 	}
-	rawCalls, err := os.ReadFile(callsFile)
+	rawCalls, err := readStubFile(callsFile)
 	if err != nil {
 		t.Fatalf("read calls log: %v", err)
 	}
@@ -1357,11 +1363,11 @@ exit 0
 		}
 	}()
 
-	_, _, _, _, offloaded, _ := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", "", nil))
+	_, _, _, offloaded, _, _ := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", "", nil))
 	if !offloaded {
 		t.Fatal("expected offloaded=true")
 	}
-	canceled, err := os.ReadFile(cancelFile)
+	canceled, err := readStubFile(cancelFile)
 	if err != nil {
 		t.Fatalf("expected forge-route cancel <job-id> to be invoked on ctx cancel, read %s: %v", cancelFile, err)
 	}
@@ -1396,7 +1402,7 @@ exit 0
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	out, code, timedOut, runErr, offloaded, fallbackReason := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", "", nil))
+	out, code, timedOut, offloaded, fallbackReason, runErr := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", "", nil))
 	if !offloaded || timedOut || runErr != nil || code != 0 || fallbackReason != "" {
 		t.Fatalf("legacy fallback = (code=%d timedOut=%v err=%v offloaded=%v fallback=%q out=%q)",
 			code, timedOut, runErr, offloaded, fallbackReason, out)
@@ -1439,12 +1445,12 @@ exit 0
 	//    and retrieved artifact paths are surfaced (filtering out any traversal entries).
 	patterns := []string{"dist/app", "reports/*.out"}
 	outcome := reg.tryForgeOffloadDetailed(ctx, "go test ./...", "", patterns)
-	out, code, timedOut, runErr, offloaded, fallbackReason := offloadParts(outcome)
+	out, code, timedOut, offloaded, fallbackReason, runErr := offloadParts(outcome)
 	retrieved := outcome.retrieved
 	if !offloaded || timedOut || runErr != nil || code != 0 || fallbackReason != "" {
 		t.Fatalf("offload with artifacts: offloaded=%v code=%d timedOut=%v err=%v fallback=%q out=%q", offloaded, code, timedOut, runErr, fallbackReason, out)
 	}
-	rawArgs, err := os.ReadFile(argsFile)
+	rawArgs, err := readStubFile(argsFile)
 	if err != nil {
 		t.Fatalf("read captured args: %v", err)
 	}
@@ -1479,7 +1485,7 @@ exit 78
 	}
 	regFB := &Registry{deps: Deps{Root: dir, ForgeRouteBin: fakeFallback}}
 	outcome = regFB.tryForgeOffloadDetailed(ctx, "go test ./...", "", patterns)
-	_, _, _, _, offloaded, fallbackReason = offloadParts(outcome)
+	_, _, _, offloaded, fallbackReason, _ = offloadParts(outcome)
 	retrieved = outcome.retrieved
 	if offloaded {
 		t.Fatal("exit 78 with artifacts should fall back locally (offloaded=false)")
@@ -1507,7 +1513,7 @@ func TestForgeOffloadExplicitPriorityFlag(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	out, code, timedOut, runErr, offloaded, fb := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", forgeOffloadPriorityInteractive, nil))
+	out, code, timedOut, offloaded, fb, runErr := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", forgeOffloadPriorityInteractive, nil))
 	if !offloaded || timedOut || runErr != nil || code != 0 || fb != "" {
 		t.Fatalf("interactive offload failed: offloaded=%v code=%d timedOut=%v err=%v fb=%q out=%q", offloaded, code, timedOut, runErr, fb, out)
 	}
@@ -1515,7 +1521,7 @@ func TestForgeOffloadExplicitPriorityFlag(t *testing.T) {
 		t.Fatalf("interactive offload omitted explicit --priority gate: %q", out)
 	}
 
-	out, code, timedOut, runErr, offloaded, fb = offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", forgeOffloadPriorityBackground, nil))
+	out, code, timedOut, offloaded, fb, runErr = offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", forgeOffloadPriorityBackground, nil))
 	if !offloaded || timedOut || runErr != nil || code != 0 || fb != "" {
 		t.Fatalf("background offload failed: offloaded=%v code=%d timedOut=%v err=%v fb=%q out=%q", offloaded, code, timedOut, runErr, fb, out)
 	}
@@ -1523,7 +1529,7 @@ func TestForgeOffloadExplicitPriorityFlag(t *testing.T) {
 		t.Fatalf("background offload omitted explicit --priority adhoc: %q", out)
 	}
 
-	out, code, timedOut, runErr, offloaded, fb = offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", "", nil))
+	out, code, timedOut, offloaded, fb, runErr = offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", "", nil))
 	if !offloaded || timedOut || runErr != nil || code != 0 || fb != "" {
 		t.Fatalf("default priority offload failed: offloaded=%v code=%d timedOut=%v err=%v fb=%q out=%q", offloaded, code, timedOut, runErr, fb, out)
 	}

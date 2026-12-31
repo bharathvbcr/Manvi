@@ -403,7 +403,7 @@ func TestForgeCacheAllowsBoundedUpdatedSkew(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := healthyForgeCache(now)
-			c["status"].(map[string]any)["updated"] = now.Add(tc.skew)
+			mustForgeStatusMap(t, c)["updated"] = now.Add(tc.skew)
 			p := writeForgeCacheFile(t, t.TempDir(), c)
 			if st := ReadCachedForgeStatus(p, now, 30*time.Second); !st.Available {
 				t.Fatalf("skew=%s: want available, got %+v", tc.skew, st)
@@ -423,7 +423,7 @@ func TestForgeCacheRefusesFutureUpdated(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := healthyForgeCache(now)
-			c["status"].(map[string]any)["updated"] = now.Add(tc.skew)
+			mustForgeStatusMap(t, c)["updated"] = now.Add(tc.skew)
 			p := writeForgeCacheFile(t, t.TempDir(), c)
 			if st := ReadCachedForgeStatus(p, now, 30*time.Second); st.Available || !strings.Contains(st.Reason, "future") {
 				t.Fatalf("skew=%s: future updated accepted: %+v", tc.skew, st)

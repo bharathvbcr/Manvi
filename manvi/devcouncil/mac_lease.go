@@ -259,15 +259,15 @@ func (h macLeaseHandle) lossErr() error {
 // cancelled is set when the loss cut the command short. A command that ended by
 // itself keeps its own result: warning then says its lease was lost before the
 // end. Both are empty when the lease was held throughout.
-func (h macLeaseHandle) endedCommand(exitCode int, runErr error) (cancelled error, warning string) {
+func (h macLeaseHandle) endedCommand(exitCode int, runErr error) (warning string, cancelled error) {
 	lost := h.lossErr()
 	switch {
 	case lost == nil:
-		return nil, ""
+		return "", nil
 	case errors.Is(runErr, context.Canceled) || exitCode < 0:
-		return lost, ""
+		return "", lost
 	}
-	return nil, fmt.Sprintf("mac lease lost as the command ended, so its last part ran without one: %v", lost)
+	return fmt.Sprintf("mac lease lost as the command ended, so its last part ran without one: %v", lost), nil
 }
 
 // acquireMacLease acquires a PID-bound Mac host build slot from the broker
@@ -394,7 +394,7 @@ func (r *Registry) acquireMacLease(ctx context.Context, command, defaultPriority
 	)
 	if ttlSec > 0 && renewInterval > 0 {
 		var renewCtx context.Context
-		renewCtx, stopRenew = context.WithCancel(context.Background())
+		renewCtx, stopRenew = context.WithCancel(context.WithoutCancel(ctx))
 		renewDone = make(chan struct{})
 		grantedTTL := time.Duration(ttlSec) * time.Second
 		lastRenewed := time.Now()
@@ -451,7 +451,7 @@ func (r *Registry) acquireMacLease(ctx context.Context, command, defaultPriority
 				<-renewDone
 			}
 			cancelLease(nil)
-			relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
 			_, _ = macLeaseClient{socket: sock}.do(relCtx, macLeaseRequest{
 				Op: "release",
