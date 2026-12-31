@@ -236,12 +236,15 @@ func (sr *ScriptRunner) Check(ctx context.Context, step workflow.Step, privacy P
 		if binary == "" || !binaryListed(binary, sr.Policy.AllowedBinaries) {
 			return deny("script_policy.binary_not_allowed", "hard", "policy_allowlist", fmt.Sprintf("binary %q is not in script_policy allowed_binaries", binary))
 		}
-		// A program in the folder the step works in can have been written by an
-		// earlier step. A name that leads there is not the program the host had
-		// in mind when it listed the name; the full path says it is.
-		if bareName(binary) {
-			if path, err := lookBinary(binary); err == nil && insideDir(path, step.Root) && !slices.Contains(sr.Policy.AllowedBinaries, path) {
-				return deny("script_policy.binary_inside_root", "hard", "policy_allowlist", fmt.Sprintf("binary %q resolves inside the step's own working directory; list its full path to allow it", binary))
+		// A program in a folder that steps work in can have been written by an
+		// earlier step, whichever of those folders this step is in. A listed name
+		// that leads there, however the artifact spells it, is not the program the
+		// host had in mind when it listed the name; the full path says it is.
+		if path, err := lookBinary(binary); err == nil && !pathListed(path, sr.Policy.AllowedBinaries) {
+			for _, root := range append(usableRoots(sr.Policy.AllowedRoots), step.Root) {
+				if insideDir(path, root) {
+					return deny("script_policy.binary_inside_root", "hard", "policy_allowlist", fmt.Sprintf("binary %q resolves inside a folder that steps may work in; list its full path to allow it", binary))
+				}
 			}
 		}
 		if len(sr.Policy.AllowedArgvPatterns) > 0 && !argvPatternAllowed(cmdLine, sr.Policy.AllowedArgvPatterns) {
@@ -472,6 +475,18 @@ func commandInvocation(step workflow.Step) invocation {
 	return inv
 }
 
+// usableRoots is the allowed folders a step can work in: full paths, cleaned. A
+// whole file system or drive is no root.
+func usableRoots(allowedRoots []string) []string {
+	out := make([]string, 0, len(allowedRoots)+1)
+	for _, allowed := range allowedRoots {
+		if clean := filepath.Clean(allowed); filepath.IsAbs(clean) && clean != filepath.Dir(clean) {
+			out = append(out, clean)
+		}
+	}
+	return out
+}
+
 // rootAllowed reports whether root is one of the allowed folders or inside one,
 // links followed. A file system root (/ or C:\) on the list admits nothing.
 func rootAllowed(root string, allowedRoots []string) bool {
@@ -485,12 +500,7 @@ func rootAllowed(root string, allowedRoots []string) bool {
 	if resolved, err := filepath.EvalSymlinks(cleanRoot); err == nil {
 		cleanRoot = filepath.Clean(resolved)
 	}
-	for _, allowed := range allowedRoots {
-		cleanAllowed := filepath.Clean(allowed)
-		// A whole file system or drive is no root.
-		if !filepath.IsAbs(cleanAllowed) || cleanAllowed == filepath.Dir(cleanAllowed) {
-			continue
-		}
+	for _, cleanAllowed := range usableRoots(allowedRoots) {
 		if resolved, err := filepath.EvalSymlinks(cleanAllowed); err == nil {
 			cleanAllowed = filepath.Clean(resolved)
 		}

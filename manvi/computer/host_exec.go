@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -54,6 +57,28 @@ func binaryListed(binary string, allowed []string) bool {
 	return false
 }
 
+// pathListed reports whether an allowlist names path itself, by its full path.
+func pathListed(path string, allowed []string) bool {
+	return slices.ContainsFunc(allowed, func(entry string) bool { return strings.TrimSpace(entry) == path })
+}
+
+// sameProgram reports whether two spellings of a program, a bare name or a full
+// path, lead to one file, links followed. known is false if either leads nowhere
+// that can be looked at.
+func sameProgram(a, b string) (same, known bool) {
+	var files [2]os.FileInfo
+	for i, name := range []string{a, b} {
+		path, err := lookBinary(name)
+		if err != nil {
+			return false, false
+		}
+		if files[i], err = os.Stat(path); err != nil {
+			return false, false
+		}
+	}
+	return os.SameFile(files[0], files[1]), true
+}
+
 func bareName(name string) bool {
 	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, `/\`) && filepath.VolumeName(name) == ""
 }
@@ -72,13 +97,17 @@ func lookBinary(binary string) (string, error) {
 }
 
 // insideDir reports whether path is under dir, links in either followed. A path
-// that cannot be followed counts as inside.
+// that cannot be followed counts as inside, except that a folder which does not
+// exist holds nothing.
 func insideDir(path, dir string) bool {
 	realPath, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return true
 	}
 	realDir, err := filepath.EvalSymlinks(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
 	if err != nil {
 		return true
 	}
@@ -93,7 +122,21 @@ func insideDir(path, dir string) bool {
 			}
 		}
 	}
-	return false
+	// The text of two paths can differ where the folder is one: another letter
+	// case, or a second mount of it.
+	dirInfo, err := os.Stat(realDir)
+	if err != nil {
+		return true
+	}
+	for parent := filepath.Dir(realPath); ; parent = filepath.Dir(parent) {
+		info, err := os.Stat(parent)
+		if err != nil || os.SameFile(info, dirInfo) {
+			return true
+		}
+		if parent == filepath.Dir(parent) {
+			return false
+		}
+	}
 }
 
 // hostChild is one bounded run of a program.

@@ -240,10 +240,29 @@ func stage1HardDeny(step workflow.Step, binary, commandLine string) (string, str
 	return "", "", false
 }
 
+// alwaysConfirms reports whether entry, a name or a full path the host listed,
+// means binary, which the artifact may have spelled the other way. When one of
+// them leads to no program that can be compared, the same last element is enough
+// to ask.
+func alwaysConfirms(entry, kind, binary string) bool {
+	if entry == "" || binary == "" {
+		return false
+	}
+	base := filepath.Base(binary)
+	if entry == binary || entry == base {
+		return true
+	}
+	if kind != "run_command" {
+		return false // Its binary is a label of this package, not a program on PATH.
+	}
+	same, known := sameProgram(entry, binary)
+	return same || (!known && strings.EqualFold(filepath.Base(entry), base))
+}
+
 func (g *SafetyGate) stage2AlwaysConfirm(step workflow.Step, binary, commandLine string) (string, string, bool) {
 	baseBin := filepath.Base(binary)
 	for _, b := range g.cfg.AlwaysConfirmBinaries {
-		if b == binary || b == baseBin {
+		if alwaysConfirms(strings.TrimSpace(b), step.Kind, binary) {
 			return "safety.confirm.policy_binary", fmt.Sprintf("binary %q is configured as always-confirm", baseBin), true
 		}
 	}

@@ -158,6 +158,107 @@ func TestABareNameDoesNotLeadIntoTheWorkingDirectory(t *testing.T) {
 	}
 }
 
+// plantTool writes a program that does nothing to dir and returns its path.
+func plantTool(t *testing.T, dir, name string) string {
+	t.Helper()
+	tool := filepath.Join(dir, name)
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\n"), 0o700); err != nil { //nolint:gosec // a planted program has to be executable
+		t.Fatal(err)
+	}
+	return tool
+}
+
+// A step in one allowed folder must not start what a step in another one wrote,
+// by a listed name or by the full path that name leads to.
+func TestAListedNameDoesNotLeadIntoAnyAllowedRoot(t *testing.T) {
+	needUnixTools(t, "cat")
+	a, b, links := t.TempDir(), t.TempDir(), t.TempDir()
+	planted := plantTool(t, a, "cat")
+	link := filepath.Join(links, "cat")
+	if err := os.Symlink(planted, link); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(t.TempDir(), "not-made-yet")
+	old := os.Getenv("PATH")
+	check := func(dir, binary string, roots []string, allowed ...string) (SafetyDecision, ScriptRecord) {
+		t.Setenv("PATH", dir+string(os.PathListSeparator)+old)
+		sr := NewScriptRunner(ScriptPolicyConfig{AllowedBinaries: allowed, AllowedRoots: roots}, stubCommandGate{})
+		return sr.Check(context.Background(), workflow.Step{ID: "s", Kind: "run_command", Effect: "read", Root: b, Argv: []string{binary, "x"}}, PrivacyPolicy{})
+	}
+	roots := []string{a, b, missing, "/"}
+	for name, tc := range map[string]struct{ dir, binary string }{
+		"bare name":                {a, "cat"},
+		"its full path":            {a, planted},
+		"bare name through a link": {links, "cat"},
+		"full path through a link": {links, link},
+	} {
+		if d, rec := check(tc.dir, tc.binary, roots, "cat"); d != SafetyDeny || rec.PolicyRule != "script_policy.binary_inside_root" {
+			t.Errorf("%s: %s %s", name, d, rec.PolicyRule)
+		}
+	}
+	// The host vouched for this file, and the folders of the machine are not roots.
+	if d, rec := check(a, planted, roots, planted); d != SafetyConfirm {
+		t.Errorf("listed by full path: %s %s", d, rec.PolicyRule)
+	}
+	if d, rec := check(missing, "cat", roots, "cat"); d != SafetyAllow {
+		t.Errorf("the machine's own cat: %s %s", d, rec.PolicyRule)
+	}
+}
+
+func TestInsideDirFollowsTheFolderNotItsSpelling(t *testing.T) {
+	needUnixTools(t, "cat")
+	dir := t.TempDir()
+	tool := plantTool(t, dir, "tool")
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	if !insideDir(tool, link) || !insideDir(filepath.Join(link, "tool"), dir) {
+		t.Error("a link to the folder hid what is in it")
+	}
+	if insideDir(tool, t.TempDir()) || insideDir(tool, filepath.Join(dir, "missing")) {
+		t.Error("a folder that does not hold the file was said to")
+	}
+	if !insideDir(filepath.Join(dir, "missing"), t.TempDir()) {
+		t.Error("a path that cannot be followed counts as inside")
+	}
+}
+
+// AlwaysConfirmBinaries names a program, not a spelling of it.
+func TestAlwaysConfirmReadsNamesAndPathsAsOne(t *testing.T) {
+	needUnixTools(t, "sh")
+	dir := t.TempDir()
+	tool, other := plantTool(t, dir, "tool"), plantTool(t, dir, "other")
+	t.Setenv("PATH", dir)
+	links := t.TempDir()
+	alias := filepath.Join(links, "alias")
+	if err := os.Symlink(tool, alias); err != nil {
+		t.Fatal(err)
+	}
+	elsewhere := plantTool(t, links, "tool")
+	for _, tc := range []struct {
+		entry, binary string
+		want          SafetyDecision
+	}{
+		{tool, "tool", SafetyConfirm},
+		{" " + tool + " ", "tool", SafetyConfirm},
+		{"tool", tool, SafetyConfirm},
+		{alias, "tool", SafetyConfirm},
+		{"tool", alias, SafetyConfirm},
+		{filepath.Join(dir, "gone", "tool"), "tool", SafetyConfirm},
+		{filepath.Join(dir, "gone", "missing"), "missing", SafetyConfirm},
+		{other, "tool", SafetyAllow},
+		{elsewhere, "tool", SafetyAllow},
+		{filepath.Join(dir, "gone", "other"), "tool", SafetyAllow},
+		{"", "tool", SafetyAllow},
+	} {
+		gate := NewSafetyGate(SafetyGateConfig{AlwaysConfirmBinaries: []string{tc.entry}, ReadOnlyCommands: []string{tc.binary}})
+		if res := gate.Evaluate(workflow.Step{Kind: "run_command", Effect: "read", Root: dir}, tc.binary, tc.binary); res.Decision != tc.want {
+			t.Errorf("listed %q, step %q: %s (%s), want %s", tc.entry, tc.binary, res.Decision, res.Rule, tc.want)
+		}
+	}
+}
+
 func TestExecuteRefusesWhatCheckDenies(t *testing.T) {
 	needUnixTools(t, "touch")
 	root := t.TempDir()
