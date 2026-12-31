@@ -29,6 +29,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
+	"github.com/bharathvbcr/Manvi/manvi/internal/proctree"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/session"
@@ -2575,7 +2576,8 @@ func runSubprocessWithEnv(ctx context.Context, bin string, args []string, cwd st
 	}
 
 	started := time.Now()
-	if err := cmd.Start(); err != nil {
+	tree, err := proctree.Start(cmd)
+	if err != nil {
 		return subprocessResult{
 			wallS:      round1(time.Since(started).Seconds()),
 			exitCode:   1,
@@ -2583,7 +2585,7 @@ func runSubprocessWithEnv(ctx context.Context, bin string, args []string, cwd st
 			errMsg:     truncateErr(err.Error()),
 		}
 	}
-	pid := cmd.Process.Pid
+	defer tree.Close()
 
 	var stdoutBuf, stderrBuf bytes.Buffer
 	outDone := make(chan struct{})
@@ -2596,8 +2598,8 @@ func runSubprocessWithEnv(ctx context.Context, bin string, args []string, cwd st
 
 	waitErr := cmd.Wait()
 	exited := time.Now()
-	// Always tear down any surviving child processes in the process group.
-	proc.KillGroup(pid)
+	// Always tear down any surviving child processes.
+	tree.Kill()
 
 	wallS := round1(time.Since(started).Seconds())
 	res := subprocessResult{

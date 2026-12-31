@@ -520,7 +520,9 @@ func TestScriptRunnerPolicyReadsWhatRuns(t *testing.T) {
 func TestScriptRunnerStopsEverythingTheScriptStarted(t *testing.T) {
 	root := t.TempDir()
 	late := filepath.Join(root, "late")
-	step := workflow.Step{ID: "s", Kind: "run_command", Effect: "read", Root: root, Argv: []string{"sh", "-c", "sleep 3; touch " + late}}
+	// Slashes and quotes, or sh would take a Windows path apart and the file
+	// looked for below could never appear.
+	step := workflow.Step{ID: "s", Kind: "run_command", Effect: "read", Root: root, Argv: []string{"sh", "-c", "sleep 3; touch '" + filepath.ToSlash(late) + "'"}}
 	start := time.Now()
 	_, err := commandRunner(root, "sh").Execute(context.Background(), step, PrivacyPolicy{})
 	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 2500*time.Millisecond {
@@ -529,6 +531,32 @@ func TestScriptRunnerStopsEverythingTheScriptStarted(t *testing.T) {
 	time.Sleep(time.Until(start.Add(3500 * time.Millisecond)))
 	if _, err := os.Stat(late); err == nil {
 		t.Fatal("the script went on after its limit")
+	}
+}
+
+func TestScriptRunnerEndsWhatTheScriptLeftBehind(t *testing.T) {
+	root := t.TempDir()
+	late := filepath.Join(root, "late")
+	step := workflow.Step{ID: "s", Kind: "run_command", Effect: "read", Root: root,
+		Argv: []string{"sh", "-c", "(sleep 2; touch '" + filepath.ToSlash(late) + "') </dev/null >/dev/null 2>&1 & echo started"}}
+	runner := commandRunner(root, "sh")
+	runner.Policy.TimeoutSeconds = 30 // the end of the script is what counts here, however slowly sh starts
+	if rec, err := runner.Execute(context.Background(), step, PrivacyPolicy{}); err != nil || rec.Stdout != "started\n" {
+		t.Fatalf("Execute = %+v, %v", rec, err)
+	}
+	time.Sleep(2500 * time.Millisecond)
+	if _, err := os.Stat(late); err == nil {
+		t.Fatal("what the script started went on after it")
+	}
+}
+
+func TestAWholeFileSystemIsNoRoot(t *testing.T) {
+	root := t.TempDir()
+	if whole := filepath.VolumeName(root) + string(filepath.Separator); rootAllowed(root, []string{whole}) {
+		t.Fatalf("%q as an allowed root allowed %q", whole, root)
+	}
+	if !rootAllowed(root, []string{filepath.Dir(root)}) {
+		t.Fatalf("%q does not allow %q", filepath.Dir(root), root)
 	}
 }
 

@@ -17,6 +17,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/secretredact"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/internal/proctree"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
 
@@ -482,7 +483,8 @@ func rootAllowed(root string, allowedRoots []string) bool {
 	}
 	for _, allowed := range allowedRoots {
 		cleanAllowed := filepath.Clean(allowed)
-		if !filepath.IsAbs(cleanAllowed) || cleanAllowed == string(filepath.Separator) {
+		// A whole file system or drive is no root.
+		if !filepath.IsAbs(cleanAllowed) || cleanAllowed == filepath.Dir(cleanAllowed) {
 			continue
 		}
 		if resolved, err := filepath.EvalSymlinks(cleanAllowed); err == nil {
@@ -578,8 +580,8 @@ type hostProcessOutput struct {
 	err                  error
 }
 
-// runHostProcess runs argv to its end, or kills it and everything it started
-// when ctx ends.
+// runHostProcess runs argv to its end or to the end of ctx. What it started ends
+// with it.
 func runHostProcess(ctx context.Context, dir string, env []string, maxBytes int, argv []string) hostProcessOutput {
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = dir
@@ -588,7 +590,7 @@ func runHostProcess(ctx context.Context, dir string, env []string, maxBytes int,
 	proc.ConfigureGroup(cmd)
 	stdout, stderr := &proc.CappedBuffer{Limit: maxBytes}, &proc.CappedBuffer{Limit: maxBytes}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
-	err := cmd.Run()
+	err := proctree.Run(cmd)
 	if ctx.Err() != nil {
 		err = fmt.Errorf("script stopped: %w", ctx.Err())
 	}

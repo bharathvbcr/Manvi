@@ -400,6 +400,15 @@ func prVerifyAllowlistedEnv() []string {
 		"PYTHONDONTWRITEBYTECODE": {}, "PYTHONPATH": {}, "VIRTUAL_ENV": {}, "PYTHONNOUSERSITE": {}, "PYTHONUNBUFFERED": {},
 		"SWIFT_BUILD_PATH": {}, "SWIFTPM_CACHE_PATH": {}, "SWIFTPM_CONFIG_PATH": {},
 	}
+	// Without these, programs on Windows find neither the system nor, in rustc's
+	// case, the installed linker. Elsewhere they are not set.
+	for _, name := range []string{
+		"SystemRoot", "SystemDrive", "windir", "COMSPEC", "PATHEXT", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
+		"ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
+		"USERPROFILE", "APPDATA", "LOCALAPPDATA",
+	} {
+		allowed[childenv.Key(name)] = struct{}{}
+	}
 	base := childenv.Inherit()
 	env := make([]string, 0, len(allowed)+1)
 	hasNoBytecode := false
@@ -408,10 +417,10 @@ func prVerifyAllowlistedEnv() []string {
 		if !ok {
 			continue
 		}
-		if _, keep := allowed[k]; !keep {
+		if _, keep := allowed[childenv.Key(k)]; !keep { // Windows spells PATH "Path"
 			continue
 		}
-		if k == "PYTHONDONTWRITEBYTECODE" {
+		if childenv.Key(k) == "PYTHONDONTWRITEBYTECODE" {
 			if strings.TrimSpace(v) == "" {
 				continue
 			}

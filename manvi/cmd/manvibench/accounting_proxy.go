@@ -238,7 +238,8 @@ func (p *accountingProxy) CutOffRequests(exited time.Time) int {
 		n := len(p.open)
 		cut := n
 		for _, at := range p.abandoned {
-			if at.After(exited) {
+			// A clock too coarse to tell the two apart must not hide the request.
+			if !at.Before(exited) {
 				cut++
 			}
 		}

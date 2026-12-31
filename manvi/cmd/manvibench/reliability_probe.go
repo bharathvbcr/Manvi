@@ -13,6 +13,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/internal/proctree"
 	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
@@ -95,11 +96,13 @@ func verifyReliabilityProbeRepo(ctx context.Context, benchRoot, dir, privateTmpD
 	cmd.ExtraFiles = extraFiles
 	cmd.WaitDelay = driverWaitDelay
 	proc.ConfigureGroup(cmd)
-	if err := cmd.Start(); err != nil {
+	tree, err := proctree.Start(cmd)
+	if err != nil {
 		return false, fmt.Errorf("start probe check: %w", err)
 	}
+	defer tree.Close()
 	waitErr := cmd.Wait()
-	proc.KillGroup(cmd.Process.Pid)
+	tree.Kill()
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}

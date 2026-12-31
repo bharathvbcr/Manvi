@@ -16,6 +16,8 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+
+	"github.com/bharathvbcr/Manvi/manvi/internal/winpath"
 )
 
 const SchemaVersion = 1
@@ -1357,12 +1359,28 @@ func validateScriptRoot(root string) error {
 	if strings.ContainsRune(root, 0) {
 		return errors.New("root contains NUL byte")
 	}
-	if !strings.HasPrefix(root, "/") {
+	// Absolute on some host: a workflow may be checked on one and run on another,
+	// and the runner refuses a root that is not absolute where it runs.
+	rest, windows := root, len(root) > 1 && strings.ContainsRune(`/\`, rune(root[1])) // a share, on Windows
+	if _, tail, drive := winpath.SplitDrivePrefix(root); drive && !winpath.IsDriveRelative(root) {
+		rest, windows = tail, true
+	} else if !strings.HasPrefix(root, "/") {
 		return errors.New("root must be an absolute path")
 	}
-	for _, seg := range strings.Split(root, "/") {
+	separators := "/"
+	if windows {
+		separators = `/\`
+	}
+	for seg := range strings.FieldsFuncSeq(rest, func(r rune) bool { return strings.ContainsRune(separators, r) }) {
 		if seg == ".." {
 			return errors.New("root must not contain parent directory traversal")
+		}
+		// Windows drops the dots and spaces that end a path, so the directory
+		// entered is not the one the runner compares with allowed_roots.
+		if windows {
+			if err := winpath.ValidateComponent(seg); err != nil {
+				return fmt.Errorf("root names another directory than it reads as: %w", err)
+			}
 		}
 	}
 	return nil

@@ -415,6 +415,7 @@ Manvi/
 │   │   ├── hygiene/           # Input/path hygiene helpers
 │   │   ├── ipfilter/          # IP/loopback filtering
 │   │   ├── prreview/          # Pull request review helpers
+│   │   ├── proctree/          # Child processes that end with everything they started
 │   │   ├── ptytest/           # Shared PTY test fixtures
 │   │   ├── rootedpath/        # OS-rooted workspace path handles
 │   │   ├── schemaval/         # JSON Schema validation
