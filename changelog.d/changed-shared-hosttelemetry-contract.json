@@ -1,0 +1,5 @@
+{
+  "kind": "changed",
+  "consumers": ["serve"],
+  "summary": "Forge status, Mac lease sizing and workload identity now come from the shared `hosttelemetry` module, so Manvi and forge-sched apply the same rules. Readers accept unknown added fields in version 1 state files, Forge is refused while it is paused or draining, waiting CI leases count towards its queue limit, and its clock may run up to 5 seconds ahead."
+}
