@@ -2251,6 +2251,14 @@ func findCodeGraphArtifact(root string) (string, os.FileInfo) {
 	return "", nil
 }
 
+// CheckCommand evaluates one command through the policy.check.command gate.
+// In-process hosts (such as Jarvis) call this method so host-plane script
+// execution shares the exact Bash AST, redirect, secret-gate, and host-argv
+// rules exposed on the NDJSON serve wire.
+func (s *Server) CheckCommand(p CommandCheckParams) (policy.Decision, *Error) {
+	return s.checkCommand(p)
+}
+
 // checkCommand evaluates one command: by the ordinary rules, and then, for a
 // command the host built itself that they refuse only for its form, by the
 // table of host commands.

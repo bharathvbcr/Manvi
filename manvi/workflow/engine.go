@@ -42,6 +42,8 @@ const (
 	FailureDeadline            FailureCode = "deadline_exceeded"
 	FailureHumanDenied         FailureCode = "human_denied"
 	FailureHumanTakeover       FailureCode = "human_takeover"
+	FailurePolicyDenied        FailureCode = "policy_denied"
+	FailureScriptFailed        FailureCode = "script_failed"
 )
 
 type ResultKind string
@@ -197,7 +199,7 @@ func knownFailure(code string) FailureCode {
 	switch c := FailureCode(code); c {
 	case FailureExternalInteraction, FailureWindowChanged, FailureStateChanged, FailureAmbiguousTarget,
 		FailureIncompleteObserve, FailureNotActionable, FailureCheckpoint, FailureActionLimit,
-		FailureDeadline, FailureHumanDenied, FailureHumanTakeover:
+		FailureDeadline, FailureHumanDenied, FailureHumanTakeover, FailurePolicyDenied, FailureScriptFailed:
 		return c
 	}
 	return ""
@@ -424,7 +426,15 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		if step.Target != "" {
 			sel = p.spec.Targets[step.Target].Clone()
 		}
-		return Command{Kind: kind, Refocus: kind == "observe" && s.ActionAttempt > 0, ActionID: s.ActionID(p), Step: step, Selector: sel, ObservationID: s.Observation.ID, TargetID: s.Observation.TargetID, Epoch: s.Epoch}
+		return Command{Kind: kind, Refocus: kind == "observe" && s.ActionAttempt > 0, ActionID: s.ActionID(p), Step: step.Clone(), Selector: sel, ObservationID: s.Observation.ID, TargetID: s.Observation.TargetID, Epoch: s.Epoch}
+	}
+	if !observedStep(step) {
+		switch event.Kind {
+		case "observed", "observe_failed", "reuse_declined", "external_interaction", "approval_changed":
+			// Accepting one would let a screen decide a step that has none, and
+			// carry a script past its check.
+			return previous, nil, fmt.Errorf("event %q does not apply to a %s step", event.Kind, step.Kind)
+		}
 	}
 	switch event.Kind {
 	case "start":
@@ -456,6 +466,12 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		s.Attempts = 0
 		s.ApprovalAttempts = 0
 		s.settle("", "")
+		if !observedStep(step) {
+			// There is no screen to look at again: such a step starts over at
+			// its own first gate, so an approval given before the pause is
+			// asked for again.
+			return enterStep(p, s, step, "")
+		}
 		return s, []Command{command(kind)}, nil
 	case "observe_failed":
 		if (s.Phase != Observing && s.Phase != PostAction) || event.ActionID != s.ActionID(p) {
@@ -576,7 +592,59 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		}
 		s.DispatchSeq++
 		s.Phase = Acting
+		if step.IsScript() {
+			return s, []Command{command("run_script")}, nil
+		}
 		return s, []Command{command("act")}, nil
+	case "script_checked":
+		if !step.IsScript() || s.Phase != Observing || event.ActionID != s.ActionID(p) || event.Observation.ID == "" {
+			return previous, nil, errors.New("script check does not match pending script step")
+		}
+		if event.Delivery != "allow" && event.Delivery != "needs_approval" {
+			return previous, nil, fmt.Errorf("unsupported script check disposition %q", event.Delivery)
+		}
+		s.Observation = event.Observation
+		// The host's gate can ask for an approval a read would not need. It
+		// cannot waive the one a change always needs.
+		if event.Delivery == "needs_approval" || step.Effect != "read" {
+			s.Phase = AwaitingApproval
+			s.settle("", event.Reason)
+			return s, []Command{command("request_approval")}, nil
+		}
+		s.DispatchSeq++
+		s.Phase = Acting
+		return s, []Command{command("run_script")}, nil
+	case "script_denied":
+		if !step.IsScript() || (s.Phase != Observing && s.Phase != Acting) || event.ActionID != s.ActionID(p) {
+			return previous, nil, errors.New("script denial does not match pending script step")
+		}
+		cause := knownFailure(event.FailureCode)
+		if cause == "" {
+			cause = FailurePolicyDenied
+		}
+		reason := event.Reason
+		if reason == "" {
+			reason = "script denied by policy"
+		}
+		return fail(s, cause, reason)
+	case "script_completed":
+		if !step.IsScript() || s.Phase != Acting || event.ActionID != s.ActionID(p) {
+			return previous, nil, errors.New("script completion does not match in-flight script step")
+		}
+		return completeOffDesktop(p, s, step, event.Observation.Value, FailureScriptFailed)
+	case "script_failed":
+		if !step.IsScript() || s.Phase != Acting || event.ActionID != s.ActionID(p) {
+			return previous, nil, errors.New("script failure does not match in-flight script step")
+		}
+		cause := knownFailure(event.FailureCode)
+		if cause == "" {
+			cause = FailureScriptFailed
+		}
+		reason := event.Reason
+		if reason == "" {
+			reason = "script execution failed"
+		}
+		return failOffDesktop(s, step, event.Delivery == "not_sent", cause, reason)
 	case "deny":
 		if s.Phase != AwaitingApproval || event.ActionID != s.ActionID(p) {
 			return previous, nil, errors.New("denial does not match pending action")
@@ -588,21 +656,17 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		if s.Phase != Acting || event.ActionID != s.ActionID(p) {
 			return previous, nil, errors.New("receipt does not match in-flight action")
 		}
-		if IsOffDesktopStepKind(step.Kind) {
+		if !observedStep(step) {
 			switch event.Delivery {
 			case "sent":
-				if step.Output != "" {
-					if event.Observation.Value.Type != step.OutputType || event.Observation.Value.Validate() != nil {
-						return fail(s, FailureCheckpoint, "off-desktop output has wrong type")
-					}
-					if step.OutputType == "money" && event.Observation.Value.Currency != step.Currency {
-						return fail(s, FailureCheckpoint, "off-desktop currency differs")
-					}
-					s.Outputs[step.Output] = event.Observation.Value
+				if step.IsScript() {
+					return previous, nil, errors.New("a script step completes with script_completed")
 				}
-				return advance(p, s, step.Next, "")
+				return completeOffDesktop(p, s, step, event.Observation.Value, FailureCheckpoint)
 			case "not_sent":
-				return fail(s, knownFailure(event.FailureCode), "off-desktop step not dispatched: "+event.Reason)
+				return failOffDesktop(s, step, true, knownFailure(event.FailureCode), "off-desktop step not dispatched: "+event.Reason)
+			case "failed":
+				return failOffDesktop(s, step, false, knownFailure(event.FailureCode), "off-desktop step failed: "+event.Reason)
 			case "unknown":
 				s.Phase = Unknown
 				s.settle("", event.Reason)
@@ -728,6 +792,43 @@ func fail(s State, cause FailureCode, reason string) (State, []Command, error) {
 	s.Phase = Failed
 	s.settle(cause, reason)
 	return s, nil, nil
+}
+
+// observedStep reports whether step is decided on what is on the screen.
+func observedStep(step Step) bool {
+	return !IsOffDesktopStepKind(step.Kind) && !step.IsScript()
+}
+
+// completeOffDesktop takes the result of an http_request, exec_script or script
+// step that ran, and moves on.
+func completeOffDesktop(p *Program, s State, step Step, value Value, cause FailureCode) (State, []Command, error) {
+	if step.Output != "" {
+		typ := outputType(step)
+		if step.IsScript() && value.Type == "" {
+			value = Value{Type: typ}
+		}
+		if value.Type != typ || value.Validate() != nil {
+			return failOffDesktop(s, step, false, cause, "step output is not a valid "+typ+" value")
+		}
+		if typ == "money" && value.Currency != step.Currency {
+			return failOffDesktop(s, step, false, cause, "step output currency differs")
+		}
+		s.Outputs[step.Output] = value
+	}
+	return advance(p, s, step.Next, "")
+}
+
+// failOffDesktop ends a run whose off-desktop or script step did not succeed.
+// Failed tells a caller that nothing happened and another way may be tried. A
+// change that was dispatched may have happened whatever it answered, so it ends
+// as an unknown outcome, which a person has to reconcile.
+func failOffDesktop(s State, step Step, notDispatched bool, cause FailureCode, reason string) (State, []Command, error) {
+	if step.Effect != "read" && !notDispatched {
+		s.Phase = Unknown
+		s.settle(cause, reason)
+		return s, nil, nil
+	}
+	return fail(s, cause, reason)
 }
 
 func consultRecovery(p *Program, s State, step Step, obs Observation, inputs map[string]Value) (State, []Command, bool, error) {
@@ -936,18 +1037,22 @@ func enterStep(p *Program, s State, step Step, observed string) (State, []Comman
 	if step.Kind == "conclude" {
 		return finishConclude(p, s, step)
 	}
+	if step.IsScript() {
+		s.Phase = Observing
+		return s, []Command{{Kind: "check_script", ActionID: s.ActionID(p), Step: step.Clone(), Epoch: s.Epoch}}, nil
+	}
 	if IsOffDesktopStepKind(step.Kind) {
-		if step.Effect == "change" {
+		if step.Effect != "read" {
 			s.Phase = AwaitingApproval
 			s.Observation = Observation{ID: s.ActionID(p) + ":preflight", Complete: true}
-			return s, []Command{{Kind: "request_approval", ActionID: s.ActionID(p), Step: step, ObservationID: s.Observation.ID, Epoch: s.Epoch}}, nil
+			return s, []Command{{Kind: "request_approval", ActionID: s.ActionID(p), Step: step.Clone(), ObservationID: s.Observation.ID, Epoch: s.Epoch}}, nil
 		}
 		s.DispatchSeq++
 		s.Phase = Acting
-		return s, []Command{{Kind: "act", ActionID: s.ActionID(p), Step: step, Epoch: s.Epoch}}, nil
+		return s, []Command{{Kind: "act", ActionID: s.ActionID(p), Step: step.Clone(), Epoch: s.Epoch}}, nil
 	}
 	s.Phase = Observing
-	cmd := Command{Kind: "observe", ActionID: s.ActionID(p), Step: step, Selector: p.spec.Targets[step.Target].Clone(), Epoch: s.Epoch}
+	cmd := Command{Kind: "observe", ActionID: s.ActionID(p), Step: step.Clone(), Selector: p.spec.Targets[step.Target].Clone(), Epoch: s.Epoch}
 	if observed != "" && reusable(p, step) {
 		cmd.Kind, cmd.ObservationID = "resolve", observed
 		s.Reuse = observed

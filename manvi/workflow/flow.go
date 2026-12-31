@@ -12,11 +12,25 @@ func validateFlow(p *Program, params map[string]Parameter) error {
 	return validateStepFlow(p.spec.Steps, p.positions, params, p.spec.Outputs, p.spec.Outcomes)
 }
 
+// definesOutput reports whether s produces the output it names.
+func definesOutput(s Step) bool {
+	return s.Kind == "extract" || (s.Output != "" && (IsOffDesktopStepKind(s.Kind) || s.IsScript()))
+}
+
+// outputType is the type of the output s defines. A script step may leave it
+// out, because its standard output is always a string.
+func outputType(s Step) string {
+	if s.IsScript() {
+		return "string"
+	}
+	return s.OutputType
+}
+
 func validateStepFlow(steps []Step, positions map[string]int, params map[string]Parameter, capOutputs []OutputDecl, capOutcomes []OutcomeDef) error {
 	predecessors := make([][]int, len(steps))
 	outputs := map[string]bool{}
 	for i, s := range steps {
-		if s.Kind == "extract" || (IsOffDesktopStepKind(s.Kind) && s.Output != "") {
+		if definesOutput(s) {
 			if outputs[s.Output] {
 				return fmt.Errorf("output %q has more than one definition", s.Output)
 			}
@@ -119,8 +133,8 @@ func validateStepFlow(steps []Step, positions map[string]int, params map[string]
 				}
 			}
 		}
-		if s.Kind == "extract" || (IsOffDesktopStepKind(s.Kind) && s.Output != "") {
-			available[s.Output] = s.OutputType
+		if definesOutput(s) {
+			available[s.Output] = outputType(s)
 		}
 		definitions[i] = available
 	}
