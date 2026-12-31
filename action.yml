@@ -52,7 +52,7 @@ inputs:
     required: false
     default: ""
   review-provider:
-    description: "Model provider for reviewer personas: bedrock, anthropic, or local (a loopback server this job starts; needs no consent). Empty keeps MANVI_PR_REVIEW_PROVIDER, or bedrock (never read from untrusted PR tree)"
+    description: "Model provider for reviewer personas: bedrock, anthropic, or local (a loopback server this job starts; needs no consent). Empty keeps MANVI_PR_REVIEW_PROVIDER, else MANVI_LLM_PROVIDER_DEFAULT, else bedrock (never read from untrusted PR tree)"
     required: false
     default: ""
   fail-on:
@@ -348,6 +348,9 @@ runs:
           LAPPI_MODE="enforce"
           # Read as manvi reads it: any case, spaces ignored.
           PROVIDER="$(printf '%s' "${MANVI_PR_REVIEW_PROVIDER:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+          if [ -z "$PROVIDER" ]; then
+            PROVIDER="$(printf '%s' "${MANVI_LLM_PROVIDER_DEFAULT:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+          fi
           if [ -z "$ALLOW_EGRESS${MANVI_PR_REVIEW_ALLOW_EGRESS:-}" ] && [ "$PROVIDER" != "local" ]; then
             LAPPI_MODE="local-only"
             echo "::notice::manvi review action: no egress consent and no local provider, so no hosted model reads this change; the review is deterministic checks only unless a local Lappi server answers"

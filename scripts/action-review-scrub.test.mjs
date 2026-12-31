@@ -167,6 +167,7 @@ exit 0
       // The runner's own settings must not decide what a test sees.
       MANVI_PR_REVIEW_ALLOW_EGRESS: "",
       MANVI_PR_REVIEW_PROVIDER: "",
+      MANVI_LLM_PROVIDER_DEFAULT: "",
       ...envOverrides,
     };
 
@@ -362,6 +363,8 @@ test("action.yml runs without a model when nothing consents to one, and an expli
     { name: "consent in the environment", env: { LAPPI_MODE_IN: "", MANVI_PR_REVIEW_ALLOW_EGRESS: "aws_bedrock" }, mode: "enforce" },
     { name: "local provider input", env: { LAPPI_MODE_IN: "", REVIEW_PROVIDER_IN: "local" }, mode: "enforce" },
     { name: "local provider in the environment", env: { LAPPI_MODE_IN: "", MANVI_PR_REVIEW_PROVIDER: " Local " }, mode: "enforce" },
+    { name: "local default provider", env: { LAPPI_MODE_IN: "", MANVI_LLM_PROVIDER_DEFAULT: "local" }, mode: "enforce" },
+    { name: "a hosted review provider over a local default", env: { LAPPI_MODE_IN: "", MANVI_PR_REVIEW_PROVIDER: "bedrock", MANVI_LLM_PROVIDER_DEFAULT: "local" }, mode: "local-only", notice: true },
     { name: "a hosted provider is not consent", env: { LAPPI_MODE_IN: "", REVIEW_PROVIDER_IN: "bedrock" }, mode: "local-only", notice: true },
     { name: "explicit enforce", env: { LAPPI_MODE_IN: "enforce" }, mode: "enforce" },
     { name: "explicit off", env: { LAPPI_MODE_IN: "off" }, mode: "off" },

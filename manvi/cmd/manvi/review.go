@@ -508,6 +508,7 @@ func buildCLIReviewModule(ctx context.Context, reg *flags.Registry, storeDB stri
 	}
 	requireRedactBinary, allowBuiltinRedaction := prReviewRedactionConfig(
 		os.Getenv("MANVI_PR_REVIEW_PROVIDER"),
+		os.Getenv("MANVI_LLM_PROVIDER_DEFAULT"),
 		os.Getenv("MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION"),
 	)
 	if allowBuiltinRedaction && notes != nil {

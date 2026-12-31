@@ -1,0 +1,9 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Pull request review uses `MANVI_LLM_PROVIDER_DEFAULT` when `MANVI_PR_REVIEW_PROVIDER` is blank, and Amazon Bedrock only when both are. `manvi review`, `manvi serve` and the GitHub action agree on it, including whether `dcredact` is required. Only `bedrock`, `anthropic` and `local` are accepted from either variable, and a hosted provider still needs egress consent. Set `MANVI_PR_REVIEW_PROVIDER=bedrock` to keep Bedrock.",
+  "pr": 1002
+}

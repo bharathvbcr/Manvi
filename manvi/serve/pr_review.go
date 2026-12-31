@@ -1848,9 +1848,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		attestation.ReviewKind = reviewKind
 	}
 	chain.attest(&attestation, chainComplete)
-	if err := dcScrubber.ScrubStructured(ctx, &attestation, dcredact.StructuredOptions{
-		ExtraAllowFields: []string{"lappi_first_pass_sha256"},
-	}); err != nil {
+	if err := dcScrubber.ScrubStructured(ctx, &attestation, prAttestationScrubOptions()); err != nil {
 		return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("scrub PR review attestation: %v", err)}
 	}
 	if err := signPRReviewAttestation(&attestation, keyID, privKey); err != nil {
@@ -1998,9 +1996,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		FindingVerification: findingCheck,
 		ReviewChain:         chain.result(),
 	}
-	if err := dcScrubber.ScrubStructured(ctx, &res, dcredact.StructuredOptions{
-		ExtraAllowFields: []string{"lappi_first_pass_sha256"},
-	}); err != nil {
+	if err := dcScrubber.ScrubStructured(ctx, &res, prAttestationScrubOptions()); err != nil {
 		return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("scrub PR review result: %v", err)}
 	}
 	return res, nil

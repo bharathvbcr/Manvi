@@ -1812,6 +1812,67 @@ func TestPRReviewAutoFixMultipleFindings(t *testing.T) {
 	}
 }
 
+func TestPRReviewAutoFixPassesOverAFindingItCannotRead(t *testing.T) {
+	repoDir, baseSHA, _, head2SHA := makeTestGitRepo(t)
+	// a.go is not text in the checkout, so the first finding cannot be patched.
+	if err := os.WriteFile(filepath.Join(repoDir, "a.go"), []byte("package main\n\x00\nfunc A()\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checker := &fakeAutoFixChecker{verdict: devcouncil.VerdictPassed}
+	var seenAutoFixPrompt string
+	srv, _ := startFakeBedrock(t, func(idx int, call recordedBedrockCall) string {
+		if idx == 0 {
+			return `{"summary":"Found two bugs","findings":[` +
+				`{"id":"f1","severity":"major","category":"correctness","confidence":"high","path":"a.go","line":3,"quote":"func A() int { return 10 }","summary":"Fix A","suggested_patch":"func A() int { return 42 }"},` +
+				`{"id":"f2","severity":"major","category":"correctness","confidence":"high","path":"b.go","line":3,"quote":"func B() int { return 20 }","summary":"Fix B","suggested_patch":"func B() int { return 24 }"}]}`
+		}
+		if idx == 1 {
+			return `{"summary":"Clean","findings":[]}`
+		}
+		if len(call.Messages) > 0 && len(call.Messages[0].Content) > 0 {
+			seenAutoFixPrompt = call.Messages[0].Content[0].Text
+		}
+		return "" +
+			"--- a/b.go\n" +
+			"+++ b/b.go\n" +
+			"@@ -1,3 +1,3 @@\n" +
+			" package main\n" +
+			" \n" +
+			"-func B() int { return 20 }\n" +
+			"+func B() int { return 24 }\n"
+	})
+	mod := &PRReviewModule{
+		Deps: PRReviewDeps{
+			NewBedrock:            func() llm.Provider { return fakeBedrockProvider(srv) },
+			AllowBuiltinRedaction: true,
+			NewVerifier:           func(_, _, _ string) (devcouncil.PathChecker, error) { return checker, nil },
+			Devmap:                func(context.Context, string) DevmapClient { return &fakeDevmap{} },
+		},
+	}
+	paramsRaw, _ := json.Marshal(PRReviewParams{
+		CheckoutPath:   repoDir,
+		BaseSHA:        baseSHA,
+		HeadSHA:        head2SHA,
+		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
+		AutoFix:        &PRReviewAutoFixConfig{Enabled: true, IsFork: false, MaxFiles: 3},
+	})
+	resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "af-unreadable", Op: OpWorkReviewPR, Params: paramsRaw})
+	if !resps[0].OK {
+		t.Fatalf("work.review.pr multi-finding auto-fix failed: %+v", resps[0].Error)
+	}
+	var res PRReviewResult
+	if err := json.Unmarshal(resps[0].Result, &res); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(seenAutoFixPrompt, "Fix B") || strings.Contains(seenAutoFixPrompt, "Fix A") {
+		t.Fatalf("the prompt should carry the readable finding alone:\n%s", seenAutoFixPrompt)
+	}
+	if res.AutoFix == nil || !res.AutoFix.Verified || !slices.Equal(res.AutoFix.FilesChanged, []string{"b.go"}) {
+		t.Fatalf("auto-fix = %+v, want b.go fixed", res.AutoFix)
+	}
+}
+
 func TestPRReviewStructuredWalkthroughAndScrubbing(t *testing.T) {
 	root, base, _, head2 := makeTestGitRepo(t)
 	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"

@@ -1082,6 +1082,7 @@ func TestBuildCLIReviewModuleRedactionConfig(t *testing.T) {
 	cases := []struct {
 		name         string
 		provider     string
+		fallback     string
 		allowBuiltin string
 		nilNotes     bool
 		wantRequire  bool
@@ -1119,6 +1120,22 @@ func TestBuildCLIReviewModuleRedactionConfig(t *testing.T) {
 			wantAllow:   false,
 		},
 		{
+			name:        "blank_provider_falls_back_to_local",
+			fallback:    "local",
+			wantRequire: false,
+		},
+		{
+			name:        "blank_provider_falls_back_to_anthropic",
+			fallback:    "anthropic",
+			wantRequire: true,
+		},
+		{
+			name:        "hosted_provider_wins_over_a_local_fallback",
+			provider:    "bedrock",
+			fallback:    "local",
+			wantRequire: true,
+		},
+		{
 			name:         "explicit_opt_in_relaxes_and_warns",
 			provider:     "bedrock",
 			allowBuiltin: "1",
@@ -1147,6 +1164,7 @@ func TestBuildCLIReviewModuleRedactionConfig(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("MANVI_PR_REVIEW_PROVIDER", tc.provider)
+			t.Setenv("MANVI_LLM_PROVIDER_DEFAULT", tc.fallback)
 			t.Setenv("MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION", tc.allowBuiltin)
 			reg := newTestRegistry(t)
 

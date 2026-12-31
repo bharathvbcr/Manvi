@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/lappi"
+
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 )
@@ -439,5 +441,35 @@ func TestPRReviewEgressScrubsAttestationInputsBeforeSigning(t *testing.T) {
 	attUnanchoredJSON, _ := json.Marshal(res.Attestation.UnanchoredFindings)
 	if string(resUnanchoredJSON) != string(attUnanchoredJSON) {
 		t.Fatalf("UnanchoredFindings mismatch between result and attestation:\nres=%s\natt=%s", resUnanchoredJSON, attUnanchoredJSON)
+	}
+}
+
+// The digests and signatures an attestation binds are text a scrubber may take
+// for a credential. Every one of them must come through as it was.
+func TestAttestationScrubKeepsItsBindings(t *testing.T) {
+	const marked = "QUtJQUlPU0ZPRE5ON0VYQU1QTEU"
+	scrubber := &dcredact.Scrubber{Client: dcredact.New(makeFakeDCRedactForServe(t, marked, 0)), RequireBinary: true}
+	att := PRReviewAttestation{
+		RecordSignature:      marked,
+		PRGateSHA256:         marked,
+		LearningsSHA256:      marked,
+		LappiFirstPassSHA256: marked,
+		PriorRecordSignature: marked,
+		UnanchoredFindings:   []string{"leaked " + marked},
+	}
+	if err := scrubber.ScrubStructured(t.Context(), &att, prAttestationScrubOptions()); err != nil {
+		t.Fatal(err)
+	}
+	for name, got := range map[string]string{
+		"record_signature": att.RecordSignature, "pr_gate_sha256": att.PRGateSHA256,
+		"learnings_sha256": att.LearningsSHA256, "lappi_first_pass_sha256": att.LappiFirstPassSHA256,
+		"prior_record_signature": att.PriorRecordSignature,
+	} {
+		if got != marked {
+			t.Errorf("%s was rewritten to %q", name, got)
+		}
+	}
+	if strings.Contains(att.UnanchoredFindings[0], marked) {
+		t.Errorf("prose was not scrubbed: %q", att.UnanchoredFindings)
 	}
 }
