@@ -74,7 +74,7 @@ func TestNoReviewStoreAroundASlowLookup(t *testing.T) {
 	t.Setenv("MANVI_STORE_BINARY", "")
 	reg := newTestRegistry(t)
 	db := filepath.Join(t.TempDir(), "review.sqlite")
-	_, cleanup, err := buildCLIReviewModule(hostprogram.WithLookupLimit(t.Context(), 0), reg, db, false)
+	_, cleanup, err := buildCLIReviewModule(hostprogram.WithLookupLimit(t.Context(), 0), reg, db, false, nil)
 	if err == nil {
 		cleanup()
 	}
@@ -82,7 +82,7 @@ func TestNoReviewStoreAroundASlowLookup(t *testing.T) {
 	if !errors.As(err, &slow) || err.Error() != "looking for dcstore took too long; try again" {
 		t.Errorf("err = %v", err)
 	}
-	_, cleanup, err = buildCLIReviewModule(t.Context(), reg, db, false)
+	_, cleanup, err = buildCLIReviewModule(t.Context(), reg, db, false, nil)
 	if err != nil {
 		t.Fatalf("second try: %v", err)
 	}

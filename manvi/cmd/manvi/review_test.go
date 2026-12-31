@@ -24,6 +24,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
+	hp "github.com/bharathvbcr/Manvi/manvi/internal/hostprogram/hostprogramtest"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/adaptertest"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
@@ -1069,6 +1070,202 @@ func TestReviewCommandRefreshDevMapIndex(t *testing.T) {
 		}
 		if res.Verdict == nil || res.Verdict.Recommendation != serve.PRVerdictNoConcerns {
 			t.Fatalf("Verdict = %+v, want %s", res.Verdict, serve.PRVerdictNoConcerns)
+		}
+	})
+}
+
+func TestBuildCLIReviewModuleRedactionConfig(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	t.Setenv("MANVI_REDACT_BINARY", "")
+
+	cases := []struct {
+		name         string
+		provider     string
+		allowBuiltin string
+		nilNotes     bool
+		wantRequire  bool
+		wantAllow    bool
+		wantWarning  bool
+	}{
+		{
+			name:        "default_provider_requires_dcredact",
+			provider:    "",
+			wantRequire: true,
+			wantAllow:   false,
+		},
+		{
+			name:        "bedrock_requires_dcredact",
+			provider:    "bedrock",
+			wantRequire: true,
+			wantAllow:   false,
+		},
+		{
+			name:        "anthropic_requires_dcredact",
+			provider:    "anthropic",
+			wantRequire: true,
+			wantAllow:   false,
+		},
+		{
+			name:        "invalid_provider_fails_closed",
+			provider:    "openai",
+			wantRequire: true,
+			wantAllow:   false,
+		},
+		{
+			name:        "local_provider_allows_without_dcredact",
+			provider:    "local",
+			wantRequire: false,
+			wantAllow:   false,
+		},
+		{
+			name:         "explicit_opt_in_relaxes_and_warns",
+			provider:     "bedrock",
+			allowBuiltin: "1",
+			wantRequire:  false,
+			wantAllow:    true,
+			wantWarning:  true,
+		},
+		{
+			name:         "explicit_opt_in_true_warns",
+			provider:     "anthropic",
+			allowBuiltin: "true",
+			wantRequire:  false,
+			wantAllow:    true,
+			wantWarning:  true,
+		},
+		{
+			name:         "explicit_opt_in_with_nil_notes_does_not_panic",
+			provider:     "bedrock",
+			allowBuiltin: "yes",
+			nilNotes:     true,
+			wantRequire:  false,
+			wantAllow:    true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("MANVI_PR_REVIEW_PROVIDER", tc.provider)
+			t.Setenv("MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION", tc.allowBuiltin)
+			reg := newTestRegistry(t)
+
+			var notesBuf bytes.Buffer
+			var notes io.Writer
+			if !tc.nilNotes {
+				notes = &notesBuf
+			}
+
+			mod, cleanup, err := buildCLIReviewModule(context.Background(), reg, "", false, notes)
+			if err != nil {
+				t.Fatalf("buildCLIReviewModule: %v", err)
+			}
+			defer cleanup()
+
+			if mod.Deps.RequireRedactBinary != tc.wantRequire || mod.Deps.AllowBuiltinRedaction != tc.wantAllow {
+				t.Fatalf("got (RequireRedactBinary=%v, AllowBuiltinRedaction=%v), want (%v, %v)",
+					mod.Deps.RequireRedactBinary, mod.Deps.AllowBuiltinRedaction, tc.wantRequire, tc.wantAllow)
+			}
+
+			gotNotes := notesBuf.String()
+			if tc.wantWarning {
+				if !strings.Contains(gotNotes, "WEAKENED") || !strings.Contains(gotNotes, "MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION") {
+					t.Fatalf("notes = %q, want WEAKENED warning naming MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION", gotNotes)
+				}
+			} else if gotNotes != "" {
+				t.Fatalf("notes = %q, want empty", gotNotes)
+			}
+		})
+	}
+}
+
+func TestBuildCLIReviewModuleFailsClosedWithoutDcredact(t *testing.T) {
+	repoDir, base, head := initReviewTestRepo(t)
+	resolvedRoot, err := filepath.EvalSymlinks(repoDir)
+	if err != nil {
+		resolvedRoot = repoDir
+	}
+
+	// Isolate PATH and HOME so dcredact cannot be discovered.
+	gitDir := hp.Installed(t, "git")
+	hp.SetPath(t, gitDir)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	t.Setenv("MANVI_REDACT_BINARY", "")
+
+	t.Run("non_local_provider_fails_closed_when_dcredact_missing", func(t *testing.T) {
+		t.Setenv("MANVI_PR_REVIEW_PROVIDER", "bedrock")
+		t.Setenv("MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION", "")
+		reg := newTestRegistry(t)
+
+		var notes bytes.Buffer
+		mod, cleanup, err := buildCLIReviewModule(context.Background(), reg, "", false, &notes)
+		if err != nil {
+			t.Fatalf("buildCLIReviewModule: %v", err)
+		}
+		defer cleanup()
+
+		_, rpcErr := mod.RunPRReview(context.Background(), serve.PRReviewParams{
+			CheckoutPath:      resolvedRoot,
+			BaseSHA:           base,
+			HeadSHA:           head,
+			DisableDevMap:     true,
+			DisableDevCouncil: true,
+			DisableLappi:      true,
+			BudgetEnvelope: serve.PRReviewBudgetEnvelope{
+				MaxSpendNanoUSD: defaultReviewMaxSpendNanoUSD,
+			},
+		})
+		if rpcErr == nil {
+			t.Fatal("RunPRReview succeeded without dcredact under non-local provider, want fail-closed error")
+		}
+		if !strings.Contains(rpcErr.Message, "dcredact") || !strings.Contains(rpcErr.Message, "configure egress redaction") {
+			t.Fatalf("rpcErr = [%s] %s, want egress redaction error naming dcredact", rpcErr.Code, rpcErr.Message)
+		}
+	})
+
+	t.Run("explicit_opt_in_logs_warning_and_bypasses_dcredact_requirement", func(t *testing.T) {
+		t.Setenv("MANVI_PR_REVIEW_PROVIDER", "bedrock")
+		t.Setenv("MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION", "1")
+		reg := newTestRegistry(t)
+
+		var notes bytes.Buffer
+		mod, cleanup, err := buildCLIReviewModule(context.Background(), reg, "", false, &notes)
+		if err != nil {
+			t.Fatalf("buildCLIReviewModule: %v", err)
+		}
+		defer cleanup()
+
+		if !strings.Contains(notes.String(), "WEAKENED") {
+			t.Fatalf("notes = %q, want WEAKENED warning on opt-in", notes.String())
+		}
+
+		// Override NewProvider to a fake non-local provider; without egress consent
+		// RunPRReview should get past initial scrubber setup and fail on egress_consent
+		// rather than on missing dcredact.
+		mod.Deps.NewProvider = func(context.Context) (llm.Provider, string, error) {
+			return &fakeReviewCLIProvider{reply: `{"summary":"ok","findings":[]}`}, "fake-model", nil
+		}
+		_, rpcErr := mod.RunPRReview(context.Background(), serve.PRReviewParams{
+			CheckoutPath:      resolvedRoot,
+			BaseSHA:           base,
+			HeadSHA:           head,
+			DisableDevMap:     true,
+			DisableDevCouncil: true,
+			DisableLappi:      true,
+			BudgetEnvelope: serve.PRReviewBudgetEnvelope{
+				MaxSpendNanoUSD: defaultReviewMaxSpendNanoUSD,
+			},
+		})
+		if rpcErr == nil {
+			t.Fatal("expected egress_consent error without consent")
+		}
+		if strings.Contains(rpcErr.Message, "dcredact") {
+			t.Fatalf("rpcErr = [%s] %s, should not fail on missing dcredact when opt-in is enabled", rpcErr.Code, rpcErr.Message)
+		}
+		if !strings.Contains(rpcErr.Message, "egress_consent") {
+			t.Fatalf("rpcErr = [%s] %s, want egress_consent error after bypassing dcredact check", rpcErr.Code, rpcErr.Message)
 		}
 	})
 }
