@@ -16,13 +16,6 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
-func taskRouterDevMapBin(req EpisodeRequest) string {
-	if !agents.TaskRouterEnabled() || !req.DevMapEnabled {
-		return ""
-	}
-	return req.DevMapBin
-}
-
 // taskRouterActive reports whether this run routes sub-agents by tier.
 func taskRouterActive() bool { return agents.TaskRouterEnabled() }
 
