@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -159,6 +160,33 @@ type Step struct {
 	Outcome    string    `json:"outcome,omitempty"`
 	Next       string    `json:"next,omitempty"`
 	Otherwise  string    `json:"otherwise,omitempty"`
+	Command    string    `json:"command,omitempty"`
+	Argv       []string  `json:"argv,omitempty"`
+	Script     string    `json:"script,omitempty"`
+	Language   string    `json:"language,omitempty"`
+	Origin     string    `json:"origin,omitempty"`
+	Root       string    `json:"root,omitempty"`
+	EnvKeys    []string  `json:"env_keys,omitempty"`
+	HostBuilt  bool      `json:"host_built,omitempty"`
+}
+
+// IsScript reports whether s is a host-plane script step kind.
+func (s Step) IsScript() bool {
+	return s.Kind == "run_command" || s.Kind == "run_applescript" || s.Kind == "run_browser_script"
+}
+
+// Clone returns a deep copy of Step so slice fields cannot alias caller state.
+func (s Step) Clone() Step {
+	if s.Modifiers != nil {
+		s.Modifiers = append([]string(nil), s.Modifiers...)
+	}
+	if s.Argv != nil {
+		s.Argv = append([]string(nil), s.Argv...)
+	}
+	if s.EnvKeys != nil {
+		s.EnvKeys = append([]string(nil), s.EnvKeys...)
+	}
+	return s
 }
 
 // IsValidModifierToken reports whether token is a canonical lowercase modifier token.
@@ -257,10 +285,7 @@ func (p *Program) Capability() Capability {
 	c.Parameters = append([]Parameter(nil), c.Parameters...)
 	c.Steps = make([]Step, len(p.spec.Steps))
 	for i, s := range p.spec.Steps {
-		if len(s.Modifiers) > 0 {
-			s.Modifiers = append([]string(nil), s.Modifiers...)
-		}
-		c.Steps[i] = s
+		c.Steps[i] = s.Clone()
 	}
 	c.Outputs = append([]OutputDecl(nil), c.Outputs...)
 	c.Outcomes = make([]OutcomeDef, len(c.Outcomes))
@@ -403,7 +428,17 @@ func Compile(raw []byte) (*Program, error) {
 	if !namePattern.MatchString(c.ID) || c.Revision == "" || c.Application == "" {
 		return nil, errors.New("capability requires valid id, revision and application")
 	}
-	if len(c.Steps) == 0 || len(c.Steps) > 128 || len(c.Targets) == 0 || len(c.Targets) > 128 {
+	if len(c.Steps) == 0 || len(c.Steps) > 128 || len(c.Targets) > 128 {
+		return nil, errors.New("capability requires 1..128 steps and targets")
+	}
+	hasScriptStep := false
+	for _, s := range c.Steps {
+		if s.IsScript() {
+			hasScriptStep = true
+			break
+		}
+	}
+	if len(c.Targets) == 0 && !hasScriptStep {
 		return nil, errors.New("capability requires 1..128 steps and targets")
 	}
 	if err := validateLimits(c.Limits); err != nil {
@@ -525,6 +560,12 @@ func Compile(raw []byte) (*Program, error) {
 			}
 			continue
 		}
+		if s.IsScript() {
+			if err := validateScriptStep(s, outputDecls); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if _, ok := c.Targets[s.Target]; !ok {
 			return nil, fmt.Errorf("step %s references missing target", s.ID)
 		}
@@ -603,6 +644,120 @@ func Compile(raw []byte) (*Program, error) {
 	h := sha256.Sum256(raw)
 	p.digest = hex.EncodeToString(h[:])
 	return p, nil
+}
+
+func validateScriptStep(s Step, outputDecls map[string]OutputDecl) error {
+	if s.Target != "" {
+		return fmt.Errorf("script step %s must not set a GUI target", s.ID)
+	}
+	if s.Effect != "read" && s.Effect != "change" {
+		return fmt.Errorf("script step %s needs explicit read or change effect", s.ID)
+	}
+	if err := validateScriptRoot(s.Root); err != nil {
+		return fmt.Errorf("script step %s: %w", s.ID, err)
+	}
+	if s.Outcome != "" {
+		return fmt.Errorf("step %s cannot set outcome unless conclude", s.ID)
+	}
+	if s.Input != (Ref{}) || s.Predicate != (Predicate{}) || s.Key != "" || len(s.Modifiers) > 0 {
+		return fmt.Errorf("script step %s cannot set input, predicate, key or modifiers", s.ID)
+	}
+	for _, k := range s.EnvKeys {
+		if strings.TrimSpace(k) == "" || strings.ContainsAny(k, "=\x00 \t\r\n") {
+			return fmt.Errorf("script step %s has invalid env key %q", s.ID, k)
+		}
+	}
+	switch s.Kind {
+	case "run_command":
+		if strings.TrimSpace(s.Command) == "" && len(s.Argv) == 0 {
+			return fmt.Errorf("run_command step %s requires command or argv", s.ID)
+		}
+		// Two spellings that differ would let a review read one command and the
+		// host run the other.
+		if s.Command != "" && len(s.Argv) > 0 && !slices.Equal(strings.Fields(s.Command), s.Argv) {
+			return fmt.Errorf("run_command step %s command and argv name different commands", s.ID)
+		}
+		for _, a := range s.Argv {
+			if strings.ContainsRune(a, 0) {
+				return fmt.Errorf("run_command step %s argv contains NUL byte", s.ID)
+			}
+		}
+		if s.Script != "" || s.Language != "" || s.Origin != "" {
+			return fmt.Errorf("run_command step %s cannot set script, language, or origin", s.ID)
+		}
+	case "run_applescript":
+		if strings.TrimSpace(s.Script) == "" {
+			return fmt.Errorf("run_applescript step %s requires script body", s.ID)
+		}
+		if s.Language != "" && s.Language != "applescript" && s.Language != "jxa" && s.Language != "javascript" {
+			return fmt.Errorf("run_applescript step %s has unsupported language %q", s.ID, s.Language)
+		}
+		if s.Command != "" || len(s.Argv) > 0 || s.Origin != "" {
+			return fmt.Errorf("run_applescript step %s cannot set command, argv, or origin", s.ID)
+		}
+	case "run_browser_script":
+		if strings.TrimSpace(s.Script) == "" {
+			return fmt.Errorf("run_browser_script step %s requires script body", s.ID)
+		}
+		if err := validateBrowserOrigin(s.Origin); err != nil {
+			return fmt.Errorf("run_browser_script step %s: %w", s.ID, err)
+		}
+		if s.Command != "" || len(s.Argv) > 0 || s.Language != "" {
+			return fmt.Errorf("run_browser_script step %s cannot set command, argv, or language", s.ID)
+		}
+	}
+	if s.Output != "" {
+		if !namePattern.MatchString(s.Output) {
+			return fmt.Errorf("script step %s has invalid output name", s.ID)
+		}
+		if s.OutputType != "" && s.OutputType != "string" {
+			return fmt.Errorf("script step %s output_type must be string", s.ID)
+		}
+		if s.Currency != "" {
+			return errors.New("only money outputs can declare currency")
+		}
+		if decl, ok := outputDecls[s.Output]; ok && decl.Type != "string" {
+			return fmt.Errorf("script step %s output %q type does not match output declaration", s.ID, s.Output)
+		}
+	}
+	return nil
+}
+
+func validateScriptRoot(root string) error {
+	if strings.TrimSpace(root) == "" {
+		return errors.New("explicit root working directory is required")
+	}
+	if strings.ContainsRune(root, 0) {
+		return errors.New("root contains NUL byte")
+	}
+	if !strings.HasPrefix(root, "/") {
+		return errors.New("root must be an absolute path")
+	}
+	for _, seg := range strings.Split(root, "/") {
+		if seg == ".." {
+			return errors.New("root must not contain parent directory traversal")
+		}
+	}
+	return nil
+}
+
+func validateBrowserOrigin(origin string) error {
+	if strings.TrimSpace(origin) == "" {
+		return errors.New("explicit browser origin is required")
+	}
+	rest := ""
+	switch {
+	case strings.HasPrefix(origin, "https://"):
+		rest = strings.TrimPrefix(origin, "https://")
+	case strings.HasPrefix(origin, "http://"):
+		rest = strings.TrimPrefix(origin, "http://")
+	default:
+		return errors.New("browser origin must use http:// or https://")
+	}
+	if rest == "" || strings.ContainsAny(rest, "/*?# \t\r\n@") {
+		return errors.New("browser origin must be a concrete scheme://host[:port] without wildcards or paths")
+	}
+	return nil
 }
 
 func selectorHasVisual(s Selector) bool {

@@ -2237,10 +2237,11 @@ func findCodeGraphArtifact(root string) (string, os.FileInfo) {
 	return "", nil
 }
 
-// CheckCommandPrecheck exposes the host command gate for pre-dispatch
-// validation of native broker script actions without altering host-plane
-// policy behavior for existing callers.
-func (s *Server) CheckCommandPrecheck(p CommandCheckParams) (policy.Decision, *Error) {
+// CheckCommand evaluates one command through the policy.check.command gate.
+// In-process hosts (such as Jarvis) call this method so host-plane script
+// execution shares the exact Bash AST, redirect, secret-gate, and host-argv
+// rules exposed on the NDJSON serve wire.
+func (s *Server) CheckCommand(p CommandCheckParams) (policy.Decision, *Error) {
 	return s.checkCommand(p)
 }
 

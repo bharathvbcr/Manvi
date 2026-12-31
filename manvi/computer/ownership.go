@@ -67,5 +67,15 @@ func ownedRecord(r Record) Record {
 		timing := *r.Timing
 		r.Timing = &timing
 	}
+	if r.Script != nil {
+		script := *r.Script
+		if script.EnvKeys != nil {
+			script.EnvKeys = append([]string(nil), script.EnvKeys...)
+		}
+		if script.RiskFactors != nil {
+			script.RiskFactors = append([]string(nil), script.RiskFactors...)
+		}
+		r.Script = &script
+	}
 	return r
 }

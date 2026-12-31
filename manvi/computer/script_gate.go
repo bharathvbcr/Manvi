@@ -37,8 +37,8 @@ var hardInjectionDenyRules = sync.OnceValue(func() []hardDenyPattern {
 		},
 		{
 			rule:    "script.injection.pipe_to_shell",
-			reason:  "piping remote downloads into a shell interpreter is denied",
-			pattern: regexp.MustCompile(`(?i)\b(curl|wget)\b[^|]*\|\s*(sh|bash|zsh|dash|ksh|python3?|node)\b`),
+			reason:  "piping output into an interpreter is denied",
+			pattern: regexp.MustCompile(`(?i)\|\s*(sh|bash|zsh|dash|ksh)\b|\b(curl|wget)\b[^|]*\|\s*(python3?|node)\b`),
 		},
 		{
 			rule:   "script.injection.destructive_rm",
@@ -59,7 +59,12 @@ var hardInjectionDenyRules = sync.OnceValue(func() []hardDenyPattern {
 		{
 			rule:    "script.injection.sensitive_state",
 			reason:  "access to .local, .devcouncil, or credential files is denied",
-			pattern: regexp.MustCompile(`(?i)(^|[/\\\s"'])(\.local|\.devcouncil|\.ssh|\.aws|\.gnupg|\.kube|\.netrc|\.git-credentials|/etc/shadow)(/|\\|\s|"|'|$)`),
+			pattern: regexp.MustCompile(`(?i)(^|[/\\\s"'])(\.local|\.devcouncil|\.ssh|\.aws|\.gnupg|\.kube|\.netrc|\.git-credentials|\.env|id_rsa|id_ed25519|authorized_keys|/etc/shadow|/etc/sudoers)(/|\\|\s|"|'|$)`),
+		},
+		{
+			rule:    "script.injection.destructive_disk",
+			reason:  "formatting or writing a raw disk is denied",
+			pattern: regexp.MustCompile(`(?i)(^|[;&|\s])(\S*/)?(mkfs(\.\w+)?|dd\s+(\S+\s+)*(if|of)=)`),
 		},
 		{
 			rule:    "script.injection.eval_exec",
@@ -68,6 +73,29 @@ var hardInjectionDenyRules = sync.OnceValue(func() []hardDenyPattern {
 		},
 	}
 })
+
+// denyInjection is the one list of shell text that no script may contain,
+// whether the native sandbox or the host runs it.
+func denyInjection(text string) (hardDenyPattern, bool) {
+	for _, deny := range hardInjectionDenyRules() {
+		if deny.pattern.MatchString(text) {
+			return deny, true
+		}
+	}
+	return hardDenyPattern{}, false
+}
+
+// denyBrowserScript is the same for a script that runs in a page.
+func denyBrowserScript(script string) (rule, reason string, denied bool) {
+	lower := strings.ToLower(script)
+	if strings.Contains(lower, "document.cookie") && (strings.Contains(lower, "fetch(") || strings.Contains(lower, "sendbeacon") || strings.Contains(lower, "xmlhttprequest")) {
+		return "safety.hard.cookie_exfiltration", "browser script attempts to exfiltrate document.cookie", true
+	}
+	if strings.Contains(lower, "eval(") || strings.Contains(lower, "new function(") {
+		return "safety.hard.dynamic_eval", "dynamic eval/Function construction in browser script is forbidden", true
+	}
+	return "", "", false
+}
 
 // CheckScriptPreDispatch is a first check, not the boundary: the native sandbox
 // is. Client.Approve, Act and HumanAct apply it without an allowlist; a caller
@@ -102,24 +130,24 @@ func CheckScriptPreDispatch(action Action, root string, allowedCommands []string
 		return ScriptGateResult{Allowed: true}
 	}
 
-	denyRules := hardInjectionDenyRules()
 	if action.WorkingDir != nil {
-		for _, deny := range denyRules {
+		for _, deny := range hardInjectionDenyRules() {
 			if deny.rule == "script.injection.sensitive_state" && deny.pattern.MatchString(*action.WorkingDir) {
 				return ScriptGateResult{Allowed: false, Rule: deny.rule, Reason: deny.reason}
 			}
 		}
 	}
 
-	for _, deny := range denyRules {
-		if deny.pattern.MatchString(commandLine) {
-			return ScriptGateResult{Allowed: false, Rule: deny.rule, Reason: deny.reason}
-		}
+	if deny, denied := denyInjection(commandLine); denied {
+		return ScriptGateResult{Allowed: false, Rule: deny.rule, Reason: deny.reason}
 	}
 
 	// Browser scripts are JS expressions evaluated against an origin, not POSIX
 	// shell command lines; hard injection rules above still apply.
 	if action.Kind == "eval_browser_script" {
+		if rule, reason, denied := denyBrowserScript(commandLine); denied {
+			return ScriptGateResult{Allowed: false, Rule: rule, Reason: reason}
+		}
 		return ScriptGateResult{Allowed: true}
 	}
 

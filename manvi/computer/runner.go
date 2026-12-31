@@ -67,6 +67,7 @@ type Record struct {
 	// Timing is for a host that measures whole actions with an ActionClock; the
 	// runner itself reports its phases in Event.Timings.
 	Timing *ActionTiming `json:"timing,omitempty"`
+	Script *ScriptRecord `json:"script,omitempty"`
 	Reason string        `json:"reason,omitempty"`
 }
 type RunOptions struct {
@@ -83,9 +84,10 @@ type RunOptions struct {
 	// Session.RunID and Session.Window.PID rather than failing NewState with a
 	// generic identity error. Generated capability Invoke still receives a
 	// session the host already attached.
-	Session  Session
-	Privacy  PrivacyPolicy
-	OnRecord func(Record) error
+	Session      Session
+	Privacy      PrivacyPolicy
+	ScriptRunner *ScriptRunner
+	OnRecord     func(Record) error
 	// reduce replaces workflow.Reduce; tests set it to drive the loop with a
 	// reducer they control. Nil means workflow.Reduce.
 	reduce func(*workflow.Program, workflow.State, workflow.Event, map[string]workflow.Value) (workflow.State, []workflow.Command, error)
@@ -691,7 +693,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 			executionErr = errors.New("execution attempted overlapping native requests")
 			return
 		}
-		if command.Kind == "act" || ((command.Kind == "observe" || command.Kind == "resolve") && (command.Step.Kind == "extract" || command.Step.Kind == "assert" || command.Step.Kind == "branch" || command.Step.Kind == "wait")) {
+		if command.Kind == "act" || command.Kind == "check_script" || command.Kind == "run_script" || ((command.Kind == "observe" || command.Kind == "resolve") && (command.Step.Kind == "extract" || command.Step.Kind == "assert" || command.Step.Kind == "branch" || command.Step.Kind == "wait")) {
 			actor := "automation"
 			if command.RecoveryID != "" {
 				actor = "recovery"
@@ -702,7 +704,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 			}
 		}
 		pending = true
-		inputPending = command.Kind == "act"
+		inputPending = command.Kind == "act" || (command.Kind == "run_script" && command.Step.Effect == "change")
 		if inputPending || command.Refocus {
 			// An act outdates every earlier capture; a refocus activates the window
 			// before it captures. Either way the next frame is the first one taken
@@ -710,7 +712,12 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 			keeper.screenChanged()
 		}
 		retained := keeper.kept
-		workCtx, cancel := context.WithTimeout(ctx, runnerWorkTimeout)
+		workTimeout := runnerWorkTimeout
+		if command.Kind == "run_script" && opts.ScriptRunner != nil {
+			// The script has a limit of its own, and reports reaching it.
+			workTimeout = opts.ScriptRunner.timeout() + scriptStopGrace
+		}
+		workCtx, cancel := context.WithTimeout(ctx, workTimeout)
 		cancelWork = cancel
 		capturedSession := session
 		outputs := ownedState(s).Outputs
@@ -1356,6 +1363,12 @@ func observeModeForCommand(command workflow.Command) ObservationMode {
 }
 
 func perform(ctx context.Context, opts RunOptions, session Session, outputs map[string]workflow.Value, command workflow.Command, reviewed [32]byte, kept *retainedObservation) workResult {
+	if command.Kind == "check_script" {
+		return performCheckScript(ctx, opts, session, command)
+	}
+	if command.Kind == "run_script" {
+		return performRunScript(ctx, opts, session, command)
+	}
 	if command.Kind == "resolve" {
 		return performResolve(ctx, opts, session, outputs, command, kept)
 	}
@@ -1628,6 +1641,95 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 	// taken since the last dispatch (see the result handler).
 	if raw.Complete {
 		r.retain = &retainedObservation{safe: ownedObservation(safe), semantic: r.semantic, takeover: r.takeoverFingerprint, at: capturedAt, luma: r.luma}
+	}
+	return r
+}
+
+func performCheckScript(ctx context.Context, opts RunOptions, session Session, command workflow.Command) workResult {
+	r := workResult{epoch: session.Epoch, command: command}
+	if opts.ScriptRunner == nil {
+		rec := ScriptRecord{
+			Kind:           command.Step.Kind,
+			Effect:         command.Step.Effect,
+			Root:           command.Step.Root,
+			Origin:         command.Step.Origin,
+			Decision:       string(SafetyDeny),
+			PolicyRule:     "script_runner.unconfigured",
+			PolicySeverity: "hard",
+			Reason:         "host-plane script runner is not configured",
+		}
+		if err := opts.OnRecord(Record{Kind: "script_decision", Stage: "check_script", StepKind: command.Step.Kind, ActionID: command.ActionID, Actor: "automation", Epoch: session.Epoch, Script: &rec, Reason: rec.Reason}); err != nil {
+			r.err = err
+			return r
+		}
+		r.event = workflow.Event{Kind: "script_denied", ActionID: command.ActionID, FailureCode: string(workflow.FailurePolicyDenied), Reason: rec.Reason}
+		return r
+	}
+	decision, rec := opts.ScriptRunner.Check(ctx, command.Step, opts.Privacy)
+	if err := opts.OnRecord(Record{Kind: "script_decision", Stage: "check_script", StepKind: command.Step.Kind, ActionID: command.ActionID, Actor: "automation", Epoch: session.Epoch, Script: &rec, Reason: rec.Reason}); err != nil {
+		r.err = err
+		return r
+	}
+	switch decision {
+	case SafetyDeny:
+		r.event = workflow.Event{Kind: "script_denied", ActionID: command.ActionID, FailureCode: string(workflow.FailurePolicyDenied), Reason: rec.Reason}
+	case SafetyConfirm:
+		r.event = workflow.Event{
+			Kind:        "script_checked",
+			ActionID:    command.ActionID,
+			Delivery:    "needs_approval",
+			Observation: workflow.Observation{ID: rec.DecisionID, Complete: true, Actionable: true, Reason: rec.Reason},
+			Reason:      rec.Reason,
+		}
+	case SafetyAllow:
+		r.event = workflow.Event{
+			Kind:        "script_checked",
+			ActionID:    command.ActionID,
+			Delivery:    "allow",
+			Observation: workflow.Observation{ID: rec.DecisionID, Complete: true, Actionable: true},
+		}
+	default:
+		r.event = workflow.Event{Kind: "script_denied", ActionID: command.ActionID, FailureCode: string(workflow.FailurePolicyDenied), Reason: "unrecognized safety gate decision"}
+	}
+	return r
+}
+
+func performRunScript(ctx context.Context, opts RunOptions, session Session, command workflow.Command) workResult {
+	r := workResult{epoch: session.Epoch, command: command}
+	if opts.ScriptRunner == nil {
+		r.event = workflow.Event{Kind: "script_denied", ActionID: command.ActionID, FailureCode: string(workflow.FailurePolicyDenied), Reason: "host-plane script runner is not configured"}
+		return r
+	}
+	if !opts.Mode.AllowsInput() {
+		if err := opts.OnRecord(Record{Kind: "planned_action", Stage: string(opts.Mode), StepKind: command.Step.Kind, ActionID: command.ActionID, Actor: "planner", Epoch: session.Epoch, Reason: fmt.Sprintf("mode %s runs no scripts", opts.Mode)}); err != nil {
+			r.err = err
+			return r
+		}
+		if command.Step.Output != "" {
+			r.event = workflow.Event{Kind: "script_denied", ActionID: command.ActionID, FailureCode: string(workflow.FailurePolicyDenied), Reason: fmt.Sprintf("mode %s runs no scripts, so output %q is unknown", opts.Mode, command.Step.Output)}
+			return r
+		}
+		r.event = workflow.Event{Kind: "script_completed", ActionID: command.ActionID, Delivery: "dry_run"}
+		return r
+	}
+	rec, err := opts.ScriptRunner.Execute(ctx, command.Step, opts.Privacy)
+	if recordErr := opts.OnRecord(Record{Kind: "script_result", Stage: "run_script", StepKind: command.Step.Kind, ActionID: command.ActionID, Actor: "automation", Epoch: session.Epoch, Script: &rec, Reason: rec.Reason}); recordErr != nil {
+		r.err = recordErr
+		return r
+	}
+	if err != nil {
+		r.event = workflow.Event{Kind: "script_failed", ActionID: command.ActionID, FailureCode: string(workflow.FailureScriptFailed), Reason: rec.Reason}
+		return r
+	}
+	r.event = workflow.Event{
+		Kind:     "script_completed",
+		ActionID: command.ActionID,
+		Delivery: "sent",
+		Observation: workflow.Observation{
+			ID:       command.ActionID + ":result",
+			Complete: true,
+			Value:    workflow.Value{Type: "string", Text: strings.TrimRight(rec.Stdout, "\r\n")},
+		},
 	}
 	return r
 }

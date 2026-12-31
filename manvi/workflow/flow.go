@@ -21,6 +21,11 @@ func validateFlow(p *Program, params map[string]Parameter) error {
 			if s.OutputType != "money" && s.Currency != "" {
 				return errors.New("only money outputs can declare currency")
 			}
+		} else if s.IsScript() && s.Output != "" {
+			if outputs[s.Output] {
+				return fmt.Errorf("output %q has more than one definition", s.Output)
+			}
+			outputs[s.Output] = true
 		}
 		next := i + 1
 		if s.Next != "" {
@@ -97,6 +102,8 @@ func validateFlow(p *Program, params map[string]Parameter) error {
 		}
 		if s.Kind == "extract" {
 			available[s.Output] = s.OutputType
+		} else if s.IsScript() && s.Output != "" {
+			available[s.Output] = "string"
 		}
 		definitions[i] = available
 	}
