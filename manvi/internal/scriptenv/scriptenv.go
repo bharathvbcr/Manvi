@@ -42,6 +42,7 @@ var Names = []string{
 	"MANVI_CONSUMER_DEVCOUNCIL",
 	"MANVI_CONSUMER_GITPULSE",
 	"MANVI_SMOKE_JARVIS_ROOT",
+	// nightly-verify.yml and go-race-shard.sh: one shard of the race run.
 	"MANVI_RACE_JSON_DIR",
 	"MANVI_RACE_PACKAGES_FILE",
 	"MANVI_RACE_TIMEOUT",
