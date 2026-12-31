@@ -25,9 +25,13 @@ TASKS_DIR = os.path.join(HERE, "tasks")
 REPLAY_DIR = os.path.join(HERE, "ci", "replay")
 REPLAY_BASELINE = os.path.join(HERE, "ci", "replay-baseline.json")
 LIVE_BASELINE_DIR = os.path.join(HERE, "baselines", "ci-live")
-LIVE_BASELINE_JSON = os.path.join(LIVE_BASELINE_DIR, "local-live-baseline.json")
-LIVE_MANVI_BASELINE_JSON = os.path.join(LIVE_BASELINE_DIR, "local-live-manvi-baseline.json")
+LIVE_V4_DIR = os.path.join(LIVE_BASELINE_DIR, "v4")
+LIVE_BASELINE_JSON = os.path.join(LIVE_V4_DIR, "local-live-baseline.json")
+LIVE_MANVI_BASELINE_JSON = os.path.join(LIVE_V4_DIR, "local-live-manvi-baseline.json")
+LIVE_SOLVABLE_BASELINE_JSON = os.path.join(LIVE_V4_DIR, "local-solvable-baseline.json")
 LIVE_MANIFEST_JSON = os.path.join(LIVE_BASELINE_DIR, "manifest.json")
+SOLVABLE_TASKS_V2_DIR = os.path.join(HERE, "ci", "solvable-tasks-v2")
+EXPECTED_ENV_NODE = "gha-ubuntu-latest-cpu"
 NIGHTLY_WORKFLOW = os.path.join(REPO_ROOT, ".github", "workflows", "bench-nightly.yml")
 VERIFY_WORKFLOW = os.path.join(REPO_ROOT, ".github", "workflows", "verify.yml")
 
@@ -361,14 +365,17 @@ def test_workflow_and_live_baseline_guardrails():
     check("nightly-live-local runs in explicit --wire-probe-only mode without misleading --max-drop",
           "--wire-probe-only" in nightly_job
           and "--max-drop" not in nightly_job)
-    check("nightly-live-local omits --allow-partial-cells and --allow-dropped-cells",
+    check("nightly-live-local omits --allow-partial-cells, --allow-dropped-cells, and --allow-drift",
           "--allow-partial-cells" not in nightly_job
-          and "--allow-dropped-cells" not in nightly_job)
+          and "--allow-dropped-cells" not in nightly_job
+          and "--allow-drift" not in nightly_job)
+    check("nightly-live-local passes --env-node gha-ubuntu-latest-cpu",
+          f"--env-node {EXPECTED_ENV_NODE}" in nightly_job)
     nightly_baselines = re.findall(r"--baseline\s+(\S+)", nightly_job)
-    check("nightly-live-local points first gate to local-live-baseline.json and second gate to local-live-manvi-baseline.json",
+    check("nightly-live-local points first gate to v4/local-live-baseline.json and second gate to v4/local-live-manvi-baseline.json",
           nightly_baselines == [
-              "bench/baselines/ci-live/local-live-baseline.json",
-              "bench/baselines/ci-live/local-live-manvi-baseline.json",
+              "bench/baselines/ci-live/v4/local-live-baseline.json",
+              "bench/baselines/ci-live/v4/local-live-manvi-baseline.json",
           ],
           f"baselines={nightly_baselines}")
     check("nightly-live-local uploads summary JSON and transcripts as artifacts",
@@ -420,10 +427,13 @@ def test_workflow_and_live_baseline_guardrails():
           and 0 <= codex_bin_idx < manvibench_idx,
           f"claude_idx={claude_bin_idx} codex_idx={codex_bin_idx} manvibench_idx={manvibench_idx}")
 
-    # Committed live baseline invariants
-    check("bench/baselines/ci-live/local-live-baseline.json exists",
+    # Committed live baseline invariants (legacy frozen files preserved + active v4 files)
+    for frozen_name in ("local-live-baseline.json", "local-live-manvi-baseline.json", "local-solvable-baseline.json"):
+        check(f"legacy frozen baseline bench/baselines/ci-live/{frozen_name} remains present",
+              os.path.isfile(os.path.join(LIVE_BASELINE_DIR, frozen_name)))
+    check("bench/baselines/ci-live/v4/local-live-baseline.json exists",
           os.path.isfile(LIVE_BASELINE_JSON), LIVE_BASELINE_JSON)
-    check("bench/baselines/ci-live/local-live-manvi-baseline.json exists",
+    check("bench/baselines/ci-live/v4/local-live-manvi-baseline.json exists",
           os.path.isfile(LIVE_MANVI_BASELINE_JSON), LIVE_MANVI_BASELINE_JSON)
     check("bench/baselines/ci-live/manifest.json exists",
           os.path.isfile(LIVE_MANIFEST_JSON), LIVE_MANIFEST_JSON)
@@ -431,10 +441,10 @@ def test_workflow_and_live_baseline_guardrails():
         live = json.load(open(LIVE_BASELINE_JSON, encoding="utf-8"))
         manifest = json.load(open(LIVE_MANIFEST_JSON, encoding="utf-8"))
         cov = live.get("coverage") or {}
-        check("ci-live baseline was generated without --no-coverage-audit",
+        check("ci-live v4 baseline was generated without --no-coverage-audit",
               cov.get("reason") != "--no-coverage-audit was passed", str(cov))
         cells = live.get("cells") or {}
-        check("ci-live baseline includes both manvi and aider cells with >= 3 repeats",
+        check("ci-live v4 baseline includes both manvi and aider cells with >= 3 repeats",
               len(cells) >= 2
               and any(k.endswith("|manvi") for k in cells)
               and any("aider" in k for k in cells)
@@ -443,33 +453,39 @@ def test_workflow_and_live_baseline_guardrails():
         cell_metrics = live.get("cell_metrics") or {}
         manvi_key = next((k for k in cell_metrics if k.endswith("|manvi")), "")
         manvi_wall = ((cell_metrics.get(manvi_key) or {}).get("wall_s") or {})
-        check("ci-live baseline has non-degenerate non-zero wall_s measurements",
+        check("ci-live v4 baseline has non-degenerate non-zero wall_s measurements",
               (manvi_wall.get("mean") or 0.0) > 0.0
               and (manvi_wall.get("hi") or 0.0) > (manvi_wall.get("lo") or 0.0),
               str(manvi_wall))
         provs = live.get("provenance") or {}
-        check("ci-live baseline records loopback local llama.cpp provenance",
+        check("ci-live v4 baseline records schema v4, loopback llama.cpp, and env_node gha-ubuntu-latest-cpu",
               bool(provs) and all(
-                  (p.get("protocol") or {}).get("local_runtime") == "llama.cpp"
+                  (p.get("protocol") or {}).get("protocol_schema_version") == 4
+                  and (p.get("protocol") or {}).get("local_runtime") == "llama.cpp"
                   and (p.get("protocol") or {}).get("local_base_url_class") == "loopback"
+                  and (p.get("protocol") or {}).get("env_node") == EXPECTED_ENV_NODE
+                  and bool((p.get("protocol") or {}).get("task_set_digest"))
+                  and (p.get("protocol") or {}).get("repeat_count") == 3
                   for p in provs.values()
               ),
               str(provs))
-        check("ci-live manifest states provenance and noise_floor",
+        check("ci-live manifest states provenance, env_node, and noise_floor",
               bool(manifest.get("llama_cpp_version"))
               and bool(manifest.get("model_sha256"))
+              and manifest.get("env_node") == EXPECTED_ENV_NODE
               and isinstance(manifest.get("noise_floor"), dict)
               and (manifest.get("repeat_count") or 0) >= 3,
               str(manifest))
-        check("ci-live manifest records local-live-manvi-baseline.json",
-              manifest.get("manvi_report_file") == "local-live-manvi-baseline.json",
-              f"manvi_report_file={manifest.get('manvi_report_file')!r}")
+        check("ci-live manifest records v4/local-live-baseline.json and v4/local-live-manvi-baseline.json",
+              manifest.get("report_file") == "v4/local-live-baseline.json"
+              and manifest.get("manvi_report_file") == "v4/local-live-manvi-baseline.json",
+              f"report_file={manifest.get('report_file')!r} manvi_report_file={manifest.get('manvi_report_file')!r}")
         if os.path.isfile(LIVE_MANVI_BASELINE_JSON):
             manvi_base = json.load(open(LIVE_MANVI_BASELINE_JSON, encoding="utf-8"))
-            check("local-live-manvi-baseline.json defines only the manvi cell",
+            check("v4/local-live-manvi-baseline.json defines only the manvi cell",
                   list((manvi_base.get("cells") or {}).keys()) == [manvi_key],
                   f"cells={list((manvi_base.get('cells') or {}).keys())}")
-            check("local-live-manvi-baseline.json matches local-live-baseline.json for all manvi sections",
+            check("v4/local-live-manvi-baseline.json matches v4/local-live-baseline.json for all manvi sections",
                   (manvi_base.get("cells") or {}).get(manvi_key) == cells.get(manvi_key)
                   and (manvi_base.get("per_task") or {}).get(manvi_key) == (live.get("per_task") or {}).get(manvi_key)
                   and (manvi_base.get("stops") or {}).get(manvi_key) == (live.get("stops") or {}).get(manvi_key)
@@ -480,7 +496,7 @@ def test_workflow_and_live_baseline_guardrails():
                   and (manvi_base.get("degenerate_intervals") or {}).get(f"cells:{manvi_key}")
                   == (live.get("degenerate_intervals") or {}).get(f"cells:{manvi_key}")
                   and manvi_base.get("reference_config") == live.get("reference_config"),
-                  "manvi baseline drifted from local-live-baseline.json")
+                  "v4 manvi baseline drifted from v4/local-live-baseline.json")
 
 
 def test_nightly_gate_commands_execute():
@@ -502,14 +518,24 @@ def test_nightly_gate_commands_execute():
     manvi_key = f"{model}|manvi"
     aider_key = f"{model}|aider"
     sys.path.insert(0, HERE)
-    from mh.pool import PROTOCOL_SCHEMA_VERSION, task_set_digest
+    from mh.gate import evaluate_regression_gate
+    from mh.pool import PROTOCOL_SCHEMA_VERSION, protocol_drift, task_set_digest
     tasks = ["classfix", "parser"]
     manvi_proto = dict(((live.get("provenance") or {}).get(manvi_key) or {}).get("protocol") or {})
     aider_proto = dict(((live.get("provenance") or {}).get(aider_key) or {}).get("protocol") or {})
+    # Simulate an ephemeral GitHub Actions ubuntu-latest runner hostname in
+    # env_client_node while keeping env_node stamped to gha-ubuntu-latest-cpu.
     for proto in (manvi_proto, aider_proto):
-        proto["protocol_schema_version"] = PROTOCOL_SCHEMA_VERSION
-        proto["task_set_digest"] = task_set_digest(tasks)
-        proto["repeat_count"] = 3
+        proto["env_client_node"] = "fv-az1234-567"
+    check("v4 live baseline protocol matches simulated ephemeral GHA runner without patching",
+          protocol_drift(((live.get("provenance") or {}).get(manvi_key) or {}).get("protocol"), manvi_proto) == []
+          and protocol_drift(((live.get("provenance") or {}).get(aider_key) or {}).get("protocol"), aider_proto) == [],
+          f"manvi_drift={protocol_drift(((live.get('provenance') or {}).get(manvi_key) or {}).get('protocol'), manvi_proto)}")
+    check("v4 live baseline still fails closed on mismatched env_node (host-level pooling guard)",
+          protocol_drift(
+              ((live.get("provenance") or {}).get(manvi_key) or {}).get("protocol"),
+              dict(manvi_proto, env_node="fv-az1234-567"),
+          ) == ["env_node"])
 
     manvi_rows = []
     aider_rows = []
@@ -651,6 +677,39 @@ def test_nightly_gate_commands_execute():
               r_reg.returncode != 0 and "metric_regression" in reg_reasons,
               f"rc={r_reg.returncode} reasons={reg_reasons}")
 
+        # 4. Fail-closed check: mismatched env_node trips protocol_drift on live gate
+        drift_dir = os.path.join(tmp, "results_drift")
+        drift_manvi_dir = os.path.join(drift_dir, f"{model}__manvi__manvi__nightly-live")
+        os.makedirs(drift_manvi_dir, exist_ok=True)
+        with open(os.path.join(drift_manvi_dir, "summary.json"), "w", encoding="utf-8") as f:
+            json.dump(_make_live_summary("manvi", manvi_rows, dict(manvi_proto, env_node="ephemeral-vm-01")), f)
+        env_drift = os.environ.copy()
+        env_drift["MH_RESULTS"] = drift_dir
+        out_drift = os.path.join(tmp, "nightly-live-manvi-drift.json")
+        r_drift = subprocess.run(
+            [sys.executable, os.path.join(HERE, "compare.py"),
+             f"{model}__manvi__manvi__nightly-live",
+             "--tag", "nightly-live",
+             "--reference-config", "manvi",
+             "--baseline", b2,
+             "--wire-probe-only",
+             "--max-prompt-tokens-increase", "0.50",
+             "--max-output-tokens-increase", "0.50",
+             "--max-wall-s-increase", "1.0",
+             "--max-wall-s-abs", "30.0",
+             "--max-tool-errors-increase", "0.5",
+             "--max-malformed-rate-increase", "0.25",
+             "--fail-on-regression",
+             "--json-out", out_drift],
+            capture_output=True, text=True, env=env_drift, timeout=60,
+        )
+        drift_reasons = []
+        if os.path.isfile(out_drift):
+            drift_reasons = (json.load(open(out_drift, encoding="utf-8")).get("regression_gate") or {}).get("failure_reasons") or []
+        check("nightly manvi-only gate fails closed on env_node protocol drift",
+              r_drift.returncode != 0 and "protocol_drift" in drift_reasons,
+              f"rc={r_drift.returncode} reasons={drift_reasons}")
+
     # Every compare.py --baseline invocation across nightly-live-local and
     # nightly-live-solvable must either explicitly pass --wire-probe-only /
     # --allow-zero-pass-baseline (for 0.0% wire probes) OR use a committed
@@ -665,16 +724,39 @@ def test_nightly_gate_commands_execute():
     check("nightly-live-solvable job exists", bool(solvable_job), f"jobs={sorted(jobs)}")
     check("nightly-live-solvable job references no paid providers, paid competitors, or API key secrets",
           paid_pattern.search(solvable_job) is None, "found paid reference in nightly-live-solvable")
-    check("nightly-live-solvable omits --no-coverage-audit, --wire-probe-only, and --allow-zero-pass-baseline",
-          "--no-coverage-audit" not in solvable_job
+    check("nightly-live-solvable omits --allow-drift, --no-coverage-audit, --wire-probe-only, and --allow-zero-pass-baseline",
+          "--allow-drift" not in solvable_job
+          and "--no-coverage-audit" not in solvable_job
           and "--wire-probe-only" not in solvable_job
           and "--allow-zero-pass-baseline" not in solvable_job)
+    check("nightly-live-solvable uses solvable-tasks-v2, --repeat 5, and --env-node gha-ubuntu-latest-cpu",
+          "bench/ci/solvable-tasks-v2" in solvable_job
+          and "--repeat 5" in solvable_job
+          and f"--env-node {EXPECTED_ENV_NODE}" in solvable_job
+          and "bench/baselines/ci-live/v4/local-solvable-baseline.json" in solvable_job)
+
+    # Harness-neutrality invariants on bench/ci/solvable-tasks-v2/
+    v2_tasks = sorted(
+        d for d in os.listdir(SOLVABLE_TASKS_V2_DIR)
+        if os.path.isdir(os.path.join(SOLVABLE_TASKS_V2_DIR, d))
+        and os.path.isfile(os.path.join(SOLVABLE_TASKS_V2_DIR, d, "task.json"))
+    ) if os.path.isdir(SOLVABLE_TASKS_V2_DIR) else []
+    check("bench/ci/solvable-tasks-v2 defines >= 4 tasks", len(v2_tasks) >= 4, f"tasks={v2_tasks}")
+    non_neutral = []
+    for tname in v2_tasks:
+        tmd_path = os.path.join(SOLVABLE_TASKS_V2_DIR, tname, "TASK.md")
+        tmd = open(tmd_path, encoding="utf-8").read() if os.path.isfile(tmd_path) else ""
+        if "devcouncil_write_file" in tmd or "```python" in tmd:
+            non_neutral.append(tname)
+    check("bench/ci/solvable-tasks-v2 prompts are harness-neutral (no devcouncil_write_file or hardcoded code)",
+          bool(v2_tasks) and not non_neutral, f"non_neutral={non_neutral}")
+
     compare_invocations = re.findall(
         r"python3\s+bench/compare\.py(?:[^\n]*\\\n)*[^\n]*",
         nightly_job + "\n" + solvable_job,
     )
-    check("nightly jobs invoke bench/compare.py with --baseline at least twice (wire probe + solvable tier)",
-          len(compare_invocations) >= 2, f"found {len(compare_invocations)}")
+    check("nightly jobs invoke bench/compare.py with --baseline at least three times (2 wire probes + solvable tier)",
+          len(compare_invocations) >= 3, f"found {len(compare_invocations)}")
     has_active_solvable_gate = False
     for idx, cmd in enumerate(compare_invocations):
         m_base = re.search(r"--baseline\s+(\S+)", cmd)
@@ -706,33 +788,106 @@ def test_nightly_gate_commands_execute():
     check("nightly workflow includes an active pass-rate regression gate (without --wire-probe-only / --allow-zero-pass-baseline)",
           has_active_solvable_gate)
 
-    # Solvable CPU live baseline file and manifest entry invariants
-    solvable_json = os.path.join(LIVE_BASELINE_DIR, "local-solvable-baseline.json")
-    check("bench/baselines/ci-live/local-solvable-baseline.json exists",
-          os.path.isfile(solvable_json), solvable_json)
-    if os.path.isfile(solvable_json) and os.path.isfile(LIVE_MANIFEST_JSON):
-        solv = json.load(open(solvable_json, encoding="utf-8"))
+    # Solvable CPU live v4 baseline file, manifest entry, protocol_drift, and
+    # strict stochastic evaluate_regression_gate invariants across all active v4 baselines.
+    check("bench/baselines/ci-live/v4/local-solvable-baseline.json exists",
+          os.path.isfile(LIVE_SOLVABLE_BASELINE_JSON), LIVE_SOLVABLE_BASELINE_JSON)
+    if os.path.isfile(LIVE_SOLVABLE_BASELINE_JSON) and os.path.isfile(LIVE_MANIFEST_JSON):
+        solv = json.load(open(LIVE_SOLVABLE_BASELINE_JSON, encoding="utf-8"))
         manifest = json.load(open(LIVE_MANIFEST_JSON, encoding="utf-8"))
         scells = solv.get("cells") or {}
         scov = solv.get("coverage") or {}
         smean = min((c.get("mean") for c in scells.values() if isinstance(c.get("mean"), (int, float))), default=0.0)
-        check("local-solvable-baseline.json achieves base_mean > 0.15 and coverage.skipped == false",
-              bool(scells) and smean > 0.15 and scov.get("skipped") is not True and scov.get("measured") is not None,
-              f"smean={smean} coverage={scov}")
+        check("v4/local-solvable-baseline.json achieves base_mean > 0.15, non-empty variance (no degenerate_intervals), and coverage.skipped == false",
+              bool(scells)
+              and smean > 0.15
+              and not (solv.get("degenerate_intervals") or {})
+              and scov.get("skipped") is not True
+              and scov.get("measured") is not None
+              and (scov.get("zero_width_fraction") or 1.0) < 0.05,
+              f"smean={smean} degenerate={solv.get('degenerate_intervals')} coverage={scov}")
         sprovs = solv.get("provenance") or {}
-        check("local-solvable-baseline.json records loopback local llama.cpp provenance",
+        check("v4/local-solvable-baseline.json records schema v4, loopback llama.cpp, repeat_count=5, and env_node gha-ubuntu-latest-cpu",
               bool(sprovs) and all(
-                  (p.get("protocol") or {}).get("local_runtime") == "llama.cpp"
+                  (p.get("protocol") or {}).get("protocol_schema_version") == PROTOCOL_SCHEMA_VERSION
+                  and (p.get("protocol") or {}).get("local_runtime") == "llama.cpp"
                   and (p.get("protocol") or {}).get("local_base_url_class") == "loopback"
+                  and (p.get("protocol") or {}).get("env_node") == EXPECTED_ENV_NODE
+                  and (p.get("protocol") or {}).get("repeat_count") == 5
+                  and (p.get("protocol") or {}).get("task_set_digest") == task_set_digest(v2_tasks)
                   for p in sprovs.values()
               ),
               str(sprovs))
         stier = manifest.get("solvable_tier") or {}
-        check("ci-live manifest.json documents solvable_tier pointing to local-solvable-baseline.json",
-              stier.get("report_file") == "local-solvable-baseline.json"
+        check("ci-live manifest.json documents solvable_tier pointing to v4/local-solvable-baseline.json and solvable-tasks-v2",
+              stier.get("report_file") == "v4/local-solvable-baseline.json"
+              and stier.get("tasks_dir") == "bench/ci/solvable-tasks-v2"
+              and stier.get("repeat_count") == 5
+              and stier.get("env_node") == EXPECTED_ENV_NODE
               and (stier.get("measured_pass_rate") or 0.0) > 0.15
               and stier.get("coverage_audit_skipped") is False,
               str(stier))
+
+        # Direct evaluate_regression_gate checks under default stochastic profile
+        # across all active v4 workflow baselines.
+        solv_cand_ok = json.loads(json.dumps(solv))
+        solv_cand_ok["provenance"][manvi_key]["protocol"]["env_client_node"] = "fv-az9876-321"
+        gate_solv_ok = evaluate_regression_gate(
+            solv_cand_ok, solv, max_drop=0.15, gate_profile="stochastic",
+        )
+        check("evaluate_regression_gate(stochastic) passes on v4/local-solvable-baseline.json with ephemeral env_client_node",
+              gate_solv_ok.get("passed") is True and not gate_solv_ok.get("failure_reasons"),
+              str(gate_solv_ok))
+
+        solv_cand_drop = json.loads(json.dumps(solv_cand_ok))
+        solv_cand_drop["cells"][manvi_key]["mean"] = 0.20
+        solv_cand_drop["cells"][manvi_key]["lo"] = 0.0
+        solv_cand_drop["cells"][manvi_key]["hi"] = 0.40
+        solv_cand_drop["cells"][manvi_key]["rates"] = {"0": 0.25, "1": 0.25, "2": 0.25, "3": 0.25, "4": 0.0}
+        gate_solv_drop = evaluate_regression_gate(
+            solv_cand_drop, solv, max_drop=0.15, gate_profile="stochastic",
+        )
+        check("evaluate_regression_gate(stochastic) fails closed on pass-rate drop > 0.15 on v4/local-solvable-baseline.json",
+              gate_solv_drop.get("passed") is False
+              and "regression" in (gate_solv_drop.get("failure_reasons") or [])
+              and manvi_key in (gate_solv_drop.get("pass_rate_regressed_cells") or []),
+              str(gate_solv_drop))
+
+        solv_cand_drift = json.loads(json.dumps(solv_cand_ok))
+        solv_cand_drift["provenance"][manvi_key]["protocol"]["env_node"] = "fv-az9876-321"
+        gate_solv_drift = evaluate_regression_gate(
+            solv_cand_drift, solv, max_drop=0.15, gate_profile="stochastic",
+        )
+        check("evaluate_regression_gate(stochastic) fails closed on env_node protocol_drift on v4/local-solvable-baseline.json",
+              gate_solv_drift.get("passed") is False
+              and "protocol_drift" in (gate_solv_drift.get("failure_reasons") or []),
+              str(gate_solv_drift))
+
+        # Wire-probe v4 baselines under default stochastic profile with wire_probe_only=True
+        for label, bpath in (
+            ("v4/local-live-baseline.json", LIVE_BASELINE_JSON),
+            ("v4/local-live-manvi-baseline.json", LIVE_MANVI_BASELINE_JSON),
+        ):
+            bdoc = json.load(open(bpath, encoding="utf-8"))
+            cand_ok = json.loads(json.dumps(bdoc))
+            for prov in (cand_ok.get("provenance") or {}).values():
+                prov["protocol"]["env_client_node"] = "fv-az9876-321"
+            g_ok = evaluate_regression_gate(
+                cand_ok, bdoc, gate_profile="stochastic", wire_probe_only=True,
+            )
+            check(f"evaluate_regression_gate(stochastic, wire_probe_only) passes on {label} with ephemeral env_client_node",
+                  g_ok.get("passed") is True and not g_ok.get("failure_reasons"),
+                  str(g_ok))
+            cand_drift = json.loads(json.dumps(cand_ok))
+            for prov in (cand_drift.get("provenance") or {}).values():
+                prov["protocol"]["env_node"] = "fv-az9876-321"
+            g_drift = evaluate_regression_gate(
+                cand_drift, bdoc, gate_profile="stochastic", wire_probe_only=True,
+            )
+            check(f"evaluate_regression_gate(stochastic, wire_probe_only) fails closed on env_node drift on {label}",
+                  g_drift.get("passed") is False
+                  and "protocol_drift" in (g_drift.get("failure_reasons") or []),
+                  str(g_drift))
 
 
 def main():

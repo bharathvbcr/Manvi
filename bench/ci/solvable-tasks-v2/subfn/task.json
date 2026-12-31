@@ -1,0 +1,3 @@
+{"name":"subfn","kind":"python","hidden":"hidden_test.py",
+ "protect":["test_mathutil.py"],"timeout":20,
+ "blurb":"implement subtract(a, b) in mathutil.py"}
