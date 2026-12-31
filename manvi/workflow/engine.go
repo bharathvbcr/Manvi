@@ -120,9 +120,16 @@ type Observation struct {
 	Reason        string       `json:"reason,omitempty"`
 	StrategyIndex int          `json:"strategy_index,omitempty"`
 	Target        string       `json:"target,omitempty"`
+	// Fallback is the rung that matched when the host's runtime hints supplied
+	// it: StrategyIndex then lies past the compiled ladder.
+	Fallback *Selector `json:"fallback,omitempty"`
 }
 
 func (o Observation) Clone() Observation {
+	if o.Fallback != nil {
+		f := o.Fallback.Clone()
+		o.Fallback = &f
+	}
 	if o.Visual != nil {
 		v := *o.Visual
 		o.Visual = &v
@@ -549,14 +556,22 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 			return retryObservation(p, s, command("observe"), FailureAmbiguousTarget, fmt.Sprintf("target resolves to %d elements", event.Observation.Matches))
 		}
 		ladder := p.spec.Targets[step.Target].Ladder()
-		if event.Observation.StrategyIndex < 0 || event.Observation.StrategyIndex >= len(ladder) {
+		index, fallback := event.Observation.StrategyIndex, event.Observation.Fallback
+		if index < 0 || (index >= len(ladder)) != (fallback != nil) {
 			return previous, nil, errors.New("strategy_index out of range")
 		}
 		s.Observation = event.Observation
-		rung := ladder[event.Observation.StrategyIndex]
+		var rung Selector
+		if fallback == nil {
+			rung = ladder[index]
+		} else if err := fallback.ValidateFallback(step); err != nil {
+			return previous, nil, err
+		} else {
+			rung = *fallback
+		}
 		if anchor := rung.Visual; anchor != nil {
 			v := event.Observation.Visual
-			if v == nil || v.TargetID != event.Observation.TargetID || v.AnchorSHA256 != anchor.SHA256 || len(v.FrameSHA256) != 64 || !v.Matched.Inside(anchor.FrameWidth, anchor.FrameHeight) || v.Matched.Width != anchor.Width || v.Matched.Height != anchor.Height {
+			if v == nil || v.TargetID != event.Observation.TargetID || v.AnchorSHA256 != anchor.SHA256 || len(v.FrameSHA256) != 64 || !anchor.Admits(v.Matched) {
 				return previous, nil, errors.New("visual observation lacks its native match binding")
 			}
 		} else if event.Observation.Visual != nil {

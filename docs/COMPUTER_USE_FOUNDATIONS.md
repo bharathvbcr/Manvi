@@ -234,6 +234,17 @@ observation. Its actor is
 resume and canonical workflow checkpoints. Read-only means no business/account
 change: reviewed form entry stays read-only under the broker's trusted target
 allowlist. No model is available to deterministic replay or to the native broker.
+`RunOptions.ReadOnlyAllowlist` replaces Back and Dismiss with the host's own
+selectors.
+
+`RunOptions.Hints` carries what a host learned from earlier runs. It can change
+the order of a target's compiled rungs, add `native_path` rungs (or, for an
+approved click, a visual one) after them, wait at most 5 seconds or a quarter of <!-- claim-lint-ignore: operational-timer -->
+`active_seconds` before the first step, and press a button of the same read-only
+allowlist when a target is missing: at most 5 times for a rule and 10 in a run.
+It drops no rung and permits nothing the allowlist does not. `strategy_index`
+always counts compiled rungs; `ladder_order` on the record says what was tried
+first, and an added rung is in the event as `fallback`, so a replay needs no hints.
 
 The client bounds request size and pending calls. A cancelled or short blocked
 pipe write retires the broker process; a partial send remains uncertain. Closing

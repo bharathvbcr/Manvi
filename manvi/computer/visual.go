@@ -59,7 +59,10 @@ func validateResolved(r ResolvedTarget, s Selector) error {
 		return nil
 	}
 	v := r.Visual
-	if r.Kind != "visual" || r.Node != nil || v == nil || v.TargetID == "" || v.AnchorSHA256 != s.Visual.SHA256 || !v.Matched.Inside(s.Visual.FrameWidth, s.Visual.FrameHeight) || v.Matched.Width != s.Visual.Width || v.Matched.Height != s.Visual.Height {
+	if r.Kind != "visual" || r.Node != nil || v == nil || v.TargetID == "" || v.AnchorSHA256 != s.Visual.SHA256 {
+		return errors.New("invalid visual target response")
+	}
+	if !s.Visual.Admits(v.Matched) {
 		return errors.New("invalid visual target response")
 	}
 	if v.FrameSHA256 != "" {
@@ -93,7 +96,15 @@ func resolveTarget(ctx context.Context, d Desktop, s Session, observationID stri
 }
 func selectorFrom(s workflow.Selector) Selector {
 	s = s.Clone()
-	return Selector{Role: s.Role, Name: s.Name, Identifier: s.Identifier, AncestorName: s.Ancestor, Visual: s.Visual}
+	return Selector{
+		Role:         s.Role,
+		Name:         s.Name,
+		Identifier:   s.Identifier,
+		AncestorName: s.Ancestor,
+		Visual:       s.Visual,
+		NativePath:   s.NativePath,
+		Backend:      s.Backend,
+	}
 }
 
 // Check the trusted current frame before resolving any imported anchor. The
@@ -106,16 +117,47 @@ func validateVisualPrivacy(raw Observation, policy PrivacyPolicy, a *VisualAncho
 	if err := a.Validate(); err != nil {
 		return err
 	}
+	search, err := currentSearch(raw, a)
+	if err != nil {
+		return err
+	}
+	return checkProtectedSearch(raw, policy, search)
+}
+
+// currentSearch is the region of raw's frame that a's search covers. An anchor
+// without scale tolerance fits only the frame it was made from.
+func currentSearch(raw Observation, a *VisualAnchor) (PixelRect, error) {
 	if raw.Screenshot == nil {
-		return errors.New("visual anchor requires a PNG screenshot")
+		return PixelRect{}, errors.New("visual anchor requires a PNG screenshot")
 	}
 	bounds, okBounds := raw.Surface.EffectiveBounds()
 	scale, okScale := raw.Surface.EffectiveScale()
-	if !okBounds || !okScale || a.FrameWidth != raw.Screenshot.Width || a.FrameHeight != raw.Screenshot.Height || a.WindowWidth != bounds.Width || a.WindowHeight != bounds.Height || a.Scale != scale {
-		return errors.New("visual geometry differs from current scoped observation")
+	w, h := raw.Screenshot.Width, raw.Screenshot.Height
+	if !okBounds || !okScale || w == 0 || h == 0 {
+		return PixelRect{}, errors.New("visual geometry differs from current scoped observation")
 	}
-	return checkProtectedSearch(raw, policy, a.Search)
+	rx, ry := float64(w)/float64(a.FrameWidth), float64(h)/float64(a.FrameHeight)
+	for _, ratio := range []float64{rx, ry, scale / a.Scale, bounds.Width / a.WindowWidth, bounds.Height / a.WindowHeight} {
+		if !(math.Abs(ratio-1) <= a.ScaleTolerance) {
+			return PixelRect{}, errors.New("visual geometry differs from current scoped observation")
+		}
+	}
+	if a.ScaleTolerance == 0 {
+		return a.Search, nil
+	}
+	// One pixel wider than the exact region: the matcher rounds the template and
+	// the origin separately.
+	side := func(at, size, frame uint32, ratio float64) (uint32, uint32) {
+		from := min(uint32(max(math.Floor(float64(at)*ratio)-1, 0)), frame-1)
+		to := min(uint32(math.Ceil(float64(at+size)*ratio))+1, frame)
+		return from, max(to, from+1) - from
+	}
+	var r PixelRect
+	r.X, r.Width = side(a.Search.X, a.Search.Width, w, rx)
+	r.Y, r.Height = side(a.Search.Y, a.Search.Height, h, ry)
+	return r, nil
 }
+
 func checkProtectedSearch(raw Observation, policy PrivacyPolicy, search PixelRect) error {
 	if raw.Screenshot == nil {
 		return errors.New("visual search requires a PNG screenshot")

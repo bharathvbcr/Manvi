@@ -232,6 +232,9 @@ pub fn click_target(
             x: middle.0 - x,
             y: middle.1 - y,
         },
+        scale_tolerance: 0.0,
+        max_channel_diff: 0,
+        min_similarity: 0.0,
     };
     let mut visual = resolve_visual(window, screenshot, &anchor, observation_id)?;
     // The action names the text node, and that is what was approved.
@@ -545,6 +548,9 @@ mod tests {
                 height: 60,
             },
             click: PixelPoint { x: 8, y: 8 },
+            scale_tolerance: 0.0,
+            max_channel_diff: 0,
+            min_similarity: 0.0,
         };
 
         // Run OCR fallback on the same screenshot (does not mutate original Screenshot).

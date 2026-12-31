@@ -264,6 +264,14 @@ type NodeHandle struct {
 	Key       string   `json:"key,omitempty"`
 }
 
+// OSPath is a copy of the accessibility path, or nil for another kind of handle.
+func (h NodeHandle) OSPath() []uint32 {
+	if h.Kind != NodeHandleOSPath {
+		return nil
+	}
+	return append([]uint32(nil), h.Path...)
+}
+
 func OSPathHandle(path ...uint32) NodeHandle {
 	return NodeHandle{Kind: NodeHandleOSPath, Path: append([]uint32(nil), path...)}
 }
@@ -407,16 +415,13 @@ type Observation struct {
 	Transport BrowserTransportKind `json:"transport,omitempty"`
 }
 type Selector struct {
-	Visual       *workflow.VisualAnchor `json:"visual,omitempty"`
-	Role         string                 `json:"role,omitempty"`
-	Name         string                 `json:"name,omitempty"`
-	Identifier   string                 `json:"identifier,omitempty"`
-	AncestorName string                 `json:"ancestor_name,omitempty"`
-	// The rest addresses a page element for a BrowserAdapter. The native broker
-	// refuses a selector that has any of it.
-	CSSSelector string `json:"css_selector,omitempty"`
-	ShadowPath  string `json:"shadow_path,omitempty"`
-	FrameOrigin string `json:"frame_origin,omitempty"`
+	Visual       *workflow.VisualAnchor    `json:"visual,omitempty"`
+	Role         string                    `json:"role,omitempty"`
+	Name         string                    `json:"name,omitempty"`
+	Identifier   string                    `json:"identifier,omitempty"`
+	AncestorName string                    `json:"ancestor_name,omitempty"`
+	NativePath   []uint32                  `json:"native_path,omitempty"`
+	Backend      *workflow.BackendSelector `json:"backend,omitempty"`
 }
 
 type NetworkEgressRule struct {

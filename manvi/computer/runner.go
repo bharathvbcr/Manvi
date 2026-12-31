@@ -61,6 +61,9 @@ type Record struct {
 	Epoch         uint64          `json:"epoch"`
 	StrategyIndex int             `json:"strategy_index,omitempty"`
 	RecoveryID    string          `json:"recovery_id,omitempty"`
+	Target        string          `json:"target,omitempty"`
+	NativePath    []uint32        `json:"native_path,omitempty"`
+	LadderOrder   []int           `json:"ladder_order,omitempty"`
 	Observation   *Observation    `json:"observation,omitempty"`
 	Receipt       *Receipt        `json:"receipt,omitempty"`
 	Event         *workflow.Event `json:"event,omitempty"`
@@ -70,12 +73,19 @@ type Record struct {
 	Script *ScriptRecord `json:"script,omitempty"`
 	Reason string        `json:"reason,omitempty"`
 }
+
 type RunOptions struct {
-	// Assisted permits one read-only Back/Dismiss recovery while paused.
+	// Assisted permits one read-only policy-allowed recovery while paused.
 	Assisted bool
 	// Mode selects the execution mode (drive, dry_run, background, guide).
 	// Empty defaults to ModeDrive.
-	Mode    SessionMode
+	Mode SessionMode
+	// ReadOnlyAllowlist overrides the default Back/Dismiss assisted recovery
+	// allowlist when populated from PolicyDocument.ReadOnlyTargets.
+	ReadOnlyAllowlist []Selector
+	// Hints carries optional learned startup settle, ladder ordering, and
+	// read-only auto-recovery rules from the runtime memory store.
+	Hints   *RuntimeHints
 	Program *workflow.Program
 	Inputs  map[string]workflow.Value
 	Desktop Desktop
@@ -91,7 +101,8 @@ type RunOptions struct {
 	OnRecord     func(Record) error
 	// reduce replaces workflow.Reduce; tests set it to drive the loop with a
 	// reducer they control. Nil means workflow.Reduce.
-	reduce func(*workflow.Program, workflow.State, workflow.Event, map[string]workflow.Value) (workflow.State, []workflow.Command, error)
+	reduce      func(*workflow.Program, workflow.State, workflow.Event, map[string]workflow.Value) (workflow.State, []workflow.Command, error)
+	autoTracker *autoRecoveryTracker
 }
 type RunResult struct {
 	Initial workflow.State   `json:"initial"`
@@ -166,6 +177,8 @@ func StartRun(ctx context.Context, opts RunOptions) (*Run, error) {
 		inputCopy[k] = v
 	}
 	opts.Inputs = inputCopy
+	opts.ReadOnlyAllowlist = ownedSelectors(opts.ReadOnlyAllowlist)
+	opts.Hints = cloneRuntimeHints(opts.Hints)
 	opts.Privacy = EffectivePolicy(opts.Program, opts.Privacy, opts.Inputs)
 	surface := opts.Session.EffectiveSurface()
 	if surface.ValidIdentity() {
@@ -457,7 +470,10 @@ type workResult struct {
 	observeMillis  *uint64
 	sanitizeMillis *uint64
 	// luma is the grid sampled from the sanitized frame; nil without pixels.
-	luma *LumaGrid
+	luma        *LumaGrid
+	target      string
+	nativePath  []uint32
+	ladderOrder []int
 }
 
 // reuseMaxAge bounds how old a retained observation may be when a later step
@@ -553,6 +569,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 	var reviewed [32]byte
 	var reviewedTakeover [32]byte
 	var keeper captureKeeper
+	opts.autoTracker = &autoRecoveryTracker{}
 	var apply func(workflow.Event) ([]workflow.Command, error)
 	lastClock := time.Now()
 	interventionStart := time.Time{}
@@ -752,6 +769,17 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 			}
 		}()
 	}
+	if settle := boundedStartupSettle(opts.Hints, opts.Program.Capability().Limits); settle > 0 && opts.Program.HasUISteps() {
+		timer := time.NewTimer(settle)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			_, reduceErr := apply(interruption("cancel", "caller cancelled"))
+			executionErr = errors.Join(ctx.Err(), reduceErr)
+			return
+		case <-timer.C:
+		}
+	}
 	commands, err := apply(workflow.Event{Kind: "start"})
 	if err != nil {
 		executionErr = err
@@ -825,7 +853,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 					}
 				}
 				if !result.observationRecorded {
-					rec := Record{Kind: "observation", Stage: result.command.Kind, StepKind: result.command.Step.Kind, ActionID: result.command.ActionID, Actor: actor, Epoch: s.Epoch, Observation: &safe, RecoveryID: result.command.RecoveryID, StrategyIndex: result.event.Observation.StrategyIndex}
+					rec := Record{Kind: "observation", Stage: result.command.Kind, StepKind: result.command.Step.Kind, ActionID: result.command.ActionID, Actor: actor, Epoch: s.Epoch, Observation: &safe, RecoveryID: result.command.RecoveryID, StrategyIndex: result.event.Observation.StrategyIndex, Target: result.target, NativePath: result.nativePath, LadderOrder: result.ladderOrder}
 					if err := record(rec); err != nil {
 						executionErr = err
 						continue
@@ -1082,7 +1110,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 				}
 				if control.Kind == "assisted_action" {
 					var err error
-					recoverySelector, err = validateRecovery(control, r.Observation(), opts.Assisted, assistedUsed)
+					recoverySelector, err = validateRecovery(control, r.Observation(), opts.Assisted, assistedUsed, opts.ReadOnlyAllowlist...)
 					if err != nil {
 						if recordErr := record(Record{Kind: "control_refused", Epoch: s.Epoch, Actor: "model_recovery", Reason: err.Error()}); recordErr != nil {
 							executionErr = recordErr
@@ -1113,7 +1141,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 					if err == nil && actor == "model_recovery" {
 						node, resolveErr := opts.Desktop.Resolve(workCtx, capturedSession, a.ObservationID, recoverySelector)
 						err = resolveErr
-						if err == nil && (node.ID != a.TargetID || node.Role != recoverySelector.Role || node.Name != recoverySelector.Name || !node.Enabled) {
+						if err == nil && (node.ID != a.TargetID || !node.Enabled || !nodeMatchesSelector(node, recoverySelector)) {
 							err = errors.New("recovery target changed")
 						}
 					}
@@ -1243,7 +1271,9 @@ func resolveLadder(ctx context.Context, d Desktop, s Session, raw Observation, p
 // returned as errors, because those must stop the run, not retry it; a timeout of
 // the step's own context is a decline.
 func performResolve(ctx context.Context, opts RunOptions, session Session, outputs map[string]workflow.Value, command workflow.Command, kept *retainedObservation) workResult {
+	command, ladder := opts.Hints.apply(command)
 	r := workResult{epoch: session.Epoch, command: command}
+	ladder.note(&r)
 	decline := func(code, reason string) workResult {
 		// A timeout of this step's own context is only a reason not to trust the
 		// reused capture; a caller cancellation still stops the run.
@@ -1271,7 +1301,7 @@ func performResolve(ctx context.Context, opts RunOptions, session Session, outpu
 				if kept.dirtyBounds == nil {
 					return decline("dirty_region", "visual locator invalidated by unknown dirty region")
 				}
-				if RectsOverlap(rung.Visual.Search, *kept.dirtyBounds) {
+				if search, err := currentSearch(kept.safe, rung.Visual); err != nil || RectsOverlap(search, *kept.dirtyBounds) {
 					return decline("dirty_region", "visual anchor overlaps dirty region")
 				}
 			}
@@ -1298,7 +1328,8 @@ func performResolve(ctx context.Context, opts RunOptions, session Session, outpu
 		if err != nil {
 			return decline("unresolved", err.Error())
 		}
-		o.Matches, o.StrategyIndex, o.Visual, o.TargetID, o.Actionable = 1, index, &visual, target.Visual.TargetID, true
+		o.Matches, o.Visual, o.TargetID, o.Actionable = 1, &visual, target.Visual.TargetID, true
+		ladder.stamp(&o, index)
 		r.event = workflow.Event{Kind: "observed", ActionID: command.ActionID, Observation: o, Timings: timings}
 		return r
 	}
@@ -1306,7 +1337,9 @@ func performResolve(ctx context.Context, opts RunOptions, session Session, outpu
 		return decline("unresolved", "resolve returned no node")
 	}
 	node := *target.Node
-	o.Matches, o.StrategyIndex, o.TargetID, o.Actionable = 1, index, node.ID, node.Enabled
+	r.nativePath = node.Handle.OSPath()
+	o.Matches, o.TargetID, o.Actionable = 1, node.ID, node.Enabled
+	ladder.stamp(&o, index)
 	o.Value, err = observedValue(opts, outputs, command, safe, node)
 	if err != nil {
 		return decline("unresolved", err.Error())
@@ -1393,6 +1426,7 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 	if command.Kind == "resolve" {
 		return performResolve(ctx, opts, session, outputs, command, kept)
 	}
+	command, ladder := opts.Hints.apply(command)
 	r := workResult{epoch: session.Epoch, command: command}
 	if command.DelayMillis > 0 {
 		timer := time.NewTimer(time.Duration(command.DelayMillis) * time.Millisecond)
@@ -1431,7 +1465,9 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 			}
 			r.observation.stampResolve(resolveStart)
 			safe := *r.observation
-			o := workflow.Observation{ID: raw.ID, Complete: raw.Complete, Reason: raw.TruncatedReason, Matches: 1, StrategyIndex: index, Target: command.Step.Target}
+			o := workflow.Observation{ID: raw.ID, Complete: raw.Complete, Reason: raw.TruncatedReason, Matches: 1, Target: command.Step.Target}
+			ladder.stamp(&o, index)
+			var nativePath []uint32
 			if target.Visual != nil {
 				visual, err := publicVisualMatch(safe, *target.Visual)
 				if err != nil {
@@ -1447,10 +1483,11 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 				o.TargetID = node.ID
 				o.Actionable = node.Enabled
 				a.TargetID = node.ID
+				nativePath = node.Handle.OSPath()
 			}
 			a.ObservationID = raw.ID
 			r.event = workflow.Event{Kind: "observed", ActionID: command.ActionID, Observation: o}
-			if err := opts.OnRecord(Record{Kind: "observation", Stage: "recovery_resolve", StepKind: command.Step.Kind, ActionID: command.ActionID, Actor: "recovery", Epoch: session.Epoch, Observation: &safe, RecoveryID: command.RecoveryID, StrategyIndex: index}); err != nil {
+			if err := opts.OnRecord(Record{Kind: "observation", Stage: "recovery_resolve", StepKind: command.Step.Kind, ActionID: command.ActionID, Actor: "recovery", Epoch: session.Epoch, Observation: &safe, RecoveryID: command.RecoveryID, StrategyIndex: ladder.index(index), Target: command.Step.Target, NativePath: nativePath, LadderOrder: ladder.order}); err != nil {
 				r.err = err
 				return r
 			}
@@ -1557,12 +1594,14 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 			}
 			r.observation.stampResolve(resolveStart)
 			a.ObservationID = raw.ID
+			var nativePath []uint32
 			if target.Visual != nil {
 				a.TargetID = target.Visual.TargetID
 			} else {
 				a.TargetID = target.Node.ID
+				nativePath = target.Node.Handle.OSPath()
 			}
-			if err := opts.OnRecord(Record{Kind: "observation", Stage: "approval_revalidation", StepKind: command.Step.Kind, ActionID: command.ActionID, Actor: "automation", Epoch: session.Epoch, Observation: r.observation, RecoveryID: command.RecoveryID, StrategyIndex: index}); err != nil {
+			if err := opts.OnRecord(Record{Kind: "observation", Stage: "approval_revalidation", StepKind: command.Step.Kind, ActionID: command.ActionID, Actor: "automation", Epoch: session.Epoch, Observation: r.observation, RecoveryID: command.RecoveryID, StrategyIndex: ladder.index(index), Target: command.Step.Target, NativePath: nativePath, LadderOrder: ladder.order}); err != nil {
 				r.err = err
 				return r
 			}
@@ -1620,8 +1659,31 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 	if command.Kind != "observe_after" {
 		resolveStart := time.Now()
 		target, index, err := resolveLadder(ctx, opts.Desktop, session, raw, opts.Privacy, command.Selector)
+		if err != nil && command.Kind == "observe" && command.RecoveryID == "" {
+			recovered, recErr := tryRuntimeAutoRecovery(ctx, opts, session, raw, command)
+			if recErr != nil {
+				r.err = recErr
+				return r
+			}
+			if recovered {
+				if raw, err = observeDesktop(ctx, opts.Desktop, session, mode); err != nil {
+					r.err = err
+					return r
+				}
+				capturedAt = time.Now()
+				if r.fingerprint, err = r.approval(raw, opts.Privacy, command.Selector); err != nil {
+					r.err = err
+					return r
+				}
+				r.attachSanitizeTiming()
+				o = workflow.Observation{ID: raw.ID, Complete: raw.Complete, Reason: raw.TruncatedReason, Target: command.Step.Target}
+				resolveStart = time.Now()
+				target, index, err = resolveLadder(ctx, opts.Desktop, session, raw, opts.Privacy, command.Selector)
+			}
+		}
 		r.observation.stampResolve(resolveStart)
 		safe = *r.observation
+		ladder.note(&r)
 		if err != nil {
 			reason, matches, handled := ExplainResolve(err, command.Selector.Primary(), raw)
 			if !handled {
@@ -1634,7 +1696,7 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 			o.Value = workflow.Value{Type: "string"}
 		} else {
 			o.Matches = 1
-			o.StrategyIndex = index
+			ladder.stamp(&o, index)
 			if target.Visual != nil {
 				visual, err := publicVisualMatch(safe, *target.Visual)
 				if err != nil {
@@ -1651,6 +1713,7 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 				return r
 			}
 			node := *target.Node
+			r.nativePath = node.Handle.OSPath()
 			o.TargetID = node.ID
 			o.Actionable = node.Enabled
 			o.Value, err = observedValue(opts, outputs, command, safe, node)

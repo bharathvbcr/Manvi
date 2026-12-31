@@ -7,6 +7,19 @@ func ownedSelectors(values []Selector) []Selector {
 			v := *out[i].Visual
 			out[i].Visual = &v
 		}
+		if len(out[i].NativePath) > 0 {
+			out[i].NativePath = append([]uint32(nil), out[i].NativePath...)
+		}
+		if out[i].Backend != nil {
+			b := *out[i].Backend
+			if len(out[i].Backend.Fields) > 0 {
+				b.Fields = make(map[string]string, len(out[i].Backend.Fields))
+				for k, v := range out[i].Backend.Fields {
+					b.Fields[k] = v
+				}
+			}
+			out[i].Backend = &b
+		}
 	}
 	return out
 }
@@ -76,6 +89,12 @@ func ownedRecord(r Record) Record {
 			script.RiskFactors = append([]string(nil), script.RiskFactors...)
 		}
 		r.Script = &script
+	}
+	if len(r.NativePath) > 0 {
+		r.NativePath = append([]uint32(nil), r.NativePath...)
+	}
+	if len(r.LadderOrder) > 0 {
+		r.LadderOrder = append([]int(nil), r.LadderOrder...)
 	}
 	return r
 }

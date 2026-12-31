@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -38,7 +39,7 @@ func (d *testDesktop) Resolve(_ context.Context, _ Session, _ string, selector S
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for _, n := range d.observation.Nodes {
-		if n.Name == selector.Name {
+		if n.Name == selector.Name || (selector.Name == "" && len(selector.NativePath) > 0 && slices.Equal(n.Handle.OSPath(), selector.NativePath)) {
 			return n, nil
 		}
 	}
