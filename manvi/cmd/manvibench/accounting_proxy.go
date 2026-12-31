@@ -360,6 +360,7 @@ func (p *accountingProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		p.steps++
+		turnIdx := p.steps - 1
 		p.inFlight++
 		p.sawAnthropic = p.sawAnthropic || kind == llmEndpointAnthropicMessages
 		p.mu.Unlock()
@@ -377,7 +378,7 @@ func (p *accountingProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = r.Body.Close()
 
 		var modified []byte
-		modified, declaredTools = p.inspectAndNormalizeRequestWithTools(kind, rawReq)
+		modified, declaredTools = p.inspectAndNormalizeRequestTurn(kind, rawReq, turnIdx)
 		outBody = bytes.NewReader(modified)
 		outBodyLen = int64(len(modified))
 	}
@@ -463,11 +464,13 @@ func (p *accountingProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *accountingProxy) inspectAndNormalizeRequest(kind llmEndpointKind, raw []byte) []byte {
-	modified, _ := p.inspectAndNormalizeRequestWithTools(kind, raw)
+	modified, _ := p.inspectAndNormalizeRequestTurn(kind, raw, 0)
 	return modified
 }
 
-func (p *accountingProxy) inspectAndNormalizeRequestWithTools(kind llmEndpointKind, raw []byte) ([]byte, map[string]struct{}) {
+// inspectAndNormalizeRequestTurn returns the request to send for the turnIdx-th
+// model request, counted from 0, and the names of the tools it declares.
+func (p *accountingProxy) inspectAndNormalizeRequestTurn(kind llmEndpointKind, raw []byte, turnIdx int) ([]byte, map[string]struct{}) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return raw, nil
@@ -498,12 +501,20 @@ func (p *accountingProxy) inspectAndNormalizeRequestWithTools(kind llmEndpointKi
 		changed = true
 	}
 	if p.cfg.Seed != nil {
+		// Advance seed by turnIdx (0-based) so each turn gets a distinct deterministic
+		// seed instead of repeating one fixed seed that encourages repetition loops.
+		turnSeed := *p.cfg.Seed + turnIdx
 		if kind == llmEndpointAnthropicMessages {
 			// The format has no seed. llama.cpp takes its other options from here and
 			// drops a top-level one.
-			payload["extra_params"] = map[string]any{"seed": *p.cfg.Seed}
+			ep, _ := payload["extra_params"].(map[string]any)
+			if ep == nil {
+				ep = map[string]any{}
+			}
+			ep["seed"] = turnSeed
+			payload["extra_params"] = ep
 		} else {
-			payload["seed"] = *p.cfg.Seed
+			payload["seed"] = turnSeed
 		}
 		changed = true
 	}

@@ -308,8 +308,12 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 					// Untitled, it spends a model request on naming the session.
 					args = append(args, "--title", "task")
 				}
+				var cfgForwarded map[string]bool
+				if baseURL != "" {
+					cfgForwarded = map[string]bool{"num_ctx": true}
+				}
 				var parity *ParameterParity
-				args, parity = appendProbedPeerFlags(args, req, caps, nil)
+				args, parity = appendProbedPeerFlags(args, req, caps, cfgForwarded)
 				return append(args, "--", prompt), parity
 			},
 			BuildEnv: func(req EpisodeRequest) []string {
@@ -533,6 +537,7 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 						"temperature": true,
 						"top_p":       true,
 						"seed":        true,
+						"num_ctx":     true,
 					}
 				}
 				var parity *ParameterParity
@@ -914,7 +919,9 @@ func (d *ManviCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Dr
 		env = mergeNonCredentialEnv(env, manviCLIFlagEnv(req))
 	}
 	res := runSubprocessWithEnv(ctx, bin, args, req.SandboxDir, req.Timeout, env)
+	pending := 0
 	if proxy != nil {
+		pending = proxy.InFlight()
 		_ = proxy.Close() //nolint:contextcheck // the proxy is shut down after the episode, whose context may have ended
 	}
 	out := newMissingDriverOutcome()
@@ -929,10 +936,16 @@ func (d *ManviCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Dr
 	}
 	// Parse optional NDJSON metrics emitted by `manvi run --json`.
 	parseManviJSONEvents(res.stdout, &out)
-	if !res.timedOut && (res.exitCode == 10 || res.exitCode == 11) {
-		// The turn ended by itself; the code reports the check of its changes.
+	if !res.timedOut && res.exitCode == 10 {
+		// Exit 10 reports a completed turn whose post-turn check failed.
 		out.Finished = true
 		out.StopReason = "end_turn"
+	} else if !res.timedOut && res.exitCode == 11 {
+		// Preserve exit 11 (errVerifyNotRun) distinctly so verification gaps
+		// are never silently masked as normal end_turn completions.
+		out.ExitCode = 11
+		out.Finished = false
+		out.StopReason = "verify_not_run"
 	}
 	if proxy != nil {
 		parity := &ParameterParity{Forwarded: []string{"base_url", "json_output"}}
@@ -945,12 +958,18 @@ func (d *ManviCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Dr
 		if req.TopP != nil {
 			parity.Forwarded = append(parity.Forwarded, "top_p")
 		}
+		if req.NumCtx > 0 {
+			parity.Forwarded = append(parity.Forwarded, "num_ctx")
+		}
 		if req.MaxSteps > 0 {
 			parity.Unsupported = []string{"max_steps"}
 		}
+		slices.Sort(parity.Forwarded)
+		slices.Sort(parity.Unsupported)
 		out.ParameterParity = parity
 	}
 	proxy.MergeInto(&out)
+	markCutOff(&out, pending)
 	return out, nil
 }
 
@@ -1316,6 +1335,9 @@ func claudeDriverOptions(bin, absSandbox string, req EpisodeRequest) (codingagen
 	if req.Seed != nil {
 		parity.Unsupported = append(parity.Unsupported, "seed")
 	}
+	if req.NumCtx > 0 {
+		parity.Unsupported = append(parity.Unsupported, "num_ctx")
+	}
 	slices.Sort(parity.Forwarded)
 	slices.Sort(parity.Unsupported)
 	return opts, parity
@@ -1476,6 +1498,9 @@ func codexDriverOptions(bin, absSandbox string, req EpisodeRequest) (codingagent
 	if req.Seed != nil {
 		parity.Unsupported = append(parity.Unsupported, "seed")
 	}
+	if req.NumCtx > 0 {
+		parity.Unsupported = append(parity.Unsupported, "num_ctx")
+	}
 	slices.Sort(parity.Forwarded)
 	slices.Sort(parity.Unsupported)
 	return opts, parity
@@ -1559,12 +1584,17 @@ func (d *CodexDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Drive
 		return out, nil
 	}
 
-	out, err := drainManagedSession(epCtx, started, req.Model, sess.Effective, sess.Next, sess.Respond, sess.Close)
+	pending := 0
+	out, err := drainManagedSession(epCtx, started, req.Model, sess.Effective, sess.Next, sess.Respond, func() (codingagent.Exit, error) {
+		pending = proxy.InFlight()
+		return sess.Close()
+	})
 	out.ParameterParity = parity
 	if err != nil {
 		return out, err
 	}
 	proxy.MergeInto(&out)
+	markCutOff(&out, pending)
 	return out, nil
 }
 
@@ -1867,7 +1897,9 @@ func (d *GenericCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (
 		}
 	}
 	res := runSubprocessWithEnv(ctx, bin, args, proxyReq.SandboxDir, proxyReq.Timeout, env)
+	pending := 0
 	if proxy != nil {
+		pending = proxy.InFlight()
 		_ = proxy.Close() //nolint:contextcheck // shutting down must outlive the episode's own context
 	}
 	out := newMissingDriverOutcome()
@@ -1887,6 +1919,7 @@ func (d *GenericCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (
 		}
 	}
 	proxy.MergeInto(&out)
+	markCutOff(&out, pending)
 	if proxy != nil && !res.timedOut && proxy.Snapshot().Steps == 0 {
 		// It quit without one model call, typically over a flag or config key this
 		// version rejects, and some exit 0: nothing about the task was measured.
@@ -1978,6 +2011,16 @@ func appendProbedPeerFlags(args []string, req EpisodeRequest, caps ProbedCapabil
 			parity.Forwarded = append(parity.Forwarded, "seed")
 		} else {
 			parity.Unsupported = append(parity.Unsupported, "seed")
+		}
+	}
+	if req.NumCtx > 0 {
+		if flag, ok := caps.Flag("num_ctx"); ok {
+			args = append(args, flag, strconv.Itoa(req.NumCtx))
+			parity.Forwarded = append(parity.Forwarded, "num_ctx")
+		} else if configForwarded["num_ctx"] {
+			parity.Forwarded = append(parity.Forwarded, "num_ctx")
+		} else {
+			parity.Unsupported = append(parity.Unsupported, "num_ctx")
 		}
 	}
 	slices.Sort(parity.Forwarded)
@@ -2917,8 +2960,8 @@ func appendErrSample(samples []string, msg string) []string {
 
 func truncateErr(s string) string {
 	s = strings.TrimSpace(s)
-	if len(s) > 200 {
-		return s[:200]
+	if len(s) > 1000 {
+		return s[:1000]
 	}
 	return s
 }

@@ -34,6 +34,7 @@ type RunnerConfig struct {
 	BenchRoot          string
 	TasksDir           string
 	ManifestPath       string
+	Tier               string
 	ResultsDir         string
 	WorkDir            string
 	Provider           string
@@ -92,9 +93,20 @@ type RunnerConfig struct {
 	// AllowNetworkClone lets --manifest repo tasks clone repo.url
 	// (--allow-network-clone). Off, a run with such a task is refused.
 	AllowNetworkClone bool
-	// Transcripts opts in to writing each episode's scrubbed raw NDJSON
-	// transcript under <outdir>/transcripts/ (--transcripts).
-	Transcripts bool
+	// Transcripts records whether scrubbed raw NDJSON transcripts are enabled
+	// (default on; set DisableTranscripts=true or --transcripts=false to opt out).
+	Transcripts        bool
+	DisableTranscripts bool
+	// SkipPreflight opts out of the pre-sweep confound gate.
+	SkipPreflight bool
+	// RequireNumCtx requires an explicit --num-ctx declaration during preflight.
+	RequireNumCtx bool
+	// PilotTasks, when > 0, runs a pilot calibration subset of N tasks on the
+	// first repeat before executing the rest of the sweep.
+	PilotTasks       int
+	PilotMinPassRate float64
+	PilotMaxCapShare float64
+	PilotAbort       bool
 	// DevMapMode, DevMapBin and DevMapSHA256 select the DevMap lift arm
 	// (--devmap-mode, --devmap-bin, --devmap-sha256).
 	DevMapMode   string
@@ -339,7 +351,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		extProv ExternalSuiteProvenance
 	)
 	if strings.TrimSpace(cfg.ManifestPath) != "" {
-		tasks, extProv, err = LoadManifest(cfg.ManifestPath, cfg.Tasks)
+		tasks, extProv, err = LoadManifestTier(cfg.ManifestPath, cfg.Tasks, cfg.Tier)
 	} else {
 		tasks, err = LoadTasks(cfg.TasksDir, cfg.Tasks)
 	}
@@ -409,7 +421,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 
 	maxSteps := cfg.MaxSteps
 	if maxSteps <= 0 {
-		maxSteps = harnessrun.MaxSteps(reg)
+		maxSteps = max(harnessrun.MaxSteps(reg), defaultBenchMaxSteps)
 	}
 
 	providerName := cfg.Provider
@@ -517,6 +529,35 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	for _, d := range active {
 		activeNames = append(activeNames, d.name)
 		activeByName[d.name] = d
+	}
+
+	if !cfg.SkipPreflight {
+		pfBaseURL := resolvedLocal.BaseURL
+		if pfBaseURL == "" {
+			pfBaseURL = cfg.BaseURL
+		}
+		pfServerVer := resolvedLocal.Version
+		if cfg.ProviderOverride != nil || useReplayDir {
+			pfServerVer = "replay"
+		}
+		pfRep, pfErr := RunPreflight(ctx, PreflightConfig{
+			Provider:           providerName,
+			BaseURL:            pfBaseURL,
+			Runtime:            resolvedLocal.Runtime,
+			ServerVersion:      pfServerVer,
+			RequestedNumCtx:    cfg.NumCtx,
+			RequireNumCtx:      cfg.RequireNumCtx,
+			ActiveHarnesses:    activeNames,
+			OutDir:             outdir,
+			PublishDir:         cfg.PublishDir,
+			DisableTranscripts: cfg.DisableTranscripts,
+		})
+		if pfErr != nil {
+			return RunResult{}, pfErr
+		}
+		for _, w := range pfRep.Warnings {
+			_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] preflight warning: %s\n", w)
+		}
 	}
 
 	schedule, err := BuildInterleavedSchedule(activeNames, tasks, cfg.Repeat, cfg.RepOffset, scheduleMode, cfg.ScheduleSeed)
@@ -635,7 +676,30 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 
 	written := 0
 	kept := 0
-	for _, round := range schedule {
+	pilotLimit := 0
+	if cfg.PilotTasks > 0 {
+		pilotLimit = min(cfg.PilotTasks, len(tasks))
+	}
+	var pilotRows []EpisodeRow
+	pilotChecked := false
+	for roundIdx, round := range schedule {
+		if pilotLimit > 0 && !pilotChecked && roundIdx == pilotLimit {
+			pilotChecked = true
+			pRes := EvaluatePilotCalibration(pilotRows, PilotCalibrationConfig{
+				MinPassRate: cfg.PilotMinPassRate,
+				MaxCapShare: cfg.PilotMaxCapShare,
+			})
+			if !pRes.OK {
+				detail := strings.Join(pRes.Reasons, "; ")
+				if cfg.PilotAbort {
+					return RunResult{}, fmt.Errorf("pilot calibration failed after %d task(s): %s", pilotLimit, detail)
+				}
+				_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] WARNING: pilot calibration failed (%s); continuing because --pilot-abort=false\n", detail)
+			} else {
+				_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] pilot calibration ok: passed=%d/%d (%.1f%%), max_steps_cap=%.1f%%\n",
+					pRes.Passed, pRes.Total, pRes.PassRate*100, pRes.CapShare*100)
+			}
+		}
 		task := taskByName[round.Task]
 		var epSeed *int
 		if cfg.Seed != nil {
@@ -693,6 +757,9 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 			}
 			if _, err := writeEpisodeTranscript(cfg, epDir, task.Meta.Name, round.Rep, payload.Model, transcript); err != nil {
 				return RunResult{}, err
+			}
+			if pilotLimit > 0 && roundIdx < pilotLimit {
+				pilotRows = append(pilotRows, payload.Row)
 			}
 			written++
 			mark := "fail"
@@ -790,6 +857,9 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		NoiseFloor:       noiseFloor,
 		ExecutionOrder:   schedule,
 	}
+	transcriptsEnabled := !cfg.DisableTranscripts
+	validity := EvaluatePublishValidity(report, allRows, &transcriptsEnabled)
+	report.Validity = &validity
 
 	reportPath, err := WriteHeadToHeadReport(outdir, report)
 	if err != nil {
@@ -858,6 +928,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		"harnesses":             harnessStats,
 		"paired_deltas":         pairedDeltas,
 		"noise_floor":           noiseFloor,
+		"validity":              report.Validity,
 		"execution_order":       schedule,
 		"report_path":           reportPath,
 		"outcomes":              outcomes,
@@ -904,15 +975,17 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 			endpointForProv = strings.TrimSpace(cfg.BaseURL)
 		}
 		publishedSummaryPath, err = ExportPublishedRun(cfg.PublishDir, report, summary, PublishOptions{
-			RunID:        cfg.PublishRunID,
-			Title:        cfg.PublishTitle,
-			Provider:     providerName,
-			Host:         runtime.GOOS + "/" + runtime.GOARCH + " (redacted-host)",
-			Model:        modelLabel,
-			Endpoint:     endpointForProv,
-			ToolVersions: toolVersions,
-			Notes:        publishNotes,
-			ParityProbes: parityProbes,
+			RunID:              cfg.PublishRunID,
+			Title:              cfg.PublishTitle,
+			Provider:           providerName,
+			Host:               runtime.GOOS + "/" + runtime.GOARCH + " (redacted-host)",
+			Model:              modelLabel,
+			Endpoint:           endpointForProv,
+			ToolVersions:       toolVersions,
+			Notes:              publishNotes,
+			Episodes:           allRows,
+			TranscriptsEnabled: &transcriptsEnabled,
+			ParityProbes:       parityProbes,
 		})
 		if err != nil {
 			return RunResult{}, fmt.Errorf("export published v1 manifest: %w", err)
@@ -1100,7 +1173,11 @@ func runOneEpisodeWithDriver(
 	} else if len(task.Meta.VerifyCommand) > 0 {
 		verifyRes, verifyErr = VerifyTaskCommand(verifyCtx, task, sandboxDir)
 	} else {
-		verifyRes, verifyErr = VerifySandbox(verifyCtx, cfg.BenchRoot, cfg.TasksDir, task.Meta.Name, sandboxDir, allowUncontained)
+		verifyTasksDir := cfg.TasksDir
+		if task.Dir != "" {
+			verifyTasksDir = filepath.Dir(task.Dir)
+		}
+		verifyRes, verifyErr = VerifySandbox(verifyCtx, cfg.BenchRoot, verifyTasksDir, task.Meta.Name, sandboxDir, allowUncontained)
 	}
 
 	passed := false
