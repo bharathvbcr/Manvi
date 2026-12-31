@@ -858,20 +858,27 @@ fn keyboard_unavailable() -> DesktopError {
 }
 
 /// The new value of a scroll bar after `lines` of the wheel; down is positive, as
-/// for the wheel button of a drive session, and is towards the maximum.
-fn scrolled(current: f64, min: f64, max: f64, step: f64, lines: i32) -> Result<f64> {
+/// for the wheel button of a drive session, and is towards the maximum. `None`
+/// when the bar cannot move: its range comes from the application, so it can be
+/// empty, inverted or not a number.
+fn scrolled([current, min, max, step]: [f64; 4], lines: i32) -> Option<f64> {
     if ![current, min, max].into_iter().all(f64::is_finite) || max <= min {
-        return Err(err(
-            "foreground_mismatch",
-            "The scroll bar reports no usable range",
-        ));
+        return None;
     }
     let step = if step.is_finite() && step > 0.0 {
         step
     } else {
         (max - min) * 0.05
     };
-    Ok((current + step * f64::from(lines)).clamp(min, max))
+    Some((current + step * f64::from(lines)).clamp(min, max))
+}
+
+/// The first scroll bar that can move, and its new value. The bar of a pane whose
+/// content fits has an empty range and must not hide the one that scrolls.
+fn first_scrolled(bars: &[[f64; 4]], lines: i32) -> Option<(usize, f64)> {
+    bars.iter()
+        .enumerate()
+        .find_map(|(i, bar)| Some((i, scrolled(*bar, lines)?)))
 }
 
 /// Whether a scroll bar moves its content up and down. A toolkit that states no
@@ -907,6 +914,7 @@ async fn scroll_in_background(
             .into_iter()
             .take(64),
     );
+    let (mut bars, mut ranges) = (Vec::new(), Vec::new());
     for candidate in &candidates {
         let bar = candidate
             .as_accessible_proxy(connection.connection())
@@ -926,36 +934,45 @@ async fn scroll_in_background(
             continue;
         }
         let value = value_proxy(connection, candidate).await?;
-        let next = scrolled(
+        ranges.push([
             value.current_value().await.map_err(native)?,
             value.minimum_value().await.map_err(native)?,
             value.maximum_value().await.map_err(native)?,
             value.minimum_increment().await.unwrap_or(0.0),
-            lines,
-        )?;
-        return value
-            .set_current_value(next)
-            .await
-            .map_err(|e| native(e).uncertain());
+        ]);
+        bars.push(value);
     }
-    Err(err(
-        "foreground_mismatch",
-        "A background scroll needs an accessible vertical scroll bar",
-    ))
+    let (index, next) = first_scrolled(&ranges, lines).ok_or_else(|| {
+        err(
+            "foreground_mismatch",
+            "A background scroll needs an accessible vertical scroll bar that can move",
+        )
+    })?;
+    bars[index]
+        .set_current_value(next)
+        .await
+        .map_err(|e| native(e).uncertain())
 }
 
 #[cfg(test)]
 #[test]
 fn a_background_scroll_moves_like_the_wheel_and_stays_in_range() {
     // Button 5, wheel down, is what a positive amount presses in drive mode.
-    assert_eq!(scrolled(10.0, 0.0, 100.0, 3.0, 2).unwrap(), 16.0);
-    assert_eq!(scrolled(10.0, 0.0, 100.0, 3.0, -20).unwrap(), 0.0);
-    assert_eq!(scrolled(50.0, 0.0, 100.0, 0.0, 1).unwrap(), 55.0);
-    assert_eq!(scrolled(95.0, 0.0, 100.0, 10.0, 1).unwrap(), 100.0);
+    assert_eq!(scrolled([10.0, 0.0, 100.0, 3.0], 2), Some(16.0));
+    assert_eq!(scrolled([10.0, 0.0, 100.0, 3.0], -20), Some(0.0));
+    assert_eq!(scrolled([50.0, 0.0, 100.0, 0.0], 1), Some(55.0));
+    assert_eq!(scrolled([95.0, 0.0, 100.0, 10.0], 1), Some(100.0));
     // Nothing to scroll: writing a value there would claim input that did nothing.
-    assert!(scrolled(0.0, 0.0, 0.0, 1.0, 1).is_err());
-    assert!(scrolled(0.0, 9.0, 1.0, 1.0, 1).is_err());
-    assert!(scrolled(0.0, 0.0, f64::NAN, 1.0, 1).is_err());
+    let fixed = [
+        [0.0, 0.0, 0.0, 1.0],
+        [0.0, 9.0, 1.0, 1.0],
+        [0.0, 0.0, f64::NAN, 1.0],
+    ];
+    assert_eq!(first_scrolled(&fixed, 1), None);
+    // Such a bar beside one that can move does not stop the scroll.
+    let [empty, inverted, _] = fixed;
+    let bars = [empty, inverted, [10.0, 0.0, 100.0, 3.0]];
+    assert_eq!(first_scrolled(&bars, 2), Some((2, 16.0)));
 }
 
 #[cfg(test)]

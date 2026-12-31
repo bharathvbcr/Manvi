@@ -4,7 +4,7 @@ use crate::{
     input_guard,
     ocr::VisionOcrEngine,
     policy,
-    rules::{self, CharacterKey},
+    rules::{self, Attempt, CharacterKey},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use block2::RcBlock;
@@ -1107,35 +1107,25 @@ fn scroll_in_background(element: &AXUIElement, lines: i32) -> Result<()> {
         let Some(current) = cursor else {
             break;
         };
-        if let Some(bar) = element_attr(&current, "AXVerticalScrollBar")? {
-            for done in 0..lines.unsigned_abs() {
-                let status = unsafe { bar.perform_action(&step) };
-                if status == AXError::Success {
-                    continue;
-                }
-                let failed = err(
-                    "action_failed",
-                    format!("Scroll bar step returned {}", status.0),
+        let bar = element_attr(&current, "AXVerticalScrollBar")?;
+        let attempt = |element: &AXUIElement, action: &CFString| match unsafe {
+            element.perform_action(action)
+        } {
+            AXError::Success => Attempt::Done,
+            AXError::ActionUnsupported | AXError::NotImplemented => Attempt::Unsupported,
+            status => Attempt::Failed(status.0),
+        };
+        match rules::scroll_container(
+            lines.unsigned_abs(),
+            bar.as_deref().map(|bar| || attempt(bar, &step)),
+            || attempt(&current, &page),
+        ) {
+            Attempt::Done => return Ok(()),
+            Attempt::Unsupported => {}
+            Attempt::Failed(status) => {
+                return Err(
+                    err("action_failed", format!("Scrolling returned {status}")).uncertain()
                 );
-                // A bar at its end refuses further steps, as a wheel would do
-                // nothing more.
-                return if done == 0 {
-                    Err(failed.uncertain())
-                } else {
-                    Ok(())
-                };
-            }
-            return Ok(());
-        }
-        match unsafe { current.perform_action(&page) } {
-            AXError::Success => return Ok(()),
-            AXError::ActionUnsupported | AXError::NotImplemented => {}
-            status => {
-                return Err(err(
-                    "action_failed",
-                    format!("Page scroll returned {}", status.0),
-                )
-                .uncertain());
             }
         }
         cursor = element_attr(&current, "AXParent")?;

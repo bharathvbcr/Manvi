@@ -11,6 +11,39 @@ pub(crate) fn scroll_actions(scroll_y: i32) -> (&'static str, &'static str) {
     }
 }
 
+/// The answer of a control to one Accessibility action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Attempt {
+    Done,
+    /// The control has no such action, so nothing happened.
+    Unsupported,
+    /// The status it failed with. It may have moved all the same.
+    Failed(i32),
+}
+
+/// Scrolls one container: `lines` steps of its scroll bar or, without a bar that
+/// can be stepped, one page. Many scroll bars have no step action of their own.
+pub(crate) fn scroll_container(
+    lines: u32,
+    step: Option<impl FnMut() -> Attempt>,
+    page: impl FnOnce() -> Attempt,
+) -> Attempt {
+    let Some(mut step) = step else {
+        return page();
+    };
+    for done in 0..lines {
+        match step() {
+            Attempt::Done => {}
+            // A bar at its end refuses further steps, as a wheel would do
+            // nothing more.
+            _ if done > 0 => break,
+            Attempt::Unsupported => return page(),
+            failed => return failed,
+        }
+    }
+    Attempt::Done
+}
+
 /// The virtual key that types a character on the current layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CharacterKey {
@@ -45,6 +78,33 @@ mod tests {
     fn positive_scrolls_down() {
         assert_eq!(scroll_actions(3), ("AXIncrement", "AXScrollDownByPage"));
         assert_eq!(scroll_actions(-3), ("AXDecrement", "AXScrollUpByPage"));
+    }
+
+    #[test]
+    fn a_scroll_bar_without_steps_leaves_the_page_action() {
+        use Attempt::{Done, Failed, Unsupported};
+        // (answers of the bar, answer of the page action, outcome, pages)
+        for (bar, page, outcome, pages) in [
+            (Some(vec![Done, Done, Done]), Done, Done, 0),
+            (Some(vec![Unsupported]), Done, Done, 1),
+            (Some(vec![Unsupported]), Unsupported, Unsupported, 1),
+            (None, Done, Done, 1),
+            // At its end after one step: that is all there was to scroll.
+            (Some(vec![Done, Failed(-25200)]), Done, Done, 0),
+            // It may have moved, so a page on top could be one scroll too many.
+            (Some(vec![Failed(-25200)]), Done, Failed(-25200), 0),
+        ] {
+            let mut paged = 0;
+            let answers = bar.clone().map(|answers| {
+                let mut answers = answers.into_iter();
+                move || answers.next().unwrap()
+            });
+            let seen = scroll_container(3, answers, || {
+                paged += 1;
+                page
+            });
+            assert_eq!((seen, paged), (outcome, pages), "{bar:?}");
+        }
     }
 
     #[test]
