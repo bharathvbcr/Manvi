@@ -546,10 +546,8 @@ func planAffectedTestsWithChanged(root string, changed, testPaths []string) affe
 		case isCrate && name != "":
 			crates.add(dir, name)
 		case isCrate && w.excludes(home):
-			// Excluded fixture/example crate outside the active workspace.
-		case isCrate && w.complete:
-			// Standalone crate outside active workspace members (e.g. examples/demo_trycmd).
-		default:
+			alone[home] = true
+		default: // including a crate its workspace does not name, which cargo may refuse to test
 			plan.Unsupported = append(plan.Unsupported, file)
 		}
 	}
