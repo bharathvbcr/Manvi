@@ -6,14 +6,15 @@ use crate::{
     gdi::print_window,
     identity::{format_process_identity, resolve_owner_pid},
     input_guard,
+    overlay::is_guide_overlay,
     uia::{build_cache_request, reads_value},
 };
 use desktop_core::{
     ATTACH_SETTLE, Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError,
     InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, Node, PixelRect, Receipt, ResolvedTarget,
-    Result, Screenshot, TreeRead, VisualAnchor, VisualMatch, Window, WorkerRequest,
-    bounded_utf16_text, check_unobscured, encode_screenshot, err, is_no_element, now_ms,
-    observe_requested, revalidate_visual, same_target, settle_attach, validate_state,
+    Result, Screenshot, SessionMode, TreeRead, VisualAnchor, VisualMatch, Window, WorkerRequest,
+    background_text, bounded_utf16_text, check_unobscured, encode_screenshot, err, is_no_element,
+    now_ms, observe_requested, revalidate_visual, same_target, settle_attach, validate_state,
 };
 use serde_json::{Value, json};
 use std::{ffi::c_void, mem::size_of, thread, time::Duration};
@@ -34,11 +35,12 @@ use windows::{
         UI::{
             Accessibility::{
                 CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
-                IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationTreeWalker,
-                IUIAutomationValuePattern, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
-                UIA_ComboBoxControlTypeId, UIA_EditControlTypeId, UIA_InvokePatternId,
-                UIA_RadioButtonControlTypeId, UIA_TextControlTypeId, UIA_ValuePatternId,
-                UIA_WindowControlTypeId,
+                IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationScrollPattern,
+                IUIAutomationTreeWalker, IUIAutomationValuePattern, ScrollAmount_NoAmount,
+                ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, UIA_ButtonControlTypeId,
+                UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_EditControlTypeId,
+                UIA_InvokePatternId, UIA_RadioButtonControlTypeId, UIA_ScrollPatternId,
+                UIA_TextControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
             },
             HiDpi::{
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
@@ -566,6 +568,7 @@ fn unobscured(window: &Window) -> Result<()> {
             if !IsWindowVisible(current).as_bool()
                 || IsIconic(current).as_bool()
                 || is_cloaked(current)
+                || is_guide_overlay(current)
             {
                 continue;
             }
@@ -764,13 +767,14 @@ fn visual_act(
     expected_state: &str,
     expected_nodes: &[Node],
     expected_input: &InputStamp,
+    mode: SessionMode,
 ) -> Result<Receipt> {
     input_guard::check(expected_input)?;
     let fresh = window_info(hwnd(window.window_id)?)?;
     if fresh.process_identity != window.process_identity
         || !fresh.bounds.near(window.bounds, 0.0)
         || fresh.scale != window.scale
-        || !fresh.foreground
+        || (mode != SessionMode::DryRun && !fresh.foreground)
     {
         return Err(err(
             "window_changed",
@@ -787,6 +791,9 @@ fn visual_act(
     validate_state(expected_nodes, &nodes, expected_state)?;
     let image = capture(&fresh)?;
     let (x, y) = revalidate_visual(&fresh, &image, expected_nodes, anchor, visual, action)?;
+    if mode == SessionMode::DryRun {
+        return Ok(Receipt::dry_run(action));
+    }
     visual_recipient(&fresh, x, y)?;
     let events = pointer_events(x, y, &ActionKind::Click, None)?;
     let dispatched_at_ms = now_ms();
@@ -824,6 +831,84 @@ fn visual_act(
     })
 }
 
+/// Typing and scrolling through UI Automation alone.
+fn act_in_background(
+    automation: &Automation,
+    element: &IUIAutomationElement,
+    target: &Node,
+    action: &Action,
+    expected_input: &InputStamp,
+) -> Result<()> {
+    match action.kind {
+        ActionKind::TypeText => {
+            // A password field answers with an empty value, which would then
+            // replace what is in it.
+            let pattern = unsafe {
+                element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            }
+            .ok()
+            .filter(|p| {
+                !target.password && unsafe { p.CurrentIsReadOnly() }.is_ok_and(|r| !r.as_bool())
+            })
+            .ok_or_else(|| {
+                err(
+                    "foreground_mismatch",
+                    "Background typing needs an editable field that is not a password",
+                )
+            })?;
+            let existing = bounded_utf16_text(&unsafe { pattern.CurrentValue() }.map_err(native)?)?;
+            let text = BSTR::from(background_text(Some(existing), action.text.as_deref())?);
+            input_guard::check(expected_input)?;
+            unsafe { pattern.SetValue(&text) }.map_err(|e| native(e).uncertain())
+        }
+        ActionKind::Scroll => {
+            input_guard::check(expected_input)?;
+            scroll_in_background(automation, element, action.scroll_y.unwrap_or(0))
+        }
+        _ => Err(err(
+            "foreground_mismatch",
+            "A background session cannot use the pointer",
+        )),
+    }
+}
+
+/// Scrolls the nearest container that scrolls vertically.
+fn scroll_in_background(
+    automation: &Automation,
+    element: &IUIAutomationElement,
+    lines: i32,
+) -> Result<()> {
+    let amount = if lines < 0 {
+        ScrollAmount_SmallIncrement
+    } else {
+        ScrollAmount_SmallDecrement
+    };
+    let mut cursor = Some(element.clone());
+    for _ in 0..8 {
+        let Some(current) = cursor else {
+            break;
+        };
+        let pattern = unsafe {
+            current.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+        }
+        .ok()
+        .filter(|p| unsafe { p.CurrentVerticallyScrollable() }.is_ok_and(|v| v.as_bool()));
+        if let Some(pattern) = pattern {
+            for _ in 0..lines.unsigned_abs() {
+                unsafe { pattern.Scroll(ScrollAmount_NoAmount, amount) }
+                    .map_err(|e| native(e).uncertain())?;
+            }
+            return Ok(());
+        }
+        cursor = walked(unsafe { automation.walker.GetParentElement(&current) })?;
+    }
+    Err(err(
+        "foreground_mismatch",
+        "A background scroll needs UI Automation scroll support",
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn act(
     automation: &Automation,
     window: &Window,
@@ -832,6 +917,7 @@ fn act(
     expected_state: &str,
     expected_nodes: &[Node],
     expected_input: &InputStamp,
+    mode: SessionMode,
 ) -> Result<Receipt> {
     input_guard::check(expected_input)?;
     action.validate()?;
@@ -854,11 +940,16 @@ fn act(
     }
     validate_state(expected_nodes, &nodes, expected_state)?;
     let element = automation.target(&fresh, target)?;
+    if mode == SessionMode::DryRun {
+        return Ok(Receipt::dry_run(action));
+    }
     let dispatched_at_ms = now_ms();
-    let physical = matches!(
-        action.kind,
-        ActionKind::TypeText | ActionKind::Click | ActionKind::Scroll
-    );
+    let background = mode == SessionMode::Background;
+    let physical = !background
+        && matches!(
+            action.kind,
+            ActionKind::TypeText | ActionKind::Click | ActionKind::Scroll
+        );
     unsafe {
         match action.kind {
             ActionKind::Press => {
@@ -882,6 +973,9 @@ fn act(
                     .map_err(native)?
                     .SetValue(&text)
                     .map_err(|e| native(e).uncertain())?;
+            }
+            ActionKind::TypeText | ActionKind::Click | ActionKind::Scroll if background => {
+                act_in_background(automation, &element, target, action, expected_input)?;
             }
             ActionKind::TypeText | ActionKind::Click | ActionKind::Scroll => {
                 if !fresh.foreground || GetForegroundWindow() != hwnd(window.window_id)? {
@@ -1109,6 +1203,7 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
             let expected_state = request
                 .expected_state
                 .ok_or_else(|| err("invalid_request", "Expected observation state required"))?;
+            request.mode.admit(&target)?;
             let receipt = match target {
                 ResolvedTarget::Semantic { node } => act(
                     &automation,
@@ -1118,6 +1213,7 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                     &expected_state,
                     &expected_nodes,
                     &expected_input,
+                    request.mode,
                 )?,
                 ResolvedTarget::Visual { visual } => visual_act(
                     &automation,
@@ -1130,6 +1226,7 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                     &expected_state,
                     &expected_nodes,
                     &expected_input,
+                    request.mode,
                 )?,
             };
             serde_json::to_value(receipt).map_err(|e| err("serialization", e.to_string()))

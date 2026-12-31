@@ -8,3 +8,7 @@ mod platform;
 mod policy;
 #[cfg(target_os = "macos")]
 pub use platform::execute;
+#[cfg(target_os = "macos")]
+mod overlay;
+#[cfg(target_os = "macos")]
+pub use overlay::run_overlay_worker;

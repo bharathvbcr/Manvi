@@ -2,6 +2,7 @@
 mod capture_flow;
 mod frame;
 pub mod ocr;
+mod overlay;
 mod privacy;
 mod visual;
 pub use capture_flow::{
@@ -11,6 +12,7 @@ pub use capture_flow::{
 };
 pub use frame::{BgraFrame, MAX_SCREENSHOT_BYTES, encode_screenshot};
 pub use ocr::{OCR_TEXT_SOURCE, OcrEngine};
+pub use overlay::{Overlay, OverlaySurface, serve_overlay};
 pub use privacy::{
     CapturePlan, PASSWORD_MANAGER_APPS, PASSWORD_MANAGER_TITLES, TargetBinding, VisibleWindow,
     blackout_rgba, hidden_after_grab, is_password_manager, is_password_node, mask_password_fields,
@@ -100,11 +102,57 @@ impl Response {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionMode {
+    #[default]
+    Drive,
+    DryRun,
+    Background,
+    Guide,
+}
+
+impl SessionMode {
+    /// Refuses an action that this mode never dispatches, before anything is
+    /// touched.
+    pub fn admit(self, target: &ResolvedTarget) -> Result<()> {
+        match (self, target) {
+            (Self::Guide, _) => Err(err(
+                "mode_violation",
+                "Guide sessions cannot dispatch input actions",
+            )),
+            (Self::Background, ResolvedTarget::Visual { .. }) => Err(err(
+                "foreground_mismatch",
+                "A visual action needs the pointer and the foreground window",
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The whole new value of a field a background session types into. Setting a
+/// value replaces it, so what is there must be known.
+pub fn background_text(existing: Option<String>, typed: Option<&str>) -> Result<String> {
+    let typed = typed.ok_or_else(|| err("invalid_action", "Text required"))?;
+    let mut text = existing.ok_or_else(|| {
+        err(
+            "foreground_mismatch",
+            "Background typing needs a field whose value can be read",
+        )
+    })?;
+    text.push_str(typed);
+    if text.len() > MAX_TEXT_BYTES {
+        return Err(err("attribute_limit", "Combined text exceeds byte limit"));
+    }
+    Ok(text)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Delivery {
     NotSent,
     Sent,
+    DryRun,
     Unknown,
 }
 
@@ -516,6 +564,9 @@ pub struct Attach {
     /// Trusted host navigation: raise the unique attached window before admission.
     #[serde(default)]
     pub focus: bool,
+    /// Execution mode enforced by the broker for the lifetime of this session.
+    #[serde(default)]
+    pub mode: SessionMode,
     /// Trusted host policy; only these exact named controls allow read-effect input without approval.
     #[serde(default)]
     pub read_only_targets: Vec<Selector>,
@@ -649,10 +700,26 @@ pub struct Receipt {
     pub input_stamp: Option<InputStamp>,
 }
 
+impl Receipt {
+    /// Every check of the action passed and nothing was dispatched.
+    pub fn dry_run(action: &Action) -> Self {
+        Self {
+            action_id: action.action_id.clone(),
+            delivery: Delivery::DryRun,
+            dispatched_at_ms: now_ms(),
+            verified: false,
+            pointer_motion: false,
+            input_stamp: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct WorkerRequest {
     pub op: String,
     pub broker_pid: Option<u32>,
+    #[serde(default)]
+    pub mode: SessionMode,
     pub attach: Option<Attach>,
     pub window: Option<Window>,
     pub action: Option<Action>,
@@ -1158,5 +1225,80 @@ mod tests {
         let err = check_unobscured(rect(0.0, 0.0, 0.0, 100.0), []).unwrap_err();
         assert_eq!(err.code, "geometry_invalid");
         assert_eq!(err.delivery, Delivery::NotSent);
+    }
+
+    #[test]
+    fn session_mode_and_dry_run_delivery_serialize_as_snake_case() {
+        assert_eq!(SessionMode::default(), SessionMode::Drive);
+        assert_eq!(
+            serde_json::to_string(&SessionMode::DryRun).unwrap(),
+            "\"dry_run\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SessionMode::Background).unwrap(),
+            "\"background\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SessionMode::Guide).unwrap(),
+            "\"guide\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Delivery::DryRun).unwrap(),
+            "\"dry_run\""
+        );
+        let attach: Attach = serde_json::from_str(r#"{"pid":42}"#).unwrap();
+        assert_eq!(attach.mode, SessionMode::Drive);
+        let attach_bg: Attach = serde_json::from_str(r#"{"pid":42,"mode":"background"}"#).unwrap();
+        assert_eq!(attach_bg.mode, SessionMode::Background);
+    }
+
+    #[test]
+    fn modes_admit_only_what_they_can_do() {
+        let semantic = ResolvedTarget::Semantic {
+            node: Node::default(),
+        };
+        let code =
+            |mode: SessionMode, target: &ResolvedTarget| mode.admit(target).map_err(|e| e.code);
+        for mode in [
+            SessionMode::Drive,
+            SessionMode::DryRun,
+            SessionMode::Background,
+        ] {
+            code(mode, &semantic).unwrap();
+        }
+        assert_eq!(
+            code(SessionMode::Guide, &semantic).unwrap_err(),
+            "mode_violation"
+        );
+        let visual: ResolvedTarget = serde_json::from_value(serde_json::json!({
+            "kind": "visual",
+            "visual": {
+                "target_id": "v", "anchor_sha256": "",
+                "matched": {"x": 0, "y": 0, "width": 8, "height": 8},
+                "screen_bounds": {"x": 0.0, "y": 0.0, "width": 8.0, "height": 8.0}
+            }
+        }))
+        .unwrap();
+        code(SessionMode::DryRun, &visual).unwrap();
+        assert_eq!(
+            code(SessionMode::Background, &visual).unwrap_err(),
+            "foreground_mismatch"
+        );
+    }
+
+    #[test]
+    fn background_typing_appends_and_never_overwrites_what_it_cannot_read() {
+        let typed = background_text(Some("Ada".into()), Some(" L")).unwrap();
+        assert_eq!(typed, "Ada L");
+        assert_eq!(
+            background_text(None, Some("x")).unwrap_err().code,
+            "foreground_mismatch"
+        );
+        assert_eq!(
+            background_text(Some("a".repeat(MAX_TEXT_BYTES)), Some("x"))
+                .unwrap_err()
+                .code,
+            "attribute_limit"
+        );
     }
 }

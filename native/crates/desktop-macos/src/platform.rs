@@ -6,9 +6,9 @@ use block2::RcBlock;
 use desktop_core::{
     ATTACH_SETTLE, Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError,
     InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, Receipt,
-    ResolvedTarget, Result, Screenshot, TreeRead, VisualAnchor, VisualMatch, Window, WorkerRequest,
-    check_unobscured, err, now_ms, observe_requested, revalidate_visual, same_target,
-    settle_attach, validate_state,
+    ResolvedTarget, Result, Screenshot, SessionMode, TreeRead, VisualAnchor, VisualMatch, Window,
+    WorkerRequest, background_text, check_unobscured, err, now_ms, observe_requested,
+    revalidate_visual, same_target, settle_attach, validate_state,
 };
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
 use objc2::{AnyThread, MainThreadMarker};
@@ -21,7 +21,7 @@ use objc2_application_services::{
 };
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFRunLoop, CFString, CFType, CGPoint,
-    CGRect, CGSize, kCFRunLoopDefaultMode,
+    CGRect, CGSize, Type, kCFRunLoopDefaultMode,
 };
 use objc2_core_graphics::{
     CGImage, CGPreflightScreenCaptureAccess, CGRectMakeWithDictionaryRepresentation,
@@ -886,6 +886,7 @@ fn visual_recipient(root: &AXUIElement, window: &Window, x: f64, y: f64) -> Resu
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn visual_act(
     window: &Window,
     visual: &VisualMatch,
@@ -894,6 +895,7 @@ fn visual_act(
     expected_state: &str,
     expected_nodes: &[Node],
     expected_input: &InputStamp,
+    mode: SessionMode,
 ) -> Result<Receipt> {
     input_guard::check(expected_input)?;
     let fresh = current_window(window)?;
@@ -919,7 +921,7 @@ fn visual_act(
         ));
     }
     let (root, nodes, complete, foreground) = tree(&captured)?;
-    if !complete || !foreground {
+    if !complete || (mode != SessionMode::DryRun && !foreground) {
         return Err(err(
             "foreground_mismatch",
             "Visual action requires a complete observation of the foreground window",
@@ -933,6 +935,9 @@ fn visual_act(
         )
     })?;
     let (x, y) = revalidate_visual(&captured, &image, expected_nodes, anchor, visual, action)?;
+    if mode == SessionMode::DryRun {
+        return Ok(Receipt::dry_run(action));
+    }
     check_unoccluded(&captured, visual.screen_bounds)?;
     visual_recipient(&root, &captured, x, y)?;
     let mut input = Enigo::new(&Settings {
@@ -979,6 +984,98 @@ fn visual_act(
     })
 }
 
+/// Typing and scrolling through Accessibility alone; true when the pointer moved
+/// meanwhile.
+fn act_in_background(
+    element: &AXUIElement,
+    node: &Node,
+    action: &Action,
+    expected_input: &InputStamp,
+) -> Result<bool> {
+    let motion = || {
+        Ok::<_, DesktopError>(
+            input_guard::check_semantic(expected_input)?
+                == input_guard::Interference::PointerMotion,
+        )
+    };
+    match action.kind {
+        ActionKind::TypeText => {
+            if !node.editable || node.password {
+                return Err(err(
+                    "foreground_mismatch",
+                    "Background typing needs an editable field that is not a password",
+                ));
+            }
+            let text = background_text(string_attr(element, "AXValue")?, action.text.as_deref())?;
+            let moved = motion()?;
+            let status = unsafe {
+                element.set_attribute_value(
+                    &CFString::from_str("AXValue"),
+                    CFString::from_str(&text).as_ref(),
+                )
+            };
+            if status != AXError::Success {
+                return Err(DesktopError::new(
+                    "action_failed",
+                    format!("AXValue write returned {}", status.0),
+                )
+                .uncertain());
+            }
+            Ok(moved)
+        }
+        ActionKind::Scroll => {
+            let moved = motion()?;
+            scroll_in_background(element, action.scroll_y.unwrap_or(0))?;
+            Ok(moved)
+        }
+        _ => Err(err(
+            "foreground_mismatch",
+            "A background session cannot use the pointer",
+        )),
+    }
+}
+
+/// Steps the vertical scroll bar of the nearest container that has one.
+fn scroll_in_background(element: &AXUIElement, lines: i32) -> Result<()> {
+    let step = CFString::from_str(if lines < 0 {
+        "AXIncrement"
+    } else {
+        "AXDecrement"
+    });
+    let mut cursor = Some(element.retain());
+    for _ in 0..8 {
+        let Some(current) = cursor else {
+            break;
+        };
+        if let Some(bar) = element_attr(&current, "AXVerticalScrollBar")? {
+            for done in 0..lines.unsigned_abs() {
+                let status = unsafe { bar.perform_action(&step) };
+                if status == AXError::Success {
+                    continue;
+                }
+                let failed = err(
+                    "action_failed",
+                    format!("Scroll bar step returned {}", status.0),
+                );
+                // A bar at its end refuses further steps, as a wheel would do
+                // nothing more.
+                return if done == 0 {
+                    Err(failed.uncertain())
+                } else {
+                    Ok(())
+                };
+            }
+            return Ok(());
+        }
+        cursor = element_attr(&current, "AXParent")?;
+    }
+    Err(err(
+        "foreground_mismatch",
+        "A background scroll needs an accessible vertical scroll bar",
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn act(
     window: &Window,
     expected: &Node,
@@ -986,6 +1083,7 @@ fn act(
     expected_state: &str,
     expected_nodes: &[Node],
     expected_input: &InputStamp,
+    mode: SessionMode,
 ) -> Result<Receipt> {
     // Element-addressed AX actions do not depend on where the pointer is, so
     // bare motion is recorded and the target revalidated below instead of
@@ -1033,6 +1131,9 @@ fn act(
             "Target changed during action preparation",
         ));
     }
+    if mode == SessionMode::DryRun {
+        return Ok(Receipt::dry_run(action));
+    }
     let dispatch = now_ms();
     match action.kind {
         ActionKind::Press => {
@@ -1069,6 +1170,11 @@ fn act(
                 )
                 .uncertain());
             }
+        }
+        ActionKind::TypeText | ActionKind::Click | ActionKind::Scroll
+            if mode == SessionMode::Background =>
+        {
+            pointer_motion |= act_in_background(&element, &final_node, action, expected_input)?;
         }
         ActionKind::TypeText | ActionKind::Click | ActionKind::Scroll => {
             if !foreground {
@@ -1289,6 +1395,7 @@ fn execute_in_pool(request: WorkerRequest) -> Result<Value> {
             let expected_state = request
                 .expected_state
                 .ok_or_else(|| err("invalid_request", "Expected observation state required"))?;
+            request.mode.admit(&target)?;
             let receipt = match target {
                 ResolvedTarget::Semantic { node } => act(
                     &window,
@@ -1297,6 +1404,7 @@ fn execute_in_pool(request: WorkerRequest) -> Result<Value> {
                     &expected_state,
                     &expected_nodes,
                     &expected_input,
+                    request.mode,
                 )?,
                 ResolvedTarget::Visual { visual } => visual_act(
                     &window,
@@ -1308,6 +1416,7 @@ fn execute_in_pool(request: WorkerRequest) -> Result<Value> {
                     &expected_state,
                     &expected_nodes,
                     &expected_input,
+                    request.mode,
                 )?,
             };
             serde_json::to_value(receipt)

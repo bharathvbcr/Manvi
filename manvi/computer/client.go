@@ -132,12 +132,43 @@ type Selector struct {
 	Identifier   string                 `json:"identifier,omitempty"`
 	AncestorName string                 `json:"ancestor_name,omitempty"`
 }
+
+// SessionMode governs how the native broker and runner interact with the target window.
+type SessionMode string
+
+const (
+	ModeDrive      SessionMode = "drive"
+	ModeDryRun     SessionMode = "dry_run"
+	ModeBackground SessionMode = "background"
+	ModeGuide      SessionMode = "guide"
+)
+
+// NormalizeSessionMode validates and normalizes a session mode, defaulting empty to ModeDrive.
+func NormalizeSessionMode(mode SessionMode) (SessionMode, error) {
+	switch mode {
+	case "", ModeDrive:
+		return ModeDrive, nil
+	case ModeDryRun, ModeBackground, ModeGuide:
+		return mode, nil
+	default:
+		return "", fmt.Errorf("unsupported session mode %q", mode)
+	}
+}
+
+// Overlay describes a non-interactive click-through guide highlight rendered over the target window.
+type Overlay struct {
+	Bounds Bounds `json:"bounds"`
+	Label  string `json:"label"`
+}
+
 type Session struct {
 	ID          string `json:"session_id"`
 	RunID       string `json:"run_id"`
 	Epoch       uint64 `json:"epoch"`
 	Window      Window `json:"window"`
 	ScreenDelta bool   `json:"-"`
+	// Mode is what the broker enforces for this session.
+	Mode SessionMode `json:"mode,omitempty"`
 }
 
 // HasCapability reports whether the broker negotiated capability cap for s.
@@ -499,6 +530,7 @@ func (c *Client) cancelReadOnly(ctx context.Context, targetID string, session *S
 //	pause                                    fences actions; a late pause leaves later
 //	                                         actions refused on a stale epoch, never performed.
 //	detach                                   ends the session; a late detach performs no input.
+//	overlay                                  draws a highlight that takes no input.
 //
 // Retired on cancel: act and human_act (input), approve (grants authority to
 // act), attach (it may focus the window, and an uncertain attachment must not be
@@ -510,6 +542,7 @@ var readOnlyOps = map[string]bool{
 	"observe":        true,
 	"resolve":        true,
 	"resolve_target": true,
+	"overlay":        true,
 	"pause":          true,
 	"detach":         true,
 }
@@ -563,34 +596,53 @@ func HasPreEncodePasswordMasking(probe json.RawMessage) bool {
 	return parsed.ScreenCapture.PreEncodePasswordMasking
 }
 func (c *Client) Attach(ctx context.Context, runID string, pid uint32, readOnly []Selector) (Session, error) {
-	return c.attach(ctx, runID, pid, readOnly, false)
+	return c.attach(ctx, runID, pid, readOnly, ModeDrive, false)
 }
 
 // AttachFocused explicitly authorizes focusing the selected application's window
 // before attachment. This avoids capturing an unfocused Stage Manager thumbnail.
 func (c *Client) AttachFocused(ctx context.Context, runID string, pid uint32, readOnly []Selector) (Session, error) {
-	return c.attach(ctx, runID, pid, readOnly, true)
+	return c.attach(ctx, runID, pid, readOnly, ModeDrive, true)
 }
 
-func (c *Client) attach(ctx context.Context, runID string, pid uint32, readOnly []Selector, focus bool) (Session, error) {
+// AttachWithMode attaches to the target PID with an explicit SessionMode.
+// Non-drive modes never activate the target window and reject focus=true.
+func (c *Client) AttachWithMode(ctx context.Context, runID string, pid uint32, readOnly []Selector, mode SessionMode, focus bool) (Session, error) {
+	return c.attach(ctx, runID, pid, readOnly, mode, focus)
+}
+
+func (c *Client) attach(ctx context.Context, runID string, pid uint32, readOnly []Selector, mode SessionMode, focus bool) (Session, error) {
 	if runID == "" || pid == 0 {
 		return Session{}, errors.New("run identity and target PID required")
+	}
+	normalized, err := NormalizeSessionMode(mode)
+	if err != nil {
+		return Session{}, err
+	}
+	if normalized != ModeDrive && focus {
+		return Session{}, fmt.Errorf("focus on attach is not permitted in %s mode", normalized)
 	}
 	if readOnly == nil {
 		readOnly = []Selector{}
 	}
+	// Drive is not named: a broker from before modes existed refuses the field.
+	wireMode := normalized
+	if normalized == ModeDrive {
+		wireMode = ""
+	}
 	payload, err := json.Marshal(struct {
-		PID          uint32     `json:"pid"`
-		ReadOnly     []Selector `json:"read_only_targets"`
-		Focus        bool       `json:"focus"`
-		Capabilities []string   `json:"capabilities,omitempty"`
-	}{pid, readOnly, focus, []string{CapabilityScreenDelta}})
+		PID          uint32      `json:"pid"`
+		ReadOnly     []Selector  `json:"read_only_targets"`
+		Focus        bool        `json:"focus"`
+		Capabilities []string    `json:"capabilities,omitempty"`
+		Mode         SessionMode `json:"mode,omitempty"`
+	}{pid, readOnly, focus, []string{CapabilityScreenDelta}, wireMode})
 	if err != nil {
 		return Session{}, err
 	}
 	s := Session{RunID: runID}
 	raw, err := c.Call(ctx, "attach", &s, payload)
-	if err != nil && isUnknownCapabilitiesField(err) {
+	if err != nil && normalized == ModeDrive && isUnknownCapabilitiesField(err) {
 		legacyPayload, merr := json.Marshal(struct {
 			PID      uint32     `json:"pid"`
 			ReadOnly []Selector `json:"read_only_targets"`
@@ -605,10 +657,11 @@ func (c *Client) attach(ctx context.Context, runID string, pid uint32, readOnly 
 		return s, err
 	}
 	var reply struct {
-		ID           string   `json:"session_id"`
-		Epoch        uint64   `json:"epoch"`
-		Window       Window   `json:"window"`
-		Capabilities []string `json:"capabilities,omitempty"`
+		ID           string      `json:"session_id"`
+		Epoch        uint64      `json:"epoch"`
+		Window       Window      `json:"window"`
+		Mode         SessionMode `json:"mode"`
+		Capabilities []string    `json:"capabilities,omitempty"`
 	}
 	if err := json.Unmarshal(raw, &reply); err != nil {
 		return s, err
@@ -626,7 +679,28 @@ func (c *Client) attach(ctx context.Context, runID string, pid uint32, readOnly 
 	if s.ID == "" || s.Epoch == 0 || s.Window.PID != pid {
 		return s, errors.New("invalid native attachment identity")
 	}
+	if s.Mode, err = NormalizeSessionMode(reply.Mode); err != nil || s.Mode != normalized {
+		// It would perform what this session asked only to rehearse or point at.
+		return s, fmt.Errorf("broker attached in %q mode instead of %q", reply.Mode, normalized)
+	}
 	return s, nil
+}
+
+// Overlay renders or clears (when overlay is nil) a click-through guide highlight
+// over the attached window. Only valid in ModeGuide sessions.
+func (c *Client) Overlay(ctx context.Context, s Session, overlay *Overlay) error {
+	var request any = struct {
+		Clear bool `json:"clear"`
+	}{true}
+	if overlay != nil {
+		request = overlay
+	}
+	payload, err := json.Marshal(request)
+	if err != nil {
+		return err
+	}
+	_, err = c.Call(ctx, "overlay", &s, payload)
+	return err
 }
 
 func (c *Client) Focus(ctx context.Context, s Session) (Session, error) {

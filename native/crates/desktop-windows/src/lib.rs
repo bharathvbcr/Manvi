@@ -7,6 +7,10 @@ mod platform;
 #[cfg(target_os = "windows")]
 pub use platform::execute;
 #[cfg(target_os = "windows")]
+mod overlay;
+#[cfg(target_os = "windows")]
+pub use overlay::run_overlay_worker;
+#[cfg(target_os = "windows")]
 mod frame;
 #[cfg(target_os = "windows")]
 mod gdi;

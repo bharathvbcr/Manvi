@@ -2,6 +2,7 @@
 //! and session-type detection. Wayland is refused (see `wayland`).
 use crate::{
     input_guard::{self, Interference, X11InputGuard},
+    overlay::GUIDE_OVERLAY_ATOM,
     portal::{PortalAvailability, probe_portal},
     pw::pipewire_available,
     session::SessionKind,
@@ -11,16 +12,16 @@ use atspi::{
     AccessibilityConnection, CoordType, Interface, ObjectRefOwned, Role, State,
     proxy::{
         accessible::ObjectRefExt, action::ActionProxy, component::ComponentProxy,
-        editable_text::EditableTextProxy, text::TextProxy,
+        editable_text::EditableTextProxy, text::TextProxy, value::ValueProxy,
     },
     zbus::{self, proxy::CacheProperties},
 };
 use desktop_core::{
     ATTACH_SETTLE, Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError,
     InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, Receipt,
-    ResolvedTarget, Result, Screenshot, TreeRead, VisualAnchor, VisualMatch, Window, WorkerRequest,
-    bounded_text, check_unobscured, encode_screenshot, err, now_ms, observe_requested,
-    revalidate_visual, same_target, settle_attach, validate_state,
+    ResolvedTarget, Result, Screenshot, SessionMode, TreeRead, VisualAnchor, VisualMatch, Window,
+    WorkerRequest, bounded_text, check_unobscured, encode_screenshot, err, now_ms,
+    observe_requested, revalidate_visual, same_target, settle_attach, validate_state,
 };
 use serde_json::{Value, json};
 use std::{
@@ -61,9 +62,10 @@ struct Display {
     connection: RustConnection,
     root: u32,
     input_guard: X11InputGuard,
+    mode: SessionMode,
 }
 impl Display {
-    fn new() -> Result<Self> {
+    fn new(mode: SessionMode) -> Result<Self> {
         if SessionKind::detect() == SessionKind::Wayland {
             return Err(wayland::refuse());
         }
@@ -74,6 +76,7 @@ impl Display {
             connection,
             root,
             input_guard,
+            mode,
         })
     }
     fn snapshot_input(&self) -> Result<InputStamp> {
@@ -219,6 +222,10 @@ impl Display {
         }
         Ok(count)
     }
+    /// Whether `id` is the highlight of a guide session.
+    fn is_guide_overlay(&self, id: u32) -> Result<bool> {
+        Ok(self.cardinal(id, GUIDE_OVERLAY_ATOM)?.first() == Some(&1))
+    }
     fn unobscured(&self, window: &Window) -> Result<()> {
         let mut top = u32::try_from(window.window_id).map_err(native)?;
         for _ in 0..64 {
@@ -258,6 +265,12 @@ impl Display {
                 .reply()
                 .map_err(native)?;
             if attrs.map_state != MapState::VIEWABLE || attrs.class == WindowClass::INPUT_ONLY {
+                continue;
+            }
+            // Its own highlight is meant to be over the window of a guide
+            // session. Every other mode treats it like any window above: it
+            // would be part of the captured pixels.
+            if self.mode == SessionMode::Guide && self.is_guide_overlay(*id)? {
                 continue;
             }
             let geometry = self
@@ -476,6 +489,7 @@ macro_rules! proxy_builder {
 proxy_builder!(component, ComponentProxy);
 proxy_builder!(action_proxy, ActionProxy);
 proxy_builder!(text_proxy, TextProxy);
+proxy_builder!(value_proxy, ValueProxy);
 proxy_builder!(editable_proxy, EditableTextProxy);
 async fn extents(connection: &AccessibilityConnection, object: &ObjectRefOwned) -> Result<Bounds> {
     let (x, y, w, h) = component(connection, object)
@@ -804,6 +818,98 @@ async fn tree(
     }
     Ok((nodes, objects, complete))
 }
+fn keyboard_unavailable() -> DesktopError {
+    err(
+        "foreground_mismatch",
+        "A background session needs AT-SPI EditableText and cannot use the keyboard",
+    )
+}
+
+/// The new value of a scroll bar after `lines` of the wheel; up is positive.
+fn scrolled(current: f64, min: f64, max: f64, step: f64, lines: i32) -> Result<f64> {
+    if ![current, min, max].into_iter().all(f64::is_finite) || max <= min {
+        return Err(err(
+            "foreground_mismatch",
+            "The scroll bar reports no usable range",
+        ));
+    }
+    let step = if step.is_finite() && step > 0.0 {
+        step
+    } else {
+        (max - min) * 0.05
+    };
+    Ok((current - step * f64::from(lines)).clamp(min, max))
+}
+
+/// Moves the vertical scroll bar that is the target or one of its children. Any
+/// other control with a value, such as a slider, would change what it means.
+async fn scroll_in_background(
+    connection: &AccessibilityConnection,
+    object: &ObjectRefOwned,
+    lines: i32,
+) -> Result<()> {
+    let proxy = object
+        .as_accessible_proxy(connection.connection())
+        .await
+        .map_err(native)?;
+    let mut candidates = vec![object.clone()];
+    candidates.extend(
+        proxy
+            .get_children()
+            .await
+            .map_err(native)?
+            .into_iter()
+            .take(64),
+    );
+    for candidate in &candidates {
+        let bar = candidate
+            .as_accessible_proxy(connection.connection())
+            .await
+            .map_err(native)?;
+        if bar.get_role().await.map_err(native)? != Role::ScrollBar
+            || !bar
+                .get_state()
+                .await
+                .map_err(native)?
+                .contains(State::Vertical)
+            || !bar
+                .get_interfaces()
+                .await
+                .map_err(native)?
+                .contains(Interface::Value)
+        {
+            continue;
+        }
+        let value = value_proxy(connection, candidate).await?;
+        let next = scrolled(
+            value.current_value().await.map_err(native)?,
+            value.minimum_value().await.map_err(native)?,
+            value.maximum_value().await.map_err(native)?,
+            value.minimum_increment().await.unwrap_or(0.0),
+            lines,
+        )?;
+        return value
+            .set_current_value(next)
+            .await
+            .map_err(|e| native(e).uncertain());
+    }
+    Err(err(
+        "foreground_mismatch",
+        "A background scroll needs an accessible vertical scroll bar",
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn a_background_scroll_moves_like_the_wheel_and_stays_in_range() {
+    // Down is negative, and moves the bar towards its maximum.
+    assert_eq!(scrolled(10.0, 0.0, 100.0, 3.0, -2).unwrap(), 16.0);
+    assert_eq!(scrolled(10.0, 0.0, 100.0, 3.0, 20).unwrap(), 0.0);
+    assert_eq!(scrolled(50.0, 0.0, 100.0, 0.0, -1).unwrap(), 55.0);
+    assert!(scrolled(0.0, 0.0, 0.0, 1.0, -1).is_err());
+    assert!(scrolled(0.0, 0.0, f64::NAN, 1.0, -1).is_err());
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn act(
     display: &Display,
@@ -814,6 +920,7 @@ async fn act(
     expected_state: &str,
     expected_nodes: &[Node],
     expected_input: &InputStamp,
+    mode: SessionMode,
 ) -> Result<Receipt> {
     let mut pointer_motion =
         display.check_semantic_input(expected_input)? == Interference::PointerMotion;
@@ -838,6 +945,10 @@ async fn act(
         return Err(err("target_changed", "Target identity or geometry changed"));
     }
     let object = &objects[index];
+    if mode == SessionMode::DryRun {
+        return Ok(Receipt::dry_run(action));
+    }
+    let background = mode == SessionMode::Background;
     let dispatched_at_ms = now_ms();
     let mut used_xtest = false;
     match action.kind {
@@ -895,6 +1006,8 @@ async fn act(
                         err("action_failed", "AT-SPI rejected text replacement").uncertain()
                     );
                 }
+            } else if background {
+                return Err(keyboard_unavailable());
             } else {
                 keyboard_text(
                     display,
@@ -917,11 +1030,12 @@ async fn act(
                 .as_accessible_proxy(connection.connection())
                 .await
                 .map_err(native)?;
-            if !proxy
-                .get_state()
-                .await
-                .map_err(native)?
-                .contains(State::Focused)
+            if !background
+                && !proxy
+                    .get_state()
+                    .await
+                    .map_err(native)?
+                    .contains(State::Focused)
             {
                 return Err(err(
                     "focus_required",
@@ -932,11 +1046,14 @@ async fn act(
                 .text
                 .as_deref()
                 .ok_or_else(|| err("invalid_action", "Text required"))?;
-            let caret = text_proxy(connection, object)
-                .await?
-                .caret_offset()
-                .await
-                .map_err(native)?;
+            let content = text_proxy(connection, object).await?;
+            // Without the focus there is no caret to speak of: append.
+            let caret = if background {
+                content.character_count().await
+            } else {
+                content.caret_offset().await
+            }
+            .map_err(native)?;
             let interfaces = proxy.get_interfaces().await.map_err(native)?;
             if interfaces.contains(Interface::EditableText) {
                 pointer_motion |=
@@ -949,6 +1066,8 @@ async fn act(
                 {
                     return Err(err("action_failed", "AT-SPI rejected text insertion").uncertain());
                 }
+            } else if background {
+                return Err(keyboard_unavailable());
             } else {
                 keyboard_text(
                     display,
@@ -962,6 +1081,20 @@ async fn act(
                 .await?;
                 used_xtest = true;
             }
+        }
+        ActionKind::Click | ActionKind::Scroll if background => {
+            let Some(lines) = action
+                .scroll_y
+                .filter(|_| matches!(action.kind, ActionKind::Scroll))
+            else {
+                return Err(err(
+                    "foreground_mismatch",
+                    "A background session cannot use the pointer",
+                ));
+            };
+            pointer_motion |=
+                display.check_semantic_input(expected_input)? == Interference::PointerMotion;
+            scroll_in_background(connection, object, lines).await?;
         }
         ActionKind::Click | ActionKind::Scroll => {
             display.check_input(expected_input)?;
@@ -1210,6 +1343,7 @@ async fn act_visual(
     expected_state: &str,
     expected_nodes: &[Node],
     expected_input: &InputStamp,
+    mode: SessionMode,
 ) -> Result<Receipt> {
     display.check_input(expected_input)?;
     let fresh = display.window(u32::try_from(window.window_id).map_err(native)?)?;
@@ -1222,7 +1356,7 @@ async fn act_visual(
             "Visual window identity or geometry changed",
         ));
     }
-    if !fresh.foreground {
+    if mode != SessionMode::DryRun && !fresh.foreground {
         return Err(err(
             "foreground_mismatch",
             "Visual action requires the foreground window",
@@ -1238,6 +1372,9 @@ async fn act_visual(
     validate_state(expected_nodes, &nodes, expected_state)?;
     let capture = display.capture(&fresh)?;
     let (x, y) = revalidate_visual(&fresh, &capture, expected_nodes, anchor, visual, action)?;
+    if mode == SessionMode::DryRun {
+        return Ok(Receipt::dry_run(action));
+    }
     let mut derived = action.clone();
     derived.x = Some(x);
     derived.y = Some(y);
@@ -1382,7 +1519,7 @@ fn execute_probe(rt: &tokio::runtime::Runtime, deadline: Instant) -> Result<Valu
         }));
     }
 
-    let display = Display::new();
+    let display = Display::new(SessionMode::Drive);
     let external_input = match &display {
         Ok(d) => json!({
             "implementation": "bounded_x11_sync_counter",
@@ -1434,7 +1571,7 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
         return execute_probe(&rt, deadline);
     }
 
-    let display = Display::new()?;
+    let display = Display::new(request.mode)?;
     let a11y_enabled = block_on_bounded(&rt, deadline, async {
         atspi::connection::read_session_accessibility()
             .await
@@ -1537,6 +1674,7 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
             let expected_state = request
                 .expected_state
                 .ok_or_else(|| err("invalid_request", "Expected observation state required"))?;
+            request.mode.admit(&target)?;
             let receipt = match target {
                 ResolvedTarget::Semantic { node } => block_on_bounded(
                     &rt,
@@ -1550,6 +1688,7 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                         &expected_state,
                         &expected_nodes,
                         &expected_input,
+                        request.mode,
                     ),
                 )?,
                 ResolvedTarget::Visual { visual } => block_on_bounded(
@@ -1567,6 +1706,7 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                         &expected_state,
                         &expected_nodes,
                         &expected_input,
+                        request.mode,
                     ),
                 )?,
             };
@@ -1795,7 +1935,7 @@ fn diagnostic_selected_window_roots() {
         .expect("PID must be numeric");
     tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
         tokio::time::timeout(Duration::from_secs(10), async {
-            let display = Display::new().unwrap();
+            let display = Display::new(SessionMode::Drive).unwrap();
             let window = display.attach(&Attach { pid, window_id: None, focus: false, ..Attach::default() }).unwrap();
             println!("selected_x11_window={}", serde_json::to_string(&window).unwrap());
             let connection = AccessibilityConnection::new().await.unwrap();
