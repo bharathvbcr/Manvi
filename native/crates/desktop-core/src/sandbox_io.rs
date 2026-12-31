@@ -349,6 +349,7 @@ mod unix {
                 verified: exit_code == 0 && violations.is_empty(),
                 pointer_motion: false,
                 input_stamp: None,
+                timings: None,
                 script_result: Some(ScriptExecutionResult {
                     exit_code,
                     stdout_sha256: stdout.sha256,

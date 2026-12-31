@@ -5,19 +5,35 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
 
 func (r *workResult) capture(raw Observation, privacy PrivacyPolicy) error {
+	sanitizeStart := time.Now()
 	safe, digests, err := sanitizeFrame(raw, privacy, true)
 	if err != nil {
 		return err
 	}
+	sanitizeMS := elapsedUint64Millis(sanitizeStart)
+	r.sanitizeMillis = &sanitizeMS
 	r.observation = &safe
 	r.takeoverFingerprint = digests.frame
 	r.semantic = digests.semantic
 	return nil
+}
+
+func (r *workResult) attachSanitizeTiming() {
+	if r.observation == nil || r.sanitizeMillis == nil {
+		return
+	}
+	timings := r.observation.Timings.Clone()
+	if timings == nil {
+		timings = &ObservationTimings{}
+	}
+	timings.SanitizeFrameMillis = cloneUint64Ptr(r.sanitizeMillis)
+	r.observation.Timings = timings
 }
 
 // approval captures raw and returns the fingerprint a person's review of that

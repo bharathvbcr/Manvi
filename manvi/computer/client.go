@@ -339,6 +339,39 @@ type Screenshot struct {
 	Height    uint32     `json:"height"`
 	DeltaRect *[4]uint32 `json:"delta_rect,omitempty"`
 }
+type ObservationTimings struct {
+	WorkerSpawnMillis       *uint64 `json:"worker_spawn_ms,omitempty"`
+	TreeWalk1Millis         *uint64 `json:"tree_walk_1_ms,omitempty"`
+	SettlePauseMillis       *uint64 `json:"settle_pause_ms,omitempty"`
+	ScreenshotCaptureMillis *uint64 `json:"screenshot_capture_ms,omitempty"`
+	TreeWalk2Millis         *uint64 `json:"tree_walk_2_ms,omitempty"`
+	SanitizeFrameMillis     *uint64 `json:"sanitize_frame_ms,omitempty"`
+	ResolveMillis           *uint64 `json:"resolve_ms,omitempty"`
+}
+
+func cloneUint64Ptr(v *uint64) *uint64 {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
+}
+
+func (t *ObservationTimings) Clone() *ObservationTimings {
+	if t == nil {
+		return nil
+	}
+	return &ObservationTimings{
+		WorkerSpawnMillis:       cloneUint64Ptr(t.WorkerSpawnMillis),
+		TreeWalk1Millis:         cloneUint64Ptr(t.TreeWalk1Millis),
+		SettlePauseMillis:       cloneUint64Ptr(t.SettlePauseMillis),
+		ScreenshotCaptureMillis: cloneUint64Ptr(t.ScreenshotCaptureMillis),
+		TreeWalk2Millis:         cloneUint64Ptr(t.TreeWalk2Millis),
+		SanitizeFrameMillis:     cloneUint64Ptr(t.SanitizeFrameMillis),
+		ResolveMillis:           cloneUint64Ptr(t.ResolveMillis),
+	}
+}
+
 type Observation struct {
 	ID               string  `json:"observation_id"`
 	Epoch            uint64  `json:"epoch"`
@@ -367,6 +400,8 @@ type Observation struct {
 	DeltaFromObservationID string `json:"delta_from_observation_id,omitempty"`
 	// OCRError is why recognizing text in a sparse window added nothing.
 	OCRError string `json:"ocr_error,omitempty"`
+	// Timings is how long the phases took. A phase that did not run is nil.
+	Timings *ObservationTimings `json:"timings,omitempty"`
 }
 type Selector struct {
 	Visual       *workflow.VisualAnchor `json:"visual,omitempty"`
@@ -495,6 +530,21 @@ type Action struct {
 	ApprovalID    string   `json:"approval_id,omitempty"`
 	RecoveryScope string   `json:"recovery_scope,omitempty"`
 }
+type ReceiptTimings struct {
+	WorkerSpawnMillis *uint64 `json:"worker_spawn_ms,omitempty"`
+	DispatchMillis    *uint64 `json:"dispatch_ms,omitempty"`
+}
+
+func (t *ReceiptTimings) Clone() *ReceiptTimings {
+	if t == nil {
+		return nil
+	}
+	return &ReceiptTimings{
+		WorkerSpawnMillis: cloneUint64Ptr(t.WorkerSpawnMillis),
+		DispatchMillis:    cloneUint64Ptr(t.DispatchMillis),
+	}
+}
+
 type Receipt struct {
 	ActionID           string `json:"action_id"`
 	Delivery           string `json:"delivery"`
@@ -505,6 +555,7 @@ type Receipt struct {
 	// AX actions can ever report it.
 	PointerMotion bool                   `json:"pointer_motion,omitempty"`
 	ScriptResult  *ScriptExecutionResult `json:"script_result,omitempty"`
+	Timings       *ReceiptTimings        `json:"timings,omitempty"`
 }
 type BrokerError struct {
 	Code     string `json:"code"`

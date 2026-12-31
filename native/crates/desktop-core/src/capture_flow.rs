@@ -8,13 +8,14 @@
 //! so it is exercised with a scripted source instead; a backend only supplies
 //! the three primitive reads.
 use crate::{
-    Bounds, Node, Observation, ObservationMode, Result, Screenshot, Window, WorkerRequest,
-    encode_screenshot, err, is_password_node, mask_password_fields,
+    Bounds, Node, Observation, ObservationMode, ObservationTimings, Result, Screenshot, Window,
+    WorkerRequest, elapsed_ms, encode_screenshot, err, is_password_node, mask_password_fields,
     ocr::{OcrEngine, run_ocr_fallback, should_run_ocr},
     state_difference, state_fingerprint,
     visual::decode_frame,
 };
 use serde::{Deserialize, Serialize};
+use std::time::Instant;
 
 /// Pause between the first tree walk and the image. Long enough that an
 /// asynchronous repaint triggered by the walk has landed before the pixels are
@@ -53,6 +54,7 @@ pub struct BracketedObservation {
     pub tree_at_ms: u64,
     pub captured_at_ms: u64,
     pub screenshot: Screenshot,
+    pub timings: ObservationTimings,
 }
 
 /// A semantic-only observation: one window identity check and one accessibility
@@ -60,6 +62,7 @@ pub struct BracketedObservation {
 #[derive(Debug)]
 pub struct SemanticObservation {
     pub window: Window,
+    pub timings: ObservationTimings,
     pub nodes: Vec<Node>,
     pub complete: bool,
     pub tree_at_ms: u64,
@@ -89,6 +92,7 @@ pub enum DeltaObservation {
         window: Window,
         nodes: Vec<Node>,
         tree_at_ms: u64,
+        timings: ObservationTimings,
     },
     /// First observation, or something changed: the bracketed capture ran.
     Changed(BracketedObservation),
@@ -105,8 +109,8 @@ pub fn observe_bracketed<S: CaptureSource>(
     src: &mut S,
     expected_identity: &str,
 ) -> Result<BracketedObservation> {
-    let (window, first, tree_at_ms) = first_walk(src, expected_identity)?;
-    bracket(src, window, first, tree_at_ms)
+    let walk = first_walk(src, expected_identity)?;
+    bracket(src, walk)
 }
 
 /// Observe with an early answer. After the first walk, a complete tree whose
@@ -122,7 +126,8 @@ pub fn observe_delta<S: CaptureSource>(
     expected_identity: &str,
     previous: Option<&PreviousObservation>,
 ) -> Result<DeltaObservation> {
-    let (window, first, tree_at_ms) = first_walk(src, expected_identity)?;
+    let walk = first_walk(src, expected_identity)?;
+    let (window, first) = (&walk.window, &walk.read);
     if let Some(previous) = previous
         && first.complete
         && previous.window.process_identity == window.process_identity
@@ -133,18 +138,24 @@ pub fn observe_delta<S: CaptureSource>(
         && previous.state == state_fingerprint(&first.nodes)?
     {
         return Ok(DeltaObservation::Unchanged {
-            window,
-            nodes: first.nodes,
-            tree_at_ms,
+            window: walk.window,
+            nodes: walk.read.nodes,
+            tree_at_ms: walk.tree_at_ms,
+            timings: walk.timings,
         });
     }
-    bracket(src, window, first, tree_at_ms).map(DeltaObservation::Changed)
+    bracket(src, walk).map(DeltaObservation::Changed)
 }
 
-fn first_walk<S: CaptureSource>(
-    src: &mut S,
-    expected_identity: &str,
-) -> Result<(Window, TreeRead, u64)> {
+/// What is known after the first walk, whichever way the observation goes on.
+struct FirstWalk {
+    window: Window,
+    read: TreeRead,
+    tree_at_ms: u64,
+    timings: ObservationTimings,
+}
+
+fn first_walk<S: CaptureSource>(src: &mut S, expected_identity: &str) -> Result<FirstWalk> {
     let mut window = src.window()?;
     if window.process_identity != expected_identity {
         return Err(err(
@@ -153,19 +164,34 @@ fn first_walk<S: CaptureSource>(
         ));
     }
     let tree_at_ms = src.now_ms();
+    let walk1_started = Instant::now();
     let first = src.tree(&window)?;
+    let tree_walk_1_ms = elapsed_ms(walk1_started);
     window.foreground = first.foreground;
-    Ok((window, first, tree_at_ms))
+    Ok(FirstWalk {
+        window,
+        read: first,
+        tree_at_ms,
+        timings: ObservationTimings {
+            tree_walk_1_ms: Some(tree_walk_1_ms),
+            ..ObservationTimings::default()
+        },
+    })
 }
 
-fn bracket<S: CaptureSource>(
-    src: &mut S,
-    mut window: Window,
-    first: TreeRead,
-    tree_at_ms: u64,
-) -> Result<BracketedObservation> {
+fn bracket<S: CaptureSource>(src: &mut S, walk: FirstWalk) -> Result<BracketedObservation> {
+    let FirstWalk {
+        mut window,
+        read: first,
+        tree_at_ms,
+        timings,
+    } = walk;
+    let settle_started = Instant::now();
     src.pause_ms(OBSERVE_SETTLE_MS);
+    let settle_pause_ms = elapsed_ms(settle_started);
+    let capture_started = Instant::now();
     let (captured, screenshot) = src.image(&window)?;
+    let screenshot_capture_ms = elapsed_ms(capture_started);
     if captured.process_identity != window.process_identity
         || !captured.bounds.near(window.bounds, 0.0)
         || captured.scale != window.scale
@@ -175,7 +201,9 @@ fn bracket<S: CaptureSource>(
             "Window geometry changed between accessibility and image capture",
         ));
     }
+    let walk2_started = Instant::now();
     let stable = src.tree(&window)?;
+    let tree_walk_2_ms = elapsed_ms(walk2_started);
     if !same_tree(&first, &stable)? {
         return Err(err(
             "observation_inconsistent",
@@ -193,6 +221,12 @@ fn bracket<S: CaptureSource>(
         tree_at_ms,
         captured_at_ms: src.now_ms(),
         screenshot,
+        timings: ObservationTimings {
+            settle_pause_ms: Some(settle_pause_ms),
+            screenshot_capture_ms: Some(screenshot_capture_ms),
+            tree_walk_2_ms: Some(tree_walk_2_ms),
+            ..timings
+        },
     })
 }
 
@@ -223,6 +257,7 @@ pub fn observe_requested<S: CaptureSource>(
                 surface: seen.window.into(),
                 nodes: seen.nodes,
                 complete: seen.complete,
+                timings: Some(seen.timings),
                 ..Observation::default()
             });
         }
@@ -234,7 +269,9 @@ pub fn observe_requested<S: CaptureSource>(
             window,
             nodes,
             tree_at_ms,
+            timings,
         } => {
+            observation.timings = Some(timings);
             observation.unchanged = true;
             observation.delta_from_observation_id = previous.map(|p| p.observation_id.clone());
             observation.tree_at_ms = tree_at_ms;
@@ -246,6 +283,7 @@ pub fn observe_requested<S: CaptureSource>(
             observation.captured_at_ms = bracketed.captured_at_ms;
             observation.tree_at_ms = bracketed.tree_at_ms;
             observation.surface = bracketed.window.into();
+            observation.timings = Some(bracketed.timings);
             observation.nodes = bracketed.nodes;
             observation.screenshot = Some(bracketed.screenshot);
             finish_image(
@@ -270,12 +308,13 @@ pub fn observe_semantic<S: CaptureSource>(
     src: &mut S,
     expected_identity: &str,
 ) -> Result<SemanticObservation> {
-    let (window, read, tree_at_ms) = first_walk(src, expected_identity)?;
+    let walk = first_walk(src, expected_identity)?;
     Ok(SemanticObservation {
-        window,
-        nodes: read.nodes,
-        complete: read.complete,
-        tree_at_ms,
+        window: walk.window,
+        nodes: walk.read.nodes,
+        complete: walk.read.complete,
+        tree_at_ms: walk.tree_at_ms,
+        timings: walk.timings,
         captured_at_ms: src.now_ms(),
     })
 }
@@ -553,6 +592,10 @@ mod tests {
         assert_eq!(src.enumerations, 2);
         assert_eq!(src.walks, 2);
         assert_eq!(src.pauses, vec![OBSERVE_SETTLE_MS]);
+        assert!(observed.timings.tree_walk_1_ms.is_some());
+        assert!(observed.timings.settle_pause_ms.is_some());
+        assert!(observed.timings.screenshot_capture_ms.is_some());
+        assert!(observed.timings.tree_walk_2_ms.is_some());
     }
 
     #[test]
@@ -729,6 +772,9 @@ mod tests {
         request.previous = Some(previous(20));
         let same = observe_requested(&mut Fake::new(vec![read(20)]), &NoOcr, &request).unwrap();
         assert!(same.unchanged && same.complete);
+        let timings = same.timings.unwrap();
+        assert!(timings.tree_walk_1_ms.is_some());
+        assert_eq!(timings.screenshot_capture_ms, None, "no image was taken");
         assert_eq!(same.delta_from_observation_id.as_deref(), Some("obs-1"));
         assert_eq!(same.captured_at_ms, 0, "no pixels were read");
         assert!(same.screenshot.is_none());

@@ -6,10 +6,10 @@ use block2::RcBlock;
 use desktop_core::{
     ATTACH_SETTLE, Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError,
     InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, NodeHandle, Receipt,
-    ResolvedTarget, Result, Screenshot, SessionMode, TreeRead, VisualAnchor, VisualMatch, Window,
-    WorkerRequest, background_text, check_chord_scope, check_unobscured, chord_key,
-    chord_recipient, err, now_ms, observe_requested, revalidate_visual, same_target, settle_attach,
-    validate_state,
+    ReceiptTimings, ResolvedTarget, Result, Screenshot, SessionMode, TreeRead, VisualAnchor,
+    VisualMatch, Window, WorkerRequest, background_text, check_chord_scope, check_unobscured,
+    chord_key, chord_recipient, err, now_ms, observe_requested, revalidate_visual, same_target,
+    settle_attach, validate_state,
 };
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use objc2::{AnyThread, MainThreadMarker};
@@ -33,7 +33,11 @@ use objc2_screen_capture_kit::{
     SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
 };
 use serde_json::{Value, json};
-use std::{ptr::NonNull, sync::mpsc, time::Duration};
+use std::{
+    ptr::NonNull,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 fn attr(element: &AXUIElement, name: &str) -> Result<Option<CFRetained<CFType>>> {
     let mut raw = std::ptr::null();
@@ -948,6 +952,7 @@ fn visual_act(
     })
     .map_err(|e| DesktopError::new("input_unavailable", e.to_string()))?;
     let dispatched_at_ms = now_ms();
+    let dispatch_started = Instant::now();
     input_guard::check(expected_input)?;
     input
         .move_mouse(x as i32, y as i32, Coordinate::Abs)
@@ -983,6 +988,7 @@ fn visual_act(
         pointer_motion: false,
         input_stamp: None,
         script_result: None,
+        timings: ReceiptTimings::dispatched(dispatch_started),
     })
 }
 
@@ -1149,6 +1155,7 @@ fn act(
         return Ok(Receipt::dry_run(action));
     }
     let dispatch = now_ms();
+    let dispatch_started = Instant::now();
     match action.kind {
         ActionKind::Press => {
             pointer_motion |= input_guard::check_semantic(expected_input)?
@@ -1345,6 +1352,7 @@ fn act(
         pointer_motion,
         input_stamp: None,
         script_result: None,
+        timings: ReceiptTimings::dispatched(dispatch_started),
     })
 }
 

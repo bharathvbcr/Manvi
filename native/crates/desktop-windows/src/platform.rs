@@ -12,13 +12,18 @@ use crate::{
 use desktop_core::{
     ATTACH_SETTLE, Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError,
     InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, Node, NodeHandle, PixelRect, Receipt,
-    ResolvedTarget, Result, Screenshot, SessionMode, TreeRead, VisualAnchor, VisualMatch, Window,
-    WorkerRequest, background_text, bounded_utf16_text, check_chord_scope, check_unobscured,
-    chord_key, chord_recipient, encode_screenshot, err, is_no_element, now_ms, observe_requested,
-    revalidate_visual, same_target, settle_attach, validate_state,
+    ReceiptTimings, ResolvedTarget, Result, Screenshot, SessionMode, TreeRead, VisualAnchor,
+    VisualMatch, Window, WorkerRequest, background_text, bounded_utf16_text, check_chord_scope,
+    check_unobscured, chord_key, chord_recipient, encode_screenshot, err, is_no_element, now_ms,
+    observe_requested, revalidate_visual, same_target, settle_attach, validate_state,
 };
 use serde_json::{Value, json};
-use std::{ffi::c_void, mem::size_of, thread, time::Duration};
+use std::{
+    ffi::c_void,
+    mem::size_of,
+    thread,
+    time::{Duration, Instant},
+};
 use windows::{
     Win32::{
         Foundation::{CloseHandle, FILETIME, HWND, LPARAM, POINT, RECT},
@@ -806,6 +811,7 @@ fn visual_act(
     visual_recipient(&fresh, x, y)?;
     let events = pointer_events(x, y, &ActionKind::Click, None)?;
     let dispatched_at_ms = now_ms();
+    let dispatch_started = Instant::now();
     input_guard::check(expected_input)?;
     send(&events[..1])?;
     // SendInput updates Win32 GetLastInputInfo, so re-baseline immediately
@@ -838,6 +844,7 @@ fn visual_act(
         pointer_motion: false,
         input_stamp: Some(own_input_baseline()?),
         script_result: None,
+        timings: ReceiptTimings::dispatched(dispatch_started),
     })
 }
 
@@ -960,6 +967,7 @@ fn act(
         return Ok(Receipt::dry_run(action));
     }
     let dispatched_at_ms = now_ms();
+    let dispatch_started = Instant::now();
     let background = mode == SessionMode::Background;
     let physical = !background
         && matches!(
@@ -1110,6 +1118,7 @@ fn act(
             None
         },
         script_result: None,
+        timings: ReceiptTimings::dispatched(dispatch_started),
     })
 }
 

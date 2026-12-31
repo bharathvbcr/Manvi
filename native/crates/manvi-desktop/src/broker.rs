@@ -9,7 +9,8 @@ use desktop_core::{
     MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, OCR_TEXT_SOURCE, Observation, ObservationMode,
     Overlay, PreviousObservation, Receipt, Request, ResolvedTarget, Response, Result,
     SandboxManifest, Selector, SessionMode, Surface, VisualAnchor, VisualMatch, Window,
-    WorkerRequest, now_ms, resolve, resolve_script_invocation, resolve_visual, state_fingerprint,
+    WorkerRequest, elapsed_ms, now_ms, resolve, resolve_script_invocation, resolve_visual,
+    state_fingerprint,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -203,6 +204,7 @@ struct Pending {
     request: Request,
     started: Instant,
     deadline: Duration,
+    worker_spawn_ms: u64,
     action_binding: Option<String>,
 }
 enum Event {
@@ -504,10 +506,14 @@ fn start(
         (worker.is_alive() && worker.send(request.id.clone(), bytes.clone()).is_ok())
             .then_some(worker)
     });
+    // A warm helper costs no start at all.
+    let mut worker_spawn_ms = 0;
     let worker = match warm {
         Some(worker) => worker,
         None => {
+            let spawn_started = Instant::now();
             let mut worker = spawn_worker(tx, lease)?;
+            worker_spawn_ms = elapsed_ms(spawn_started);
             worker.send(request.id.clone(), bytes)?;
             worker
         }
@@ -517,6 +523,7 @@ fn start(
         request,
         started: Instant::now(),
         deadline,
+        worker_spawn_ms,
         action_binding: binding,
     })
 }
@@ -1480,6 +1487,10 @@ fn completed(
                 *counter += 1;
                 observation.observation_id = format!("observation-{}-{counter}", now_ms());
                 observation.epoch = session.epoch;
+                observation
+                    .timings
+                    .get_or_insert_with(Default::default)
+                    .worker_spawn_ms = Some(operation.worker_spawn_ms);
                 // Keep one bounded raw frame only in memory for supervised visual
                 // matching. Observation replacement/control transfer drops it.
                 return cache_observation(session, observation);
@@ -1487,11 +1498,14 @@ fn completed(
             if matches!(request.op.as_str(), "act" | "human_act") {
                 // The helper answered after native work, so an answer that
                 // cannot be read says nothing about whether input was sent.
-                let mut receipt: desktop_core::Receipt =
-                    decode(value).map_err(DesktopError::uncertain)?;
+                let mut receipt: Receipt = decode(value).map_err(DesktopError::uncertain)?;
                 if let Some(stamp) = receipt.input_stamp.take() {
                     session.input_stamp = Some(stamp);
                 }
+                receipt
+                    .timings
+                    .get_or_insert_with(Default::default)
+                    .worker_spawn_ms = Some(operation.worker_spawn_ms);
                 return serde_json::to_value(&receipt)
                     .map_err(|e| DesktopError::new("serialization", e.to_string()));
             }
@@ -2293,6 +2307,7 @@ mod tests {
                 request: pause.clone(),
                 started: Instant::now(),
                 deadline: HELPER_TIMEOUT,
+                worker_spawn_ms: 0,
                 action_binding: Some("cancelled-binding".into()),
             },
         )]);
@@ -2441,6 +2456,7 @@ mod tests {
                 request: observe_req,
                 started: Instant::now(),
                 deadline: HELPER_TIMEOUT,
+                worker_spawn_ms: 0,
                 action_binding: None,
             },
         )]);
@@ -2461,6 +2477,7 @@ mod tests {
                     },
                     started: Instant::now(),
                     deadline: HELPER_TIMEOUT,
+                    worker_spawn_ms: 0,
                     action_binding: None,
                 },
             );
@@ -2577,6 +2594,7 @@ mod tests {
                 request: act_req,
                 started: Instant::now(),
                 deadline: HELPER_TIMEOUT,
+                worker_spawn_ms: 0,
                 action_binding: Some("binding".into()),
             },
         );
@@ -2810,6 +2828,7 @@ mod tests {
                         pointer_motion: false,
                         input_stamp: None,
                         script_result: None,
+                        timings: None,
                     };
                     Response::success("worker", serde_json::to_value(receipt).unwrap())
                 }

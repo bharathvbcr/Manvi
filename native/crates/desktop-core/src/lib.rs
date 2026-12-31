@@ -33,7 +33,7 @@ pub use sandbox_io::resolve_script_invocation;
 pub use sandbox_io::{SandboxedChild, supervise};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 pub use visual::{
     PixelPoint, PixelRect, ResolvedTarget, VisualAnchor, VisualMatch, resolve_visual,
     revalidate_visual,
@@ -70,6 +70,11 @@ pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis().min(u128::from(u64::MAX)) as u64)
+}
+
+/// Monotonic elapsed milliseconds since `started`, clamped to `u64::MAX`.
+pub fn elapsed_ms(started: Instant) -> u64 {
+    started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -637,6 +642,24 @@ impl InputStamp {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ObservationTimings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_spawn_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_walk_1_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_pause_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_capture_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_walk_2_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sanitize_frame_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolve_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Observation {
     pub observation_id: String,
@@ -686,6 +709,10 @@ pub struct Observation {
     /// an error code such as `ocr_unavailable`. The observation itself stands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ocr_error: Option<String>,
+    /// How long the phases of this observation took. A phase that did not run
+    /// is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<ObservationTimings>,
 }
 
 impl Observation {
@@ -1018,6 +1045,14 @@ impl Action {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReceiptTimings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_spawn_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Receipt {
     pub action_id: String,
@@ -1039,6 +1074,18 @@ pub struct Receipt {
     /// Exit status, hashed output and sandbox violations of a script action.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script_result: Option<ScriptExecutionResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<ReceiptTimings>,
+}
+
+impl ReceiptTimings {
+    /// For a dispatch that began at `started` and is over now.
+    pub fn dispatched(started: Instant) -> Option<Self> {
+        Some(Self {
+            worker_spawn_ms: None,
+            dispatch_ms: Some(elapsed_ms(started)),
+        })
+    }
 }
 
 impl Receipt {
@@ -1052,6 +1099,7 @@ impl Receipt {
             pointer_motion: false,
             input_stamp: None,
             script_result: None,
+            timings: None,
         }
     }
 }
@@ -1497,6 +1545,7 @@ mod tests {
             pointer_motion: false,
             input_stamp: None,
             script_result: None,
+            timings: None,
         };
         let json = serde_json::to_value(&receipt).unwrap();
         assert!(json.get("input_stamp").is_none());
@@ -1868,5 +1917,56 @@ mod tests {
         assert!(diff.contains("value"));
         assert!(!diff.contains("SECRET-TOKEN-42"));
         assert!(!diff.contains("SECRET-VALUE-99"));
+    }
+    #[test]
+    fn observation_and_receipt_timings_roundtrip_and_omit_when_absent() {
+        let obs_without = Observation {
+            observation_id: "obs-1".into(),
+            complete: true,
+            ..Observation::default()
+        };
+        let raw_without = serde_json::to_string(&obs_without).unwrap();
+        assert!(!raw_without.contains("timings"));
+        let decoded_without: Observation = serde_json::from_str(&raw_without).unwrap();
+        assert_eq!(decoded_without.timings, None);
+
+        let mut obs_with = obs_without;
+        obs_with.timings = Some(ObservationTimings {
+            worker_spawn_ms: Some(12),
+            tree_walk_1_ms: Some(34),
+            settle_pause_ms: Some(150),
+            screenshot_capture_ms: Some(25),
+            tree_walk_2_ms: Some(0),
+            sanitize_frame_ms: Some(7),
+            resolve_ms: Some(3),
+        });
+        let raw_with = serde_json::to_string(&obs_with).unwrap();
+        assert!(raw_with.contains("\"tree_walk_2_ms\":0"));
+        let decoded_with: Observation = serde_json::from_str(&raw_with).unwrap();
+        assert_eq!(decoded_with.timings, obs_with.timings);
+
+        let receipt_without = Receipt {
+            action_id: "act-1".into(),
+            delivery: Delivery::Sent,
+            dispatched_at_ms: 200,
+            verified: false,
+            pointer_motion: false,
+            input_stamp: None,
+            script_result: None,
+            timings: None,
+        };
+        let raw_r_without = serde_json::to_string(&receipt_without).unwrap();
+        assert!(!raw_r_without.contains("timings"));
+        let decoded_r_without: Receipt = serde_json::from_str(&raw_r_without).unwrap();
+        assert_eq!(decoded_r_without.timings, None);
+
+        let mut receipt_with = receipt_without;
+        receipt_with.timings = Some(ReceiptTimings {
+            worker_spawn_ms: Some(10),
+            dispatch_ms: Some(18),
+        });
+        let raw_r_with = serde_json::to_string(&receipt_with).unwrap();
+        let decoded_r_with: Receipt = serde_json::from_str(&raw_r_with).unwrap();
+        assert_eq!(decoded_r_with.timings, receipt_with.timings);
     }
 }

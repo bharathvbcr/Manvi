@@ -19,10 +19,10 @@ use atspi::{
 use desktop_core::{
     ATTACH_SETTLE, Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError,
     InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, NodeHandle, Receipt,
-    ResolvedTarget, Result, Screenshot, SessionMode, TreeRead, VisualAnchor, VisualMatch, Window,
-    WorkerRequest, bounded_text, check_chord_scope, check_unobscured, chord_key, chord_recipient,
-    encode_screenshot, err, now_ms, observe_requested, revalidate_visual, same_target,
-    settle_attach, validate_state,
+    ReceiptTimings, ResolvedTarget, Result, Screenshot, SessionMode, TreeRead, VisualAnchor,
+    VisualMatch, Window, WorkerRequest, bounded_text, check_chord_scope, check_unobscured,
+    chord_key, chord_recipient, encode_screenshot, err, now_ms, observe_requested,
+    revalidate_visual, same_target, settle_attach, validate_state,
 };
 use serde_json::{Value, json};
 use std::{
@@ -958,6 +958,7 @@ async fn act(
     }
     let background = mode == SessionMode::Background;
     let dispatched_at_ms = now_ms();
+    let dispatch_started = Instant::now();
     let mut used_xtest = false;
     match action.kind {
         ActionKind::Press => {
@@ -1160,6 +1161,7 @@ async fn act(
         pointer_motion,
         input_stamp: post_stamp,
         script_result: None,
+        timings: ReceiptTimings::dispatched(dispatch_started),
     })
 }
 /// The keyboard as it was when the strokes were planned.
@@ -1457,6 +1459,7 @@ async fn act_visual(
     derived.x = Some(x);
     derived.y = Some(y);
     let dispatched_at_ms = now_ms();
+    let dispatch_started = Instant::now();
     display.check_input(expected_input)?;
     display.pointer(&fresh, visual.screen_bounds, &derived, || {
         let after = display.window(u32::try_from(window.window_id).map_err(native)?)?;
@@ -1487,6 +1490,7 @@ async fn act_visual(
         pointer_motion: false,
         input_stamp: Some(post_stamp),
         script_result: None,
+        timings: ReceiptTimings::dispatched(dispatch_started),
     })
 }
 

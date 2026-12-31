@@ -1,0 +1,9 @@
+{
+  "kind": "added",
+  "consumers": [
+    "jarvis",
+    "serve"
+  ],
+  "summary": "Desktop observations, receipts and workflow events carry optional `timings` in milliseconds (`worker_spawn_ms`, `tree_walk_1_ms`, `settle_pause_ms`, `screenshot_capture_ms`, `tree_walk_2_ms`, `sanitize_frame_ms`, `resolve_ms`, `observe_ms`, `dispatch_ms`). A phase that did not run is absent; a warm helper reports a spawn time of 0.",
+  "pr": 989
+}
