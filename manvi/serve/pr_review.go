@@ -1743,6 +1743,31 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		storeReviewID = id
 	}
 
+	// Scrub attestation inputs fail-closed BEFORE computing digests or signing
+	// PRReviewAttestation so post-signing egress scrubbing cannot mutate signed
+	// fields or break signature/digest verification.
+	attestInputs := struct {
+		PRGate             prgate.Report         `json:"pr_gate"`
+		LappiFirstPass     PRLappiFirstPass      `json:"lappi_first_pass"`
+		Degraded           []PRReviewDegradation `json:"degraded"`
+		Verdict            PRReviewVerdict       `json:"verdict"`
+		UnanchoredFindings []string              `json:"unanchored_findings"`
+	}{
+		PRGate:             gate,
+		LappiFirstPass:     lappiFP,
+		Degraded:           degraded,
+		Verdict:            verdict,
+		UnanchoredFindings: unanchored,
+	}
+	if err := dcScrubber.ScrubStructured(ctx, &attestInputs, dcredact.StructuredOptions{}); err != nil {
+		return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("scrub PR review attestation inputs: %v", err)}
+	}
+	gate = attestInputs.PRGate
+	lappiFP = attestInputs.LappiFirstPass
+	degraded = attestInputs.Degraded
+	verdict = attestInputs.Verdict
+	unanchored = attestInputs.UnanchoredFindings
+
 	gateDigest, err := prGateDigest(gate)
 	if err != nil {
 		return zero, &Error{Code: ErrInternal, Message: err.Error()}
@@ -1787,6 +1812,11 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		attestation.ReviewKind = reviewKind
 	}
 	chain.attest(&attestation, chainComplete)
+	if err := dcScrubber.ScrubStructured(ctx, &attestation, dcredact.StructuredOptions{
+		ExtraAllowFields: []string{"lappi_first_pass_sha256"},
+	}); err != nil {
+		return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("scrub PR review attestation: %v", err)}
+	}
 	if err := signPRReviewAttestation(&attestation, keyID, privKey); err != nil {
 		return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("sign review attestation: %v", err)}
 	}
@@ -1924,7 +1954,9 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		FindingVerification: findingCheck,
 		ReviewChain:         chain.result(),
 	}
-	if err := dcScrubber.ScrubStructured(ctx, &res, dcredact.StructuredOptions{}); err != nil {
+	if err := dcScrubber.ScrubStructured(ctx, &res, dcredact.StructuredOptions{
+		ExtraAllowFields: []string{"lappi_first_pass_sha256"},
+	}); err != nil {
 		return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("scrub PR review result: %v", err)}
 	}
 	return res, nil
