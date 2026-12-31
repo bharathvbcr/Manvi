@@ -471,3 +471,14 @@ func TestHybridScriptToGUIWorkflow(t *testing.T) {
 		t.Fatalf("GUI step did not receive CLI output: acted=%+v", desktop.acted)
 	}
 }
+
+func TestAFileSystemRootIsNotAnAllowedRoot(t *testing.T) {
+	work := t.TempDir()
+	if !rootAllowed(work, []string{filepath.Dir(work)}) {
+		t.Fatal("a folder inside an allowed folder was refused")
+	}
+	fsRoot := filepath.VolumeName(work) + string(filepath.Separator)
+	if rootAllowed(work, []string{fsRoot}) {
+		t.Fatalf("listing %q admitted %q", fsRoot, work)
+	}
+}

@@ -1390,15 +1390,28 @@ func validateScriptRoot(root string) error {
 	if strings.ContainsRune(root, 0) {
 		return errors.New("root contains NUL byte")
 	}
-	if !strings.HasPrefix(root, "/") {
+	if !strings.HasPrefix(root, "/") && !driveRooted(root) {
 		return errors.New("root must be an absolute path")
 	}
-	for _, seg := range strings.Split(root, "/") {
+	for _, seg := range strings.FieldsFunc(root, func(r rune) bool { return r == '/' || r == '\\' }) {
 		if seg == ".." {
 			return errors.New("root must not contain parent directory traversal")
 		}
 	}
 	return nil
+}
+
+// driveRooted reports whether path is a full Windows path on a drive, such as
+// C:\work. The answer is the same on every platform, so an artifact is valid or
+// not wherever it is read; whether the folder may be used is decided on the host
+// that runs it. Drive-relative paths (C:work), network shares and device paths
+// are not accepted.
+func driveRooted(path string) bool {
+	if len(path) < 3 || path[1] != ':' || (path[2] != '\\' && path[2] != '/') {
+		return false
+	}
+	drive := path[0] | 0x20
+	return drive >= 'a' && drive <= 'z'
 }
 
 func validateBrowserOrigin(origin string) error {

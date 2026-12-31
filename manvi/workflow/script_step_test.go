@@ -205,3 +205,19 @@ func TestReduceScriptApprovalAndReplay(t *testing.T) {
 		t.Fatalf("replayed state mismatch: %+v", replayed)
 	}
 }
+
+func TestScriptRootMustBeAFullPathOnEitherPlatform(t *testing.T) {
+	for _, root := range []string{"/tmp/work", `C:\Users\me\work`, "c:/work", `D:\`} {
+		if err := validateScriptRoot(root); err != nil {
+			t.Errorf("root %q was refused: %v", root, err)
+		}
+	}
+	for _, root := range []string{
+		"", "work", `C:`, `C:work`, `\work`, `1:\work`, `\\server\share`, `\\?\C:\work`,
+		`C:\work\..\Windows`, `C:\work/../Windows`, "/tmp/../etc", `/tmp\..\etc`, "C:\\work\x00",
+	} {
+		if err := validateScriptRoot(root); err == nil {
+			t.Errorf("root %q was accepted", root)
+		}
+	}
+}
