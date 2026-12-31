@@ -22,12 +22,14 @@ const (
 // capacity.
 type ForgeStatusGate struct {
 	Envelope
-	Updated      *time.Time       `json:"updated"`
-	Tier         string           `json:"tier"`
-	Reasons      []string         `json:"reasons,omitempty"`
-	GPUTier      string           `json:"gpu_tier,omitempty"`
-	GPUReasons   []string         `json:"gpu_reasons,omitempty"`
-	Slots        map[string]int   `json:"slots_in_force"`
+	Updated    *time.Time     `json:"updated"`
+	Tier       string         `json:"tier"`
+	Reasons    []string       `json:"reasons,omitempty"`
+	GPUTier    string         `json:"gpu_tier,omitempty"`
+	GPUReasons []string       `json:"gpu_reasons,omitempty"`
+	Slots      map[string]int `json:"slots_in_force"`
+	// Running holds the active jobs undecoded. It never affects availability.
+	Running      []jsontext.Value `json:"running,omitempty"`
 	Queue        []jsontext.Value `json:"queue"`
 	Leases       []jsontext.Value `json:"leases,omitempty"`
 	LeaseWaiting []jsontext.Value `json:"lease_waiting,omitempty"`

@@ -30,11 +30,15 @@ const defaultStopAllWait = 5 * time.Second
 type ServerControl interface {
 	// Status reports the server's identity and its live jobs.
 	Status(ctx context.Context) ServeStatusResult
+	// State reports a unified read-only runtime snapshot covering host
+	// resources, structured Forge occupancy, managed run queues, and both
+	// scheduled and live interactive pending prompts.
+	State(ctx context.Context) ServeStateResult
 	// StopAll cancels every live managed job and waits, up to wait, for them to end.
 	StopAll(ctx context.Context, wait time.Duration) ServeStopAllResult
 }
 
-// ControlModule registers serve.status, serve.stop_all and serve.takeover.
+// ControlModule registers serve.status, serve.state, serve.stop_all and serve.takeover.
 type ControlModule struct {
 	Control ServerControl
 }
@@ -135,6 +139,66 @@ type ServeStatusResult struct {
 	IdleExitMS int64 `json:"idle_exit_ms"`
 }
 
+// ServeStateSchemaVersion is the version of ServeStateResult returned by serve.state.
+const ServeStateSchemaVersion = 1
+
+// ServeForgeState summarizes cached Forge capacity and redacted running job
+// occupancy without performing synchronous network or SSH I/O.
+type ServeForgeState struct {
+	Enabled        bool                `json:"enabled"`
+	Available      bool                `json:"available"`
+	Tier           string              `json:"tier,omitempty"`
+	Reason         string              `json:"reason,omitempty"`
+	FetchedAt      string              `json:"fetched_at,omitempty"`
+	UpdatedAt      string              `json:"updated_at,omitempty"`
+	StaleOrMissing bool                `json:"stale_or_missing,omitempty"`
+	SchemaError    bool                `json:"schema_error,omitempty"`
+	SlotsInForce   map[string]int      `json:"slots_in_force,omitempty"`
+	QueueDepth     int                 `json:"queue_depth"`
+	Running        ForgeRunningSummary `json:"running"`
+}
+
+// ServePendingPrompt summarizes one live blocking interactive callback
+// (approval or question) held by a running managed job. Payloads are bounded
+// so serve.state stays compact.
+type ServePendingPrompt struct {
+	Source            string `json:"source"`
+	RunID             string `json:"run_id"`
+	SessionID         string `json:"session_id,omitempty"`
+	DecisionID        string `json:"decision_id,omitempty"`
+	ProtocolRequestID string `json:"protocol_request_id"`
+	ThreadID          string `json:"thread_id,omitempty"`
+	TurnID            string `json:"turn_id,omitempty"`
+	Kind              string `json:"kind"`
+	Payload           string `json:"payload,omitempty"`
+	PayloadTruncated  bool   `json:"payload_truncated,omitempty"`
+	Digest            string `json:"digest,omitempty"`
+	QuestionCount     int    `json:"question_count,omitempty"`
+	ExpiresAt         int64  `json:"expires_at,omitempty"`
+}
+
+// ServeStateResult is serve.state's unified read-only runtime snapshot.
+type ServeStateResult struct {
+	SchemaVersion     int                      `json:"schema_version"`
+	Protocol          int                      `json:"protocol"`
+	CapturedAtUnixMS  int64                    `json:"captured_at_unix_ms"`
+	OwnerID           string                   `json:"owner_id"`
+	ProcessID         int                      `json:"process_id"`
+	Controller        bool                     `json:"controller"`
+	HasController     bool                     `json:"has_controller,omitempty"`
+	ControllerState   string                   `json:"controller_state,omitempty"`
+	WaitingClients    int                      `json:"waiting_clients,omitempty"`
+	IdleExitMS        int64                    `json:"idle_exit_ms"`
+	HostResources     HostResourceStatusResult `json:"host_resources"`
+	Forge             ServeForgeState          `json:"forge"`
+	Jobs              []ServeJob               `json:"jobs"`
+	ArmedFollows      []ServeArmedFollow       `json:"armed_follows,omitempty"`
+	BlockedCheckouts  []ServeBlockedCheckout   `json:"blocked_checkouts,omitempty"`
+	ScheduledSessions []SessionSchedule        `json:"scheduled_sessions,omitempty"`
+	PendingApprovals  []SessionApproval        `json:"pending_approvals,omitempty"`
+	LivePrompts       []ServePendingPrompt     `json:"live_prompts,omitempty"`
+}
+
 // ServeStopAllParams is serve.stop_all's request.
 type ServeStopAllParams struct {
 	// WaitMS is how long to wait for the cancelled jobs to end, in milliseconds.
@@ -167,6 +231,11 @@ func (m ControlModule) Configure(r *Router) error {
 	}
 	if err := RegisterTyped[NoParams, ServeStatusResult](r, OpServeStatus, func(ctx context.Context, _ NoParams) (ServeStatusResult, *Error) {
 		return m.Control.Status(ctx), nil
+	}); err != nil {
+		return err
+	}
+	if err := RegisterTyped[NoParams, ServeStateResult](r, OpServeState, func(ctx context.Context, _ NoParams) (ServeStateResult, *Error) {
+		return m.Control.State(ctx), nil
 	}); err != nil {
 		return err
 	}

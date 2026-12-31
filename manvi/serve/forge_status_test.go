@@ -249,6 +249,117 @@ func TestReadCachedForgeStatus(t *testing.T) {
 	})
 }
 
+func TestReadCachedForgeStatusStructuredOccupancy(t *testing.T) {
+	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+
+	t.Run("parses slots queue and redacted CI vs offload running counts", func(t *testing.T) {
+		p := writeForgeCacheFile(t, t.TempDir(), map[string]any{
+			"fetched_at": now.Add(-2 * time.Second),
+			"status": map[string]any{
+				"updated":        now.Add(-3 * time.Second),
+				"tier":           "clear",
+				"slots_in_force": map[string]int{"heavy": 1, "light": 2},
+				"running": []map[string]any{
+					{
+						"id":      "job-ci-1",
+						"class":   "heavy",
+						"gha":     true,
+						"repo":    "private/secret-repo",
+						"command": "SECRET_TOKEN=abc123 make test",
+					},
+					{
+						"id":      "job-ci-2",
+						"class":   "light",
+						"holder":  "forge-ci:DevCouncil",
+						"command": "ci-gate-secret",
+					},
+					{
+						"id":      "job-offload-1",
+						"class":   "light",
+						"account": "sarat",
+						"source":  "offload",
+						"command": "go test ./...",
+					},
+				},
+				"queue": []map[string]any{
+					{"id": "queued-1", "class": "heavy"},
+					{"id": "queued-2", "class": "light"},
+				},
+			},
+		})
+		st := ReadCachedForgeStatus(p, now, 30*time.Second)
+		if !st.Available || st.Tier != "clear" {
+			t.Fatalf("want clear available, got %+v", st)
+		}
+		if st.SlotsInForce["heavy"] != 1 || st.SlotsInForce["light"] != 2 {
+			t.Fatalf("slots_in_force = %+v, want heavy=1 light=2", st.SlotsInForce)
+		}
+		if st.QueueDepth != 2 {
+			t.Fatalf("queue_depth = %d, want 2", st.QueueDepth)
+		}
+		if st.Running.Total != 3 || st.Running.CI != 2 || st.Running.Offload != 1 {
+			t.Fatalf("running = %+v, want total=3 ci=2 offload=1", st.Running)
+		}
+		if st.Running.ByClass["heavy"] != 1 || st.Running.ByClass["light"] != 2 {
+			t.Fatalf("running.by_class = %+v, want heavy=1 light=2", st.Running.ByClass)
+		}
+		raw, err := json.Marshal(st)
+		if err != nil {
+			t.Fatalf("marshal ForgeStatus: %v", err)
+		}
+		encoded := string(raw)
+		for _, secret := range []string{"SECRET_TOKEN", "private/secret-repo", "ci-gate-secret", "job-ci-1", "sarat", "forge-ci:DevCouncil"} {
+			if strings.Contains(encoded, secret) {
+				t.Fatalf("ForgeStatus JSON leaked %q: %s", secret, encoded)
+			}
+		}
+	})
+
+	t.Run("retains occupancy when queue is full or tier is severe", func(t *testing.T) {
+		queue := make([]map[string]any, defaultForgeMaxQueue)
+		for i := range queue {
+			queue[i] = map[string]any{"id": "q"}
+		}
+		p := writeForgeCacheFile(t, t.TempDir(), map[string]any{
+			"fetched_at": now.Add(-1 * time.Second),
+			"status": map[string]any{
+				"updated":        now.Add(-2 * time.Second),
+				"tier":           "elevated",
+				"slots_in_force": map[string]int{"heavy": 1, "light": 0},
+				"running":        []map[string]any{{"class": "heavy", "source": "ci"}},
+				"queue":          queue,
+			},
+		})
+		st := ReadCachedForgeStatus(p, now, 30*time.Second)
+		if st.Available {
+			t.Fatalf("want unavailable when queue is full, got %+v", st)
+		}
+		if st.QueueDepth != defaultForgeMaxQueue {
+			t.Fatalf("queue_depth = %d, want %d", st.QueueDepth, defaultForgeMaxQueue)
+		}
+		if st.Running.Total != 1 || st.Running.CI != 1 || st.Running.Offload != 0 {
+			t.Fatalf("running = %+v, want total=1 ci=1 offload=0", st.Running)
+		}
+		if st.SlotsInForce["heavy"] != 1 {
+			t.Fatalf("slots_in_force = %+v, want heavy=1", st.SlotsInForce)
+		}
+	})
+
+	t.Run("reads committed coherence clear fixture", func(t *testing.T) {
+		fixturePath := filepath.Join("testdata", "coherence", "status_v1_clear.json")
+		st := ReadCachedForgeStatus(fixturePath, now, 30*time.Second)
+		if !st.Available || st.Tier != "clear" {
+			t.Fatalf("want clear available from fixture, got %+v", st)
+		}
+		if st.SlotsInForce["heavy"] != 1 || st.SlotsInForce["light"] != 1 {
+			t.Fatalf("fixture slots_in_force = %+v, want heavy=1 light=1", st.SlotsInForce)
+		}
+		if st.QueueDepth != 0 || st.Running.Total != 0 {
+			t.Fatalf("fixture occupancy = queue:%d running:%+v, want 0", st.QueueDepth, st.Running)
+		}
+	})
+}
+
 // healthyForgeCache is a cache ReadCachedForgeStatus accepts at now; each
 // trust test below breaks exactly one thing about it.
 func healthyForgeCache(now time.Time) map[string]any {

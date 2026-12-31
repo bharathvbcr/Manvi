@@ -554,20 +554,34 @@ func formatForgeOffloadStatus(st ForgeStatus) string {
 	return "unavailable"
 }
 
-func (s *HostResourceSteward) readForgeOffloadStatus(now time.Time) string {
+// ForgeStatusSnapshot returns the structured Forge offload availability and
+// cached occupancy without performing synchronous SSH or network I/O. The
+// second return value reports whether Forge offload is configured/enabled.
+func (s *HostResourceSteward) ForgeStatusSnapshot(now time.Time) (ForgeStatus, bool) {
 	if s == nil {
-		return ""
+		return ForgeStatus{Available: false, Reason: "disabled"}, false
 	}
 	s.mu.RLock()
 	fn := s.forgeStatus
 	s.mu.RUnlock()
 	if fn != nil {
-		return formatForgeOffloadStatus(fn())
+		return fn(), true
 	}
 	if !ForgeOffloadEnabled() {
+		return ForgeStatus{Available: false, Reason: "disabled"}, false
+	}
+	return ReadCachedForgeStatus("", now, defaultForgeCacheMaxAge), true
+}
+
+func (s *HostResourceSteward) readForgeOffloadStatus(now time.Time) string {
+	if s == nil {
+		return ""
+	}
+	st, enabled := s.ForgeStatusSnapshot(now)
+	if !enabled {
 		return "disabled"
 	}
-	return formatForgeOffloadStatus(ReadCachedForgeStatus("", now, defaultForgeCacheMaxAge))
+	return formatForgeOffloadStatus(st)
 }
 
 // NewHostResourceSteward constructs an embedded host resource steward. Unless
