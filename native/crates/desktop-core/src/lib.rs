@@ -196,15 +196,220 @@ impl Bounds {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Window {
     pub pid: u32,
     pub window_id: u64,
+    #[serde(default)]
     pub title: String,
+    #[serde(default)]
     pub process_identity: String,
+    #[serde(default)]
     pub bounds: Bounds,
+    #[serde(default)]
     pub foreground: bool,
+    #[serde(default)]
     pub scale: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Surface {
+    OsWindow {
+        pid: u32,
+        window_id: u64,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        process_identity: String,
+        #[serde(default)]
+        bounds: Bounds,
+        #[serde(default)]
+        foreground: bool,
+        #[serde(default)]
+        scale: f64,
+    },
+    DomFrame {
+        origin: String,
+        frame_id: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bounds: Option<Bounds>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scale: Option<f64>,
+    },
+    ScriptContext {
+        runtime: String,
+        context_id: String,
+        #[serde(default)]
+        title: String,
+    },
+}
+
+impl From<Window> for Surface {
+    fn from(w: Window) -> Self {
+        Self::OsWindow {
+            pid: w.pid,
+            window_id: w.window_id,
+            title: w.title,
+            process_identity: w.process_identity,
+            bounds: w.bounds,
+            foreground: w.foreground,
+            scale: w.scale,
+        }
+    }
+}
+
+impl Surface {
+    pub fn os_window(&self) -> Option<Window> {
+        match self {
+            Self::OsWindow {
+                pid,
+                window_id,
+                title,
+                process_identity,
+                bounds,
+                foreground,
+                scale,
+            } => Some(Window {
+                pid: *pid,
+                window_id: *window_id,
+                title: title.clone(),
+                process_identity: process_identity.clone(),
+                bounds: *bounds,
+                foreground: *foreground,
+                scale: *scale,
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn requires_screenshot(&self) -> bool {
+        matches!(self, Self::OsWindow { .. })
+    }
+
+    pub fn title(&self) -> &str {
+        match self {
+            Self::OsWindow { title, .. }
+            | Self::DomFrame { title, .. }
+            | Self::ScriptContext { title, .. } => title,
+        }
+    }
+
+    pub fn valid_identity(&self) -> bool {
+        match self {
+            Self::OsWindow { pid, window_id, .. } => *pid != 0 && *window_id != 0,
+            Self::DomFrame {
+                origin, frame_id, ..
+            } => !origin.is_empty() && !frame_id.is_empty(),
+            Self::ScriptContext {
+                runtime,
+                context_id,
+                ..
+            } => !runtime.is_empty() && !context_id.is_empty(),
+        }
+    }
+
+    pub fn same_identity(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::OsWindow {
+                    pid: a_pid,
+                    window_id: a_wid,
+                    process_identity: a_proc,
+                    ..
+                },
+                Self::OsWindow {
+                    pid: b_pid,
+                    window_id: b_wid,
+                    process_identity: b_proc,
+                    ..
+                },
+            ) => {
+                a_pid == b_pid
+                    && a_wid == b_wid
+                    && (a_proc.is_empty() || b_proc.is_empty() || a_proc == b_proc)
+            }
+            (
+                Self::DomFrame {
+                    origin: a_origin,
+                    frame_id: a_frame,
+                    ..
+                },
+                Self::DomFrame {
+                    origin: b_origin,
+                    frame_id: b_frame,
+                    ..
+                },
+            ) => a_origin == b_origin && a_frame == b_frame,
+            (
+                Self::ScriptContext {
+                    runtime: a_runtime,
+                    context_id: a_ctx,
+                    ..
+                },
+                Self::ScriptContext {
+                    runtime: b_runtime,
+                    context_id: b_ctx,
+                    ..
+                },
+            ) => a_runtime == b_runtime && a_ctx == b_ctx,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum NodeHandle {
+    OsPath {
+        #[serde(default)]
+        path: Vec<u32>,
+    },
+    DomBackendId {
+        #[serde(default)]
+        backend_id: u64,
+    },
+    ScriptKey {
+        #[serde(default)]
+        key: String,
+    },
+}
+
+impl NodeHandle {
+    pub fn os_path(path: Vec<u32>) -> Self {
+        Self::OsPath { path }
+    }
+
+    pub fn dom_backend_id(backend_id: u64) -> Self {
+        Self::DomBackendId { backend_id }
+    }
+
+    pub fn script_key(key: impl Into<String>) -> Self {
+        Self::ScriptKey { key: key.into() }
+    }
+
+    pub fn as_os_path(&self) -> Option<&[u32]> {
+        match self {
+            Self::OsPath { path } => Some(path),
+            _ => None,
+        }
+    }
+
+    /// Non-reversible diagnostic label that never exposes raw script keys or identifiers.
+    pub fn diagnostic_label(&self) -> String {
+        match self {
+            Self::OsPath { path } => format!("os_path:{path:?}"),
+            Self::DomBackendId { backend_id } => format!("dom_backend_id:{backend_id}"),
+            Self::ScriptKey { key } => {
+                let digest = sha256_hex(key.as_bytes());
+                format!("script_key:{}", &digest[..12])
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -223,7 +428,7 @@ pub struct Node {
     pub enabled: bool,
     pub editable: bool,
     pub actions: Vec<String>,
-    pub native_path: Vec<u32>,
+    pub handle: NodeHandle,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,9 +451,10 @@ pub struct Observation {
     pub epoch: u64,
     pub captured_at_ms: u64,
     pub tree_at_ms: u64,
-    pub window: Window,
+    pub surface: Surface,
     pub nodes: Vec<Node>,
-    pub screenshot: Screenshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot: Option<Screenshot>,
     pub complete: bool,
     /// Private helper/broker admission state; removed from public observations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -516,14 +722,15 @@ pub struct WorkerRequest {
 }
 
 pub fn state_fingerprint(nodes: &[Node]) -> Result<String> {
-    // IDs and parent IDs are traversal-generated observation handles, not native
-    // state. native_path already represents stable traversal ancestry. Retain
-    // every actual node and all semantic/state/geometry fields in the binding.
-    let state: Vec<_> = nodes
+    // IDs and parent IDs are traversal-generated observation handles, not surface
+    // state. NodeHandle represents stable target identity across surfaces. Retain
+    // every actual node and all semantic/state/geometry fields in the binding,
+    // sorted so sibling DOM order shifts do not invalidate the fingerprint.
+    let mut entries: Vec<String> = nodes
         .iter()
         .map(|n| {
-            (
-                &n.native_path,
+            serde_json::to_string(&(
+                &n.handle,
                 &n.role,
                 &n.name,
                 &n.value,
@@ -532,21 +739,23 @@ pub fn state_fingerprint(nodes: &[Node]) -> Result<String> {
                 n.enabled,
                 n.editable,
                 &n.actions,
-            )
+            ))
+            .map_err(|e| DesktopError::new("serialization", e.to_string()))
         })
-        .collect();
-    let bytes = serde_json::to_vec(&state)
+        .collect::<Result<Vec<_>>>()?;
+    entries.sort_unstable();
+    let bytes = serde_json::to_vec(&entries)
         .map_err(|e| DesktopError::new("serialization", e.to_string()))?;
     Ok(sha256_hex(bytes))
 }
 
-/// Diagnostic contains only normalized paths and changed attribute names;
+/// Diagnostic contains only normalized handle labels and changed attribute names;
 /// it never includes text values, names, identifiers, or their reversible encodings.
 pub fn state_difference(expected: &[Node], actual: &[Node]) -> String {
     let mut changes = Vec::new();
     let mut total = 0usize;
     for before in expected {
-        if let Some(after) = actual.iter().find(|n| n.native_path == before.native_path) {
+        if let Some(after) = actual.iter().find(|n| n.handle == before.handle) {
             let mut fields = Vec::new();
             if before.id != after.id {
                 fields.push("id");
@@ -581,21 +790,25 @@ pub fn state_difference(expected: &[Node], actual: &[Node]) -> String {
             if !fields.is_empty() {
                 total += 1;
                 if changes.len() < 20 {
-                    changes.push(format!("{:?}:{}", before.native_path, fields.join(",")));
+                    changes.push(format!(
+                        "{}:{}",
+                        before.handle.diagnostic_label(),
+                        fields.join(",")
+                    ));
                 }
             }
         } else {
             total += 1;
             if changes.len() < 20 {
-                changes.push(format!("{:?}:removed", before.native_path));
+                changes.push(format!("{}:removed", before.handle.diagnostic_label()));
             }
         }
     }
     for after in actual {
-        if !expected.iter().any(|n| n.native_path == after.native_path) {
+        if !expected.iter().any(|n| n.handle == after.handle) {
             total += 1;
             if changes.len() < 20 {
-                changes.push(format!("{:?}:added", after.native_path));
+                changes.push(format!("{}:added", after.handle.diagnostic_label()));
             }
         }
     }
@@ -631,7 +844,7 @@ pub fn same_target(expected: &Node, actual: &Node) -> bool {
     expected.role == actual.role
         && expected.name == actual.name
         && expected.identifier == actual.identifier
-        && expected.native_path == actual.native_path
+        && expected.handle == actual.handle
         && actual.enabled
         && match (expected.bounds, actual.bounds) {
             (Some(a), Some(b)) => a.near(b, 1.0),
@@ -715,7 +928,7 @@ mod tests {
             enabled: true,
             editable: false,
             actions: vec!["press".into()],
-            native_path: vec![],
+            handle: NodeHandle::os_path(vec![]),
         }
     }
     #[test]
@@ -857,7 +1070,7 @@ mod tests {
     #[test]
     fn generated_handles_do_not_change_semantic_state_binding() {
         let mut nodes = vec![node("n1", "Member ID")];
-        nodes[0].native_path = vec![0, 4];
+        nodes[0].handle = NodeHandle::os_path(vec![0, 4]);
         nodes[0].parent = Some("n0".into());
         let before = state_fingerprint(&nodes).unwrap();
         nodes[0].id = "n500".into();
@@ -875,5 +1088,149 @@ mod tests {
         assert!(difference.contains("value"));
         assert!(!difference.contains("SECRET"));
         assert!(!difference.contains("Private"));
+    }
+    #[test]
+    fn surface_variants_round_trip_and_check_identity() {
+        let os = Surface::from(Window {
+            pid: 42,
+            window_id: 7,
+            title: "Bank".into(),
+            process_identity: "42:1:2:/bin/bank".into(),
+            bounds: Bounds {
+                x: 10.0,
+                y: 20.0,
+                width: 800.0,
+                height: 600.0,
+            },
+            foreground: true,
+            scale: 2.0,
+        });
+        let dom = Surface::DomFrame {
+            origin: "https://bank.example".into(),
+            frame_id: "frame-main".into(),
+            title: "Transfer".into(),
+            url: Some("https://bank.example/transfer".into()),
+            bounds: None,
+            scale: None,
+        };
+        let script = Surface::ScriptContext {
+            runtime: "node".into(),
+            context_id: "ctx-1".into(),
+            title: "ledger-sync".into(),
+        };
+        for (surface, expected_kind, requires_shot) in [
+            (&os, "os_window", true),
+            (&dom, "dom_frame", false),
+            (&script, "script_context", false),
+        ] {
+            let value = serde_json::to_value(surface).unwrap();
+            assert_eq!(value["kind"], expected_kind);
+            let decoded: Surface = serde_json::from_value(value).unwrap();
+            assert_eq!(&decoded, surface);
+            assert!(decoded.valid_identity());
+            assert!(decoded.same_identity(surface));
+            assert_eq!(decoded.requires_screenshot(), requires_shot);
+        }
+        assert!(!os.same_identity(&dom));
+        assert!(!dom.same_identity(&script));
+        assert!(
+            !Surface::DomFrame {
+                origin: String::new(),
+                frame_id: "f".into(),
+                title: String::new(),
+                url: None,
+                bounds: None,
+                scale: None,
+            }
+            .valid_identity()
+        );
+        assert!(
+            !Surface::ScriptContext {
+                runtime: "node".into(),
+                context_id: String::new(),
+                title: String::new(),
+            }
+            .valid_identity()
+        );
+    }
+    #[test]
+    fn observation_omits_screenshot_for_non_visual_surfaces() {
+        let obs = Observation {
+            observation_id: "obs-dom-1".into(),
+            epoch: 1,
+            captured_at_ms: 100,
+            tree_at_ms: 90,
+            surface: Surface::DomFrame {
+                origin: "https://bank.example".into(),
+                frame_id: "main".into(),
+                title: "Dashboard".into(),
+                url: None,
+                bounds: None,
+                scale: None,
+            },
+            nodes: vec![Node {
+                id: "n0".into(),
+                role: "button".into(),
+                name: "Submit".into(),
+                value: None,
+                identifier: Some("submit-btn".into()),
+                parent: None,
+                bounds: None,
+                enabled: true,
+                editable: false,
+                actions: vec!["press".into()],
+                handle: NodeHandle::dom_backend_id(9001),
+            }],
+            screenshot: None,
+            complete: true,
+            input_stamp: None,
+            pointer_motion: false,
+            truncated_reason: None,
+        };
+        let encoded = serde_json::to_value(&obs).unwrap();
+        assert!(encoded.get("screenshot").is_none());
+        assert_eq!(encoded["surface"]["kind"], "dom_frame");
+        assert_eq!(encoded["nodes"][0]["handle"]["kind"], "dom_backend_id");
+        assert_eq!(encoded["nodes"][0]["handle"]["backend_id"], 9001);
+        let decoded: Observation = serde_json::from_value(encoded).unwrap();
+        assert!(decoded.screenshot.is_none());
+        assert_eq!(decoded.nodes[0].handle, NodeHandle::dom_backend_id(9001));
+    }
+    #[test]
+    fn dom_fingerprint_and_target_matching_survive_sibling_order_shift() {
+        let mut a = node("n0", "Cancel");
+        a.handle = NodeHandle::dom_backend_id(101);
+        let mut b = node("n1", "Submit");
+        b.handle = NodeHandle::dom_backend_id(202);
+        let before = vec![a.clone(), b.clone()];
+        let fp_before = state_fingerprint(&before).unwrap();
+
+        // Sibling nodes shift order and get new ephemeral IDs while keeping backend IDs.
+        let mut b_reordered = b.clone();
+        b_reordered.id = "n0".into();
+        let mut a_reordered = a.clone();
+        a_reordered.id = "n1".into();
+        let after = vec![b_reordered.clone(), a_reordered];
+        let fp_after = state_fingerprint(&after).unwrap();
+
+        assert_eq!(fp_before, fp_after);
+        assert!(same_target(&b, &b_reordered));
+
+        // Changing backend ID breaks target matching.
+        let mut wrong_handle = b_reordered;
+        wrong_handle.handle = NodeHandle::dom_backend_id(999);
+        assert!(!same_target(&b, &wrong_handle));
+    }
+    #[test]
+    fn script_key_handle_never_leaks_into_state_difference() {
+        let mut before = node("n0", "Secret step");
+        before.handle = NodeHandle::script_key("acct-SECRET-TOKEN-42");
+        let mut after = before.clone();
+        after.value = Some("SECRET-VALUE-99".into());
+        let diff = state_difference(&[before], &[after]);
+        assert!(diff.contains("script_key:"));
+        assert!(diff.contains("value"));
+        assert!(!diff.contains("SECRET-TOKEN-42"));
+        assert!(!diff.contains("SECRET-VALUE-99"));
     }
 }

@@ -162,7 +162,7 @@ pub fn settle_attach<S: CaptureSource>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Bounds;
+    use crate::{Bounds, NodeHandle};
     use std::collections::VecDeque;
 
     fn node(path: &[u32], name: &str) -> Node {
@@ -177,7 +177,7 @@ mod tests {
             enabled: true,
             editable: false,
             actions: vec![],
-            native_path: path.to_vec(),
+            handle: NodeHandle::os_path(path.to_vec()),
         }
     }
     fn nodes(count: usize) -> Vec<Node> {

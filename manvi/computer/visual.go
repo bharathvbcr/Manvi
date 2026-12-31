@@ -106,12 +106,24 @@ func validateVisualPrivacy(raw Observation, policy PrivacyPolicy, a *VisualAncho
 	if err := a.Validate(); err != nil {
 		return err
 	}
-	if a.FrameWidth != raw.Screenshot.Width || a.FrameHeight != raw.Screenshot.Height || a.WindowWidth != raw.Window.Bounds.Width || a.WindowHeight != raw.Window.Bounds.Height || a.Scale != raw.Window.Scale {
+	if raw.Screenshot == nil {
+		return errors.New("visual anchor requires a PNG screenshot")
+	}
+	bounds, okBounds := raw.Surface.EffectiveBounds()
+	scale, okScale := raw.Surface.EffectiveScale()
+	if !okBounds || !okScale || a.FrameWidth != raw.Screenshot.Width || a.FrameHeight != raw.Screenshot.Height || a.WindowWidth != bounds.Width || a.WindowHeight != bounds.Height || a.Scale != scale {
 		return errors.New("visual geometry differs from current scoped observation")
 	}
 	return checkProtectedSearch(raw, policy, a.Search)
 }
 func checkProtectedSearch(raw Observation, policy PrivacyPolicy, search PixelRect) error {
+	if raw.Screenshot == nil {
+		return errors.New("visual search requires a PNG screenshot")
+	}
+	bounds, ok := raw.Surface.EffectiveBounds()
+	if !ok {
+		return errors.New("capture geometry is unavailable")
+	}
 	w, h := raw.Screenshot.Width, raw.Screenshot.Height
 	if !search.Inside(w, h) {
 		return errors.New("visual search is outside scoped frame")
@@ -120,7 +132,7 @@ func checkProtectedSearch(raw Observation, policy PrivacyPolicy, search PixelRec
 	plan := policy.plan(raw.Nodes)
 	for i, n := range raw.Nodes {
 		if plan.sensitive[i] || (n.Value != nil && *n.Value == redactedText) {
-			r, err := sensitivePixelRect(n, raw.Window.Bounds, int(w), int(h))
+			r, err := sensitivePixelRect(n, bounds, int(w), int(h))
 			if err != nil {
 				return fmt.Errorf("sensitive control %s: %w", policy.describeNode(n), err)
 			}
@@ -140,6 +152,14 @@ func CreateVisualAnchor(raw Observation, policy PrivacyPolicy, crop, search Pixe
 	safe, err := Sanitize(raw, policy)
 	if err != nil {
 		return VisualAnchor{}, err
+	}
+	if safe.Screenshot == nil {
+		return VisualAnchor{}, errors.New("visual anchor requires a PNG screenshot")
+	}
+	bounds, okBounds := raw.Surface.EffectiveBounds()
+	scale, okScale := raw.Surface.EffectiveScale()
+	if !okBounds || !okScale {
+		return VisualAnchor{}, errors.New("capture geometry is unavailable")
 	}
 	w, h := safe.Screenshot.Width, safe.Screenshot.Height
 	if !crop.Inside(w, h) || !search.Inside(w, h) || crop.X < search.X || crop.Y < search.Y || uint64(crop.X)+uint64(crop.Width) > uint64(search.X)+uint64(search.Width) || uint64(crop.Y)+uint64(crop.Height) > uint64(search.Y)+uint64(search.Height) {
@@ -164,7 +184,7 @@ func CreateVisualAnchor(raw Observation, policy PrivacyPolicy, crop, search Pixe
 		return VisualAnchor{}, err
 	}
 	digest := sha256.Sum256(out.Bytes())
-	a := VisualAnchor{PNGBase64: base64.StdEncoding.EncodeToString(out.Bytes()), SHA256: hex.EncodeToString(digest[:]), Width: crop.Width, Height: crop.Height, FrameWidth: w, FrameHeight: h, WindowWidth: raw.Window.Bounds.Width, WindowHeight: raw.Window.Bounds.Height, Scale: raw.Window.Scale, Search: search, Click: click}
+	a := VisualAnchor{PNGBase64: base64.StdEncoding.EncodeToString(out.Bytes()), SHA256: hex.EncodeToString(digest[:]), Width: crop.Width, Height: crop.Height, FrameWidth: w, FrameHeight: h, WindowWidth: bounds.Width, WindowHeight: bounds.Height, Scale: scale, Search: search, Click: click}
 	if err = a.Validate(); err != nil {
 		return VisualAnchor{}, err
 	}
@@ -212,10 +232,12 @@ func frameDigest(o Observation, rgba []byte) ([32]byte, error) {
 	h := sha256.New()
 	h.Write(semantic[:])
 	h.Write(rgba)
+	bounds, _ := o.Surface.EffectiveBounds()
+	scale, _ := o.Surface.EffectiveScale()
 	geometry, err := json.Marshal(struct {
 		Bounds Bounds
 		Scale  float64
-	}{o.Window.Bounds, o.Window.Scale})
+	}{bounds, scale})
 	if err != nil {
 		return [32]byte{}, err
 	}
@@ -225,6 +247,9 @@ func frameDigest(o Observation, rgba []byte) ([32]byte, error) {
 	return sum, nil
 }
 func frameRGBA(o Observation) ([]byte, error) {
+	if o.Screenshot == nil {
+		return nil, errors.New("frame requires a PNG screenshot")
+	}
 	if o.Screenshot.MIMEType != "image/png" || len(o.Screenshot.Base64) > 16<<20 {
 		return nil, errors.New("unsupported or oversized frame")
 	}

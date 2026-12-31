@@ -110,8 +110,18 @@ func StartRun(ctx context.Context, opts RunOptions) (*Run, error) {
 	}
 	opts.Inputs = inputCopy
 	opts.Privacy = EffectivePolicy(opts.Program, opts.Privacy, opts.Inputs)
-	opts.Privacy.PID = opts.Session.Window.PID
-	opts.Privacy.WindowID = opts.Session.Window.ID
+	surface := opts.Session.EffectiveSurface()
+	if surface.ValidIdentity() {
+		s := surface.Clone()
+		opts.Privacy.Surface = &s
+		if w, ok := s.OSWindow(); ok {
+			opts.Privacy.PID = w.PID
+			opts.Privacy.WindowID = w.ID
+		}
+	} else {
+		opts.Privacy.PID = opts.Session.Window.PID
+		opts.Privacy.WindowID = opts.Session.Window.ID
+	}
 	r := &Run{control: make(chan Control, 16), done: make(chan struct{}), state: initial, controller: ControllerAutomation}
 	go r.execute(ctx, opts, initial)
 	return r, nil
@@ -265,11 +275,16 @@ func (r *Run) Wait(ctx context.Context) (RunResult, error) {
 func (r *Run) Done() <-chan struct{}             { return r.done }
 func ownedState(s workflow.State) workflow.State { return s.Clone() }
 func ownedObservation(o Observation) Observation {
+	o.Surface = o.Surface.Clone()
+	if o.Screenshot != nil {
+		sc := *o.Screenshot
+		o.Screenshot = &sc
+	}
 	nodes := make([]Node, len(o.Nodes))
 	for i, n := range o.Nodes {
 		nodes[i] = n
 		nodes[i].Actions = append([]string(nil), n.Actions...)
-		nodes[i].NativePath = append([]uint32(nil), n.NativePath...)
+		nodes[i].Handle = n.Handle.Clone()
 		if n.Value != nil {
 			v := *n.Value
 			nodes[i].Value = &v

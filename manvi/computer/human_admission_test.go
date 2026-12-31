@@ -166,7 +166,7 @@ func TestHumanRevalidationRefusesChangesAndLateInput(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			opts, base := runFixture(t, true)
 			base.observation.Nodes[0].Bounds = &Bounds{X: 5, Y: 5, Width: 20, Height: 10}
-			base.observation.Nodes[0].NativePath = []uint32{0, 1}
+			base.observation.Nodes[0].Handle = OSPathHandle(0, 1)
 			private := "private original value"
 			base.observation.Nodes = append(base.observation.Nodes, Node{ID: "private", Role: "text_field", Name: "Member ID", Value: &private, Bounds: &Bounds{X: 40, Y: 20, Width: 20, Height: 10}})
 			opts.Privacy.SensitiveTargets = []Selector{{Name: "Member ID"}}
@@ -231,7 +231,7 @@ func TestHumanRevalidationRefusesChangesAndLateInput(t *testing.T) {
 			case "pixels":
 				d.onFocus = func(o *Observation) { o.Screenshot = changedPixels }
 			case "window_geometry":
-				d.onFocus = func(o *Observation) { o.Window.Bounds.X++ }
+				d.onFocus = func(o *Observation) { o.Surface.Bounds.X++ }
 			case "target_geometry":
 				d.onFocus = func(o *Observation) { o.Nodes[0].Bounds.X++ }
 			case "late_input":

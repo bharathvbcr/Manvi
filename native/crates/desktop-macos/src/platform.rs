@@ -5,10 +5,10 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use block2::RcBlock;
 use desktop_core::{
     Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError, InputStamp,
-    MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, Observation, Receipt,
-    ResolvedTarget, Result, Screenshot, SettlePolicy, TreeRead, VisualAnchor, VisualMatch, Window,
-    WorkerRequest, err, now_ms, observe_bracketed, revalidate_visual, same_target, settle_attach,
-    validate_state,
+    MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, NodeHandle, Observation, Receipt,
+    ResolvedTarget, Result, Screenshot, SettlePolicy, Surface, TreeRead, VisualAnchor, VisualMatch,
+    Window, WorkerRequest, err, now_ms, observe_bracketed, revalidate_visual, same_target,
+    settle_attach, validate_state,
 };
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
 use objc2::{AnyThread, MainThreadMarker};
@@ -546,7 +546,7 @@ fn describe(
         enabled: bool_attr(element, "AXEnabled")?.unwrap_or(false),
         editable,
         actions,
-        native_path: path,
+        handle: NodeHandle::os_path(path),
     })
 }
 fn walk(
@@ -821,10 +821,16 @@ fn act(
         ));
     }
     validate_state(expected_nodes, &nodes, expected_state)?;
+    let expected_path = expected.handle.as_os_path().ok_or_else(|| {
+        err(
+            "invalid_target",
+            "macOS desktop target requires an os_path handle",
+        )
+    })?;
     let actual = nodes
         .iter()
-        .find(|n| n.native_path == expected.native_path)
-        .ok_or_else(|| err("target_missing", "Target path no longer exists"))?;
+        .find(|n| n.handle == expected.handle)
+        .ok_or_else(|| err("target_missing", "Target handle no longer exists"))?;
     if !same_target(expected, actual) {
         return Err(err(
             "target_changed",
@@ -832,7 +838,7 @@ fn act(
         ));
     }
     let mut element = root;
-    for index in &expected.native_path {
+    for index in expected_path {
         element = children(&element, "AXChildren")?
             .into_iter()
             .nth(*index as usize)
@@ -841,7 +847,7 @@ fn act(
     // A second direct read closes the traversal-to-action gap as far as AX allows.
     let final_node = describe(
         &element,
-        expected.native_path.clone(),
+        expected_path.to_vec(),
         expected.id.clone(),
         expected.parent.clone(),
     )?;
@@ -1080,9 +1086,9 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                 epoch: 0,
                 captured_at_ms: bracketed.captured_at_ms,
                 tree_at_ms: bracketed.tree_at_ms,
-                window: bracketed.window,
+                surface: Surface::from(bracketed.window),
                 nodes: bracketed.nodes,
-                screenshot: bracketed.screenshot,
+                screenshot: Some(bracketed.screenshot),
                 complete,
                 pointer_motion,
                 input_stamp: Some(input_stamp),

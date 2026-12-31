@@ -149,7 +149,7 @@ func advLeaks(records []Record, digits string) []string {
 			}
 			all.WriteString(advFold(s))
 		}
-		field("window.title", o.Window.Title)
+		field("surface.title", o.Surface.Title)
 		for _, n := range o.Nodes {
 			field("node "+n.ID+" name", n.Name)
 			if n.Value != nil {
@@ -173,7 +173,7 @@ func advRun(t *testing.T, prog *workflow.Program, d Desktop, o Observation, priv
 	opts := RunOptions{
 		Program: prog, Desktop: d, Privacy: privacy,
 		Inputs:  map[string]workflow.Value{"card": {Type: "string", Text: advSecret}},
-		Session: Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window},
+		Session: Session{ID: "session", RunID: "run", Epoch: 1, Surface: o.Surface},
 		OnRecord: func(r Record) error {
 			mu.Lock()
 			records = append(records, r)
@@ -220,7 +220,7 @@ func echoRun(t *testing.T, place, echo string) []string {
 	case "list row":
 		nodes = append(nodes, Node{ID: "row", Role: "row", Name: "Recent: " + echo, Value: advStr(""), Enabled: true, Bounds: &Bounds{60, 40, 30, 10}})
 	case "window title":
-		o.Window.Title = "Pay - " + echo
+		o.Surface.Title = "Pay - " + echo
 	default:
 		t.Fatal("unknown place " + place)
 	}
@@ -761,9 +761,9 @@ func TestAdvB31Computer16BitAlphaZeroRegionsCaptureAndMask(t *testing.T) {
 			}
 		}
 		raw := Observation{ID: "o", Epoch: 1, Complete: true,
-			Window:     Window{PID: 1, ID: 2, Bounds: Bounds{0, 0, float64(w), float64(h)}, Scale: 1},
+			Surface:    OSWindowSurface(Window{PID: 1, ID: 2, Bounds: Bounds{0, 0, float64(w), float64(h)}, Scale: 1}),
 			Nodes:      []Node{sensitiveNode("s", "Member ID", 0, 0, float64(w), float64(h))},
-			Screenshot: Screenshot{MIMEType: "image/png", Base64: encodePNG(t, m), Width: dim32(w), Height: dim32(h)}}
+			Screenshot: &Screenshot{MIMEType: "image/png", Base64: encodePNG(t, m), Width: dim32(w), Height: dim32(h)}}
 		var r workResult
 		if err := r.capture(raw, policy); err != nil {
 			t.Fatalf("%dx%d: %v", w, h, err)
@@ -798,8 +798,8 @@ func TestAdvB31ComputerFrameDigestIgnoresTheLowByteOf16BitSamples(t *testing.T) 
 		}
 		m.SetGray16(1, 1, color.Gray16{Y: v})
 		return Observation{ID: "o", Epoch: 1, Complete: true,
-			Window:     Window{PID: 1, ID: 2, Bounds: Bounds{0, 0, 2, 2}, Scale: 1},
-			Screenshot: Screenshot{MIMEType: "image/png", Base64: encodePNG(t, m), Width: 2, Height: 2}}
+			Surface:    OSWindowSurface(Window{PID: 1, ID: 2, Bounds: Bounds{0, 0, 2, 2}, Scale: 1}),
+			Screenshot: &Screenshot{MIMEType: "image/png", Base64: encodePNG(t, m), Width: 2, Height: 2}}
 	}
 	a, b := mk(0x1234), mk(0x1235)
 	da, err := frameFingerprint(a)

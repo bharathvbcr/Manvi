@@ -19,7 +19,9 @@ import (
 
 func paintedObservation(t *testing.T, o Observation) Observation {
 	t.Helper()
-	o.Window.Scale = 1
+	o = ownedObservation(o)
+	scale := 1.0
+	o.Surface.Scale = &scale
 	pixels, err := base64.StdEncoding.DecodeString(o.Screenshot.Base64)
 	if err != nil {
 		t.Fatal(err)
@@ -101,6 +103,7 @@ func TestVisualFingerprintIncludesPixelsOutsideTheAnchor(t *testing.T) {
 }
 func changePixel(t *testing.T, o Observation) Observation {
 	t.Helper()
+	o = ownedObservation(o)
 	b, err := base64.StdEncoding.DecodeString(o.Screenshot.Base64)
 	if err != nil {
 		t.Fatal(err)
@@ -150,7 +153,7 @@ func (d *visualDesktop) Approve(_ context.Context, _ Session, _ Action) (string,
 func TestVisualRunPublishesMatchAndReapprovesChangedPixels(t *testing.T) {
 	opts, base := runFixture(t, true)
 	base.observation = paintedObservation(t, base.observation)
-	opts.Session.Window = base.observation.Window
+	opts.Session.Surface = base.observation.Surface
 	a, err := CreateVisualAnchor(base.observation, PrivacyPolicy{PID: 1, WindowID: 2}, PixelRect{X: 60, Y: 40, Width: 8, Height: 8}, PixelRect{X: 60, Y: 40, Width: 8, Height: 8}, PixelPoint{X: 4, Y: 4})
 	if err != nil {
 		t.Fatal(err)
@@ -223,7 +226,7 @@ func TestVisualResponseRejectsSemanticMasqueradeAndInvalidFrameBinding(t *testin
 func TestImportedVisualAnchorCannotProbeProtectedPixels(t *testing.T) {
 	opts, base := runFixture(t, true)
 	base.observation = paintedObservation(t, base.observation)
-	opts.Session.Window = base.observation.Window
+	opts.Session.Surface = base.observation.Surface
 	a, err := CreateVisualAnchor(base.observation, PrivacyPolicy{PID: 1, WindowID: 2}, PixelRect{X: 60, Y: 40, Width: 8, Height: 8}, PixelRect{X: 60, Y: 40, Width: 8, Height: 8}, PixelPoint{})
 	if err != nil {
 		t.Fatal(err)
@@ -302,7 +305,7 @@ func TestResolveLadderValidatesVisualPrivacyOnEveryRung(t *testing.T) {
 	policy := PrivacyPolicy{PID: 1, WindowID: 2, SensitiveTargets: []Selector{{Name: "Member ID"}}}
 
 	d := &visualDesktop{testDesktop: &testDesktop{observation: raw}}
-	session := Session{ID: "session", RunID: "run", Epoch: 1, Window: raw.Window}
+	session := Session{ID: "session", RunID: "run", Epoch: 1, Surface: raw.Surface}
 
 	// Simulate an uncompiled mixed selector reaching resolveLadder directly:
 	// rung 0 is a missing semantic selector, rung 1 is a visual anchor overlapping protected pixels.

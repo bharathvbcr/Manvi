@@ -17,6 +17,7 @@ import (
 
 // PrivacyPolicy is supplied by the host, never by model tool arguments.
 type PrivacyPolicy struct {
+	Surface          *Surface
 	PID              uint32
 	WindowID         uint64
 	SensitiveTargets []Selector
@@ -25,6 +26,20 @@ type PrivacyPolicy struct {
 	// every copy of the policy and set by EffectivePolicy; without it a frame is
 	// masked on its own evidence only.
 	memory *maskMemory
+}
+
+func (p PrivacyPolicy) approvedSurface() (Surface, bool) {
+	if p.Surface != nil {
+		return *p.Surface, p.Surface.ValidIdentity()
+	}
+	if p.PID != 0 && p.WindowID != 0 {
+		return Surface{
+			Kind:     SurfaceOSWindow,
+			PID:      p.PID,
+			WindowID: p.WindowID,
+		}, true
+	}
+	return Surface{}, false
 }
 
 // sensitiveInputTargets names, by node identity and role, the controls a
@@ -81,6 +96,10 @@ func (p PrivacyPolicy) Scrub(s string) string {
 // only by the literal string. The result owns its slices and carries its own
 // run-scoped memory of where masked controls lay, so keep one per run.
 func EffectivePolicy(program *workflow.Program, policy PrivacyPolicy, inputs map[string]workflow.Value) PrivacyPolicy {
+	if policy.Surface != nil {
+		s := policy.Surface.Clone()
+		policy.Surface = &s
+	}
 	policy.Watched = append([]string(nil), policy.Watched...)
 	policy.SensitiveTargets = ownedSelectors(policy.SensitiveTargets)
 	if program != nil {
@@ -120,45 +139,66 @@ type frameDigests struct {
 // has no pixels in the frame: its text is scrubbed and no mask is drawn. One with
 // missing or invalid bounds cannot be placed at all and fails the capture.
 func sanitizeFrame(raw Observation, policy PrivacyPolicy, digest bool) (Observation, frameDigests, error) {
-	if policy.PID == 0 || policy.WindowID == 0 || raw.Window.PID != policy.PID || raw.Window.ID != policy.WindowID {
-		return Observation{}, frameDigests{}, errors.New("capture is outside approved window")
+	expectedSurface, ok := policy.approvedSurface()
+	if !ok || !raw.Surface.ValidIdentity() || !expectedSurface.SameIdentity(raw.Surface) {
+		return Observation{}, frameDigests{}, errors.New("capture is outside approved surface")
 	}
 	if !raw.Complete || len(raw.Nodes) > 2000 {
 		return Observation{}, frameDigests{}, errors.New("incomplete accessibility evidence cannot establish capture privacy")
 	}
-	if raw.Screenshot.MIMEType != "image/png" || len(raw.Screenshot.Base64) > 16<<20 {
-		return Observation{}, frameDigests{}, errors.New("unsupported or oversized screenshot")
+	hasScreenshot := raw.Screenshot != nil
+	if raw.Surface.RequiresScreenshot() && !hasScreenshot {
+		return Observation{}, frameDigests{}, errors.New("os_window surface requires a PNG screenshot")
 	}
-	b, err := base64.StdEncoding.DecodeString(raw.Screenshot.Base64)
-	if err != nil {
-		return Observation{}, frameDigests{}, errors.New("invalid screenshot encoding")
+	var (
+		config  image.Config
+		decoded image.Image
+		masked  *image.RGBA
+		w       Bounds
+	)
+	if hasScreenshot {
+		if raw.Screenshot.MIMEType != "image/png" || len(raw.Screenshot.Base64) > 16<<20 {
+			return Observation{}, frameDigests{}, errors.New("unsupported or oversized screenshot")
+		}
+		b, err := base64.StdEncoding.DecodeString(raw.Screenshot.Base64)
+		if err != nil {
+			return Observation{}, frameDigests{}, errors.New("invalid screenshot encoding")
+		}
+		config, err = png.DecodeConfig(bytes.NewReader(b))
+		if err != nil {
+			return Observation{}, frameDigests{}, errors.New("invalid PNG screenshot")
+		}
+		if config.Width < 1 || config.Height < 1 || int64(config.Width)*int64(config.Height) > 8_000_000 || uint32(config.Width) != raw.Screenshot.Width || uint32(config.Height) != raw.Screenshot.Height {
+			return Observation{}, frameDigests{}, errors.New("screenshot dimensions are invalid")
+		}
+		var okBounds bool
+		w, okBounds = raw.Surface.EffectiveBounds()
+		if !okBounds || !finite(w.X) || !finite(w.Y) || !finite(w.Width) || !finite(w.Height) || w.Width <= 0 || w.Height <= 0 {
+			return Observation{}, frameDigests{}, errors.New("capture geometry is unavailable")
+		}
+		decoded, err = png.Decode(bytes.NewReader(b))
+		if err != nil {
+			return Observation{}, frameDigests{}, errors.New("screenshot decode failed")
+		}
+		masked = image.NewRGBA(decoded.Bounds())
+		draw.Draw(masked, masked.Bounds(), decoded, decoded.Bounds().Min, draw.Src)
 	}
-	config, err := png.DecodeConfig(bytes.NewReader(b))
-	if err != nil {
-		return Observation{}, frameDigests{}, errors.New("invalid PNG screenshot")
-	}
-	if config.Width < 1 || config.Height < 1 || int64(config.Width)*int64(config.Height) > 8_000_000 || uint32(config.Width) != raw.Screenshot.Width || uint32(config.Height) != raw.Screenshot.Height {
-		return Observation{}, frameDigests{}, errors.New("screenshot dimensions are invalid")
-	}
-	w := raw.Window.Bounds
-	if !finite(w.X) || !finite(w.Y) || !finite(w.Width) || !finite(w.Height) || w.Width <= 0 || w.Height <= 0 {
-		return Observation{}, frameDigests{}, errors.New("capture geometry is unavailable")
-	}
-	decoded, err := png.Decode(bytes.NewReader(b))
-	if err != nil {
-		return Observation{}, frameDigests{}, errors.New("screenshot decode failed")
-	}
-	masked := image.NewRGBA(decoded.Bounds())
-	draw.Draw(masked, masked.Bounds(), decoded, decoded.Bounds().Min, draw.Src)
 	out := raw
+	out.Surface = raw.Surface.Clone()
 	out.Nodes = make([]Node, len(raw.Nodes))
-	out.Window.Title = policy.Scrub(out.Window.Title)
+	out.Surface.Title = policy.Scrub(out.Surface.Title)
+	if out.Surface.URL != "" {
+		out.Surface.URL = policy.Scrub(out.Surface.URL)
+	}
 	plan := policy.plan(raw.Nodes)
 	var masks []image.Rectangle
 	for i, node := range raw.Nodes {
 		n := node
 		n.Actions = append([]string(nil), node.Actions...)
-		n.NativePath = append([]uint32(nil), node.NativePath...)
+		n.Handle = node.Handle.Clone()
+		if n.Handle.Kind == NodeHandleScriptKey {
+			n.Handle.Key = policy.Scrub(n.Handle.Key)
+		}
 		if node.Identifier != nil {
 			s := policy.Scrub(*node.Identifier)
 			n.Identifier = &s
@@ -190,33 +230,46 @@ func sanitizeFrame(raw Observation, policy PrivacyPolicy, digest bool) (Observat
 			}
 		}
 		if plan.sensitive[i] {
-			rect, err := sensitivePixelRect(node, w, config.Width, config.Height)
-			if err != nil {
-				return Observation{}, frameDigests{}, fmt.Errorf("sensitive control %s: %w", policy.describeNode(node), err)
-			}
-			if !rect.Empty() {
-				draw.Draw(masked, rect, image.NewUniform(color.RGBA{20, 20, 24, 255}), image.Point{}, draw.Src)
-				masks = append(masks, rect)
+			if hasScreenshot {
+				rect, err := sensitivePixelRect(node, w, config.Width, config.Height)
+				if err != nil {
+					return Observation{}, frameDigests{}, fmt.Errorf("sensitive control %s: %w", policy.describeNode(node), err)
+				}
+				if !rect.Empty() {
+					draw.Draw(masked, rect, image.NewUniform(color.RGBA{20, 20, 24, 255}), image.Point{}, draw.Src)
+					masks = append(masks, rect)
+				}
 			}
 			v := redactedText
 			n.Value = &v
 		}
 		out.Nodes[i] = n
 	}
-	var result bytes.Buffer
-	if err := png.Encode(&result, masked); err != nil {
-		return Observation{}, frameDigests{}, err
-	}
-	out.Screenshot.Base64 = base64.StdEncoding.EncodeToString(result.Bytes())
-	digests := frameDigests{semantic: bindMasks(semanticFingerprint(raw), masks)}
-	if digest {
-		// Taken from the unmasked decode: masked is a separate image, so decoded
-		// still holds every original pixel.
-		frame, err := frameDigest(raw, nrgbaPix(decoded))
-		if err != nil {
+	if hasScreenshot {
+		var result bytes.Buffer
+		if err := png.Encode(&result, masked); err != nil {
 			return Observation{}, frameDigests{}, err
 		}
-		digests.frame = bindMasks(frame, masks)
+		shot := *raw.Screenshot
+		shot.Base64 = base64.StdEncoding.EncodeToString(result.Bytes())
+		out.Screenshot = &shot
+		digests := frameDigests{semantic: bindMasks(semanticFingerprint(raw), masks)}
+		if digest {
+			// Taken from the unmasked decode: masked is a separate image, so decoded
+			// still holds every original pixel.
+			frame, err := frameDigest(raw, nrgbaPix(decoded))
+			if err != nil {
+				return Observation{}, frameDigests{}, err
+			}
+			digests.frame = bindMasks(frame, masks)
+		}
+		return out, digests, nil
+	}
+	out.Screenshot = nil
+	semantic := bindMasks(semanticFingerprint(raw), nil)
+	digests := frameDigests{semantic: semantic}
+	if digest {
+		digests.frame = semantic
 	}
 	return out, digests, nil
 }
