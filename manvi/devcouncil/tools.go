@@ -88,7 +88,10 @@ type Deps struct {
 	ForgeOffloadTimeout time.Duration
 	// ForgeOffloadOutput, when non-nil, receives live combined stdout/stderr
 	// chunks from forge-route as bytes arrive. Write errors from this sink are
-	// ignored so a slow or broken consumer never aborts the offloaded run.
+	// ignored so a broken consumer never aborts the offloaded run. The bytes are
+	// raw: they have not been through the tool pipeline's credential scrubber,
+	// so a host that shows or stores them scrubs them first. Nothing in this
+	// repository sets it yet.
 	ForgeOffloadOutput io.Writer
 	// LeaseBrokerSock overrides the Unix socket path of the Mac host build-slot
 	// lease broker (speaking forge-sched's internal/lease v1 protocol). When

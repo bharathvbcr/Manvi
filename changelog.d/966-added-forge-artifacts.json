@@ -1,0 +1,9 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "`devcouncil_exec_command` takes `artifacts`, repository-relative paths or globs that `forge-route` brings back when the command runs on Forge; the result lists what was retrieved. Patterns that leave the repository, and paths the write gate's hard rules protect, are refused before anything runs.",
+  "pr": 966
+}
