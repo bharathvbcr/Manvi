@@ -626,7 +626,11 @@ func (c *Client) Focus(ctx context.Context, s Session) (Session, error) {
 }
 func (c *Client) Observe(ctx context.Context, s Session) (Observation, error) {
 	var o Observation
-	raw, err := c.Call(ctx, "observe", &s, nil)
+	payload, err := c.observePayload(s)
+	if err != nil {
+		return o, err
+	}
+	raw, err := c.Call(ctx, "observe", &s, payload)
 	if err != nil {
 		return o, err
 	}
@@ -716,15 +720,16 @@ func (c *Client) Control(ctx context.Context, s Session, op string) (Session, er
 	if op != "pause" && op != "detach" {
 		return s, errors.New("invalid control operation")
 	}
+	// Whole unmasked frames are held for screen.delta. None of them outlives
+	// automation's control of the window, whatever the broker answers.
+	c.clearDeltaSession(s.ID)
 	raw, err := c.Call(ctx, op, &s, nil)
 	if err != nil {
 		return s, err
 	}
 	if op == "detach" {
-		c.clearDeltaSession(s.ID)
 		return s, nil
 	}
-	c.resetDeltaBaseline(s.ID)
 	var result struct {
 		Epoch uint64 `json:"epoch"`
 	}

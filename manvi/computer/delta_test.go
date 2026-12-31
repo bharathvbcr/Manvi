@@ -6,11 +6,13 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
 	"io"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -291,4 +293,64 @@ func TestObserveRejectsOutOfBoundsDeltaRectAndMissingBaseline(t *testing.T) {
 			t.Fatalf("expected out-of-bounds error, got %v", err)
 		}
 	})
+}
+
+func TestObserveNamesTheFrameItHolds(t *testing.T) {
+	key := solidPNGBase64(t, 32, 32, color.RGBA{R: 1, G: 2, B: 3, A: 255})
+	win := Window{PID: 42, ID: 7, ProcessIdentity: "p", Bounds: Bounds{Width: 32, Height: 32}, Scale: 1}
+	s := Session{ID: "s1", RunID: "run-1", Epoch: 1, Window: win, ScreenDelta: true}
+	var bases []string
+	c := scriptedBrokerClient(t, func(req request) response {
+		var p struct {
+			DeltaBase string `json:"delta_base"`
+		}
+		_ = json.Unmarshal(req.Payload, &p)
+		bases = append(bases, p.DeltaBase)
+		obs := Observation{ID: fmt.Sprintf("obs-%d", len(bases)), Epoch: 1, Window: win, Complete: true}
+		switch len(bases) {
+		case 2:
+			// Refused by the client, so it must keep naming obs-1.
+			obs.Screenshot = Screenshot{MIMEType: "image/png", Base64: key, Width: 32, Height: 32, DeltaRect: &[4]uint32{30, 30, 8, 8}}
+		case 3:
+			empty := []uint32{}
+			obs.ChangedRect = &empty
+		default:
+			obs.Screenshot = Screenshot{MIMEType: "image/png", Base64: key, Width: 32, Height: 32}
+		}
+		raw, _ := json.Marshal(obs)
+		return response{OK: true, Result: raw}
+	})
+	for i := range 4 {
+		if _, err := c.Observe(context.Background(), s); (err != nil) != (i == 1) {
+			t.Fatalf("observe %d: %v", i+1, err)
+		}
+	}
+	if want := []string{"", "obs-1", "obs-1", "obs-3"}; !slices.Equal(bases, want) {
+		t.Fatalf("delta_base sequence = %q, want %q", bases, want)
+	}
+}
+
+func TestPauseDropsHeldFrames(t *testing.T) {
+	key := solidPNGBase64(t, 8, 8, color.RGBA{A: 255})
+	win := Window{PID: 42, ID: 7, ProcessIdentity: "p"}
+	s := Session{ID: "s1", RunID: "run-1", Epoch: 1, Window: win, ScreenDelta: true}
+	c := scriptedBrokerClient(t, func(req request) response {
+		if req.Op == "pause" {
+			return response{OK: true, Result: json.RawMessage(`{"epoch":2}`)}
+		}
+		raw, _ := json.Marshal(Observation{ID: "obs-1", Epoch: 1, Window: win, Screenshot: Screenshot{MIMEType: "image/png", Base64: key, Width: 8, Height: 8}})
+		return response{OK: true, Result: raw}
+	})
+	if _, err := c.Observe(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.ObservationRing(s.ID)) != 1 {
+		t.Fatal("the frame was not held")
+	}
+	if _, err := c.Control(context.Background(), s, "pause"); err != nil {
+		t.Fatal(err)
+	}
+	if ring := c.ObservationRing(s.ID); len(ring) != 0 {
+		t.Fatalf("%d unmasked frames outlived the pause", len(ring))
+	}
 }

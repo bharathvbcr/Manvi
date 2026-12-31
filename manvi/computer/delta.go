@@ -3,6 +3,7 @@ package computer
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -20,10 +21,13 @@ const observationRingCapacity = 4
 
 type sessionDeltaState struct {
 	baseline *image.RGBA
-	fullPNG  string
-	width    uint32
-	height   uint32
-	ring     []Observation
+	// baseID is the observation baseline was built from. The broker is told it
+	// with every observe and sends a whole frame when it last sent another one.
+	baseID  string
+	fullPNG string
+	width   uint32
+	height  uint32
+	ring    []Observation
 }
 
 func isUnknownCapabilitiesField(err error) bool {
@@ -62,11 +66,33 @@ func (c *Client) resetDeltaBaseline(sessionID string) {
 	c.deltaMu.Lock()
 	if st, ok := c.deltaSessions[sessionID]; ok {
 		st.baseline = nil
+		st.baseID = ""
 		st.fullPNG = ""
 		st.width = 0
 		st.height = 0
 	}
 	c.deltaMu.Unlock()
+}
+
+// observePayload is what observe sends for s: nothing, or the observation whose
+// frame this client holds, so that a reply it never applied (a cancelled call, a
+// refused frame) cannot leave the next patch pasted onto the wrong picture.
+func (c *Client) observePayload(s Session) (json.RawMessage, error) {
+	if !s.HasCapability(CapabilityScreenDelta) {
+		return nil, nil
+	}
+	c.deltaMu.Lock()
+	base := ""
+	if st, ok := c.deltaSessions[s.ID]; ok && st.baseline != nil {
+		base = st.baseID
+	}
+	c.deltaMu.Unlock()
+	if base == "" {
+		return nil, nil
+	}
+	return json.Marshal(struct {
+		DeltaBase string `json:"delta_base"`
+	}{base})
 }
 
 // LatestObservation returns the newest reconstructed observation stored in the
@@ -156,6 +182,7 @@ func (c *Client) reconstructObservation(s Session, o *Observation) error {
 		o.Screenshot.Base64 = fullB64
 		o.Screenshot.DeltaRect = nil
 		st.baseline = reconstructed
+		st.baseID = o.ID
 		st.fullPNG = fullB64
 		pushRing(st, *o)
 		return nil
@@ -173,6 +200,7 @@ func (c *Client) reconstructObservation(s Session, o *Observation) error {
 		o.Screenshot.Width = st.width
 		o.Screenshot.Height = st.height
 		o.Screenshot.Base64 = st.fullPNG
+		st.baseID = o.ID
 		if len(st.ring) > 0 && o.VerifiedAtMillis > 0 {
 			st.ring[len(st.ring)-1].VerifiedAtMillis = o.VerifiedAtMillis
 		}
@@ -198,6 +226,7 @@ func (c *Client) reconstructObservation(s Session, o *Observation) error {
 		draw.Draw(rgba, rgba.Bounds(), img, img.Bounds().Min, draw.Src)
 		st := c.deltaStateLocked(s.ID)
 		st.baseline = rgba
+		st.baseID = o.ID
 		st.fullPNG = o.Screenshot.Base64
 		st.width = uint32(bw)
 		st.height = uint32(bh)
