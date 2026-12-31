@@ -22,10 +22,10 @@ CGO_ENABLED=0 TMPDIR=/dev/shm go -C manvi test -count=1 -tags research_task_rout
   ./agents/... ./agent/... ./devcouncil/... ./cmd/manvi/... ./cmd/manvibench/...
 
 # Control arm (static routing, DevMap off, 0 devmap invocations)
+# manvibench refuses --task-router-* models here, because static routing ignores them
 MANVI_EXP_TASK_ROUTER=0 /tmp/manvibench-task-router \
   --bench-root bench --tasks-dir bench/tasks-devmap \
-  --config devmap-off --devmap-mode off --repeat 3 --tag study003-ab \
-  --task-router-lite-model <lite-model> --task-router-heavy-model <heavy-model> ...
+  --config devmap-off --devmap-mode off --repeat 3 --tag study003-ab ...
 
 # Treatment arm (task-aware routing + bounded pre-dispatch devmap blast + selective N=2 fan-out)
 MANVI_EXP_TASK_ROUTER=1 /tmp/manvibench-task-router \
