@@ -17,7 +17,22 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
+// The loop runs on the registry BuildTurnSurface projects, so a claim has to be
+// checked there and not only on the base one.
 func TestNewTurnLoopWiresClaimVerifierDiagnosticTelemetry(t *testing.T) {
+	for name, surface := range map[string]func(*tools.Registry) *tools.Registry{
+		"base": func(r *tools.Registry) *tools.Registry { return r },
+		"full": func(r *tools.Registry) *tools.Registry { return BuildTurnSurface(r, false, false, nil).Tools },
+		"core": func(r *tools.Registry) *tools.Registry { return BuildTurnSurface(r, true, false, nil).Tools },
+		"dynamic": func(r *tools.Registry) *tools.Registry {
+			return BuildTurnSurface(r, false, true, BuildTurnSurface(r, false, true, nil).Tools).Tools
+		},
+	} {
+		t.Run(name, func(t *testing.T) { testClaimVerifierDiagnosticTelemetry(t, surface) })
+	}
+}
+
+func testClaimVerifierDiagnosticTelemetry(t *testing.T, surface func(*tools.Registry) *tools.Registry) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "app.go"), []byte("package app\n"), 0o600); err != nil {
 		t.Fatalf("write fixture: %v", err)
@@ -98,7 +113,7 @@ func TestNewTurnLoopWiresClaimVerifierDiagnosticTelemetry(t *testing.T) {
 		Models:   models,
 		Model:    "m",
 		Log:      log,
-		Tools:    pipe,
+		Tools:    surface(pipe),
 	})
 	if err != nil {
 		t.Fatalf("NewTurnLoop: %v", err)

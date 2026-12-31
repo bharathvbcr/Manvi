@@ -325,7 +325,7 @@ func TestAJoinedScanDoesNotTakeASecondLease(t *testing.T) {
 }
 
 // A critic that ignores cancellation does not hold a job, its lease, or Close
-// past the stop grace: the job settles as degraded naming the critic, and the
+// past the stop grace: the job settles as degraded saying so, and the
 // abandoned critic cannot write the record afterwards.
 func TestAJobEndsAtItsDeadlineWhateverTheCriticDoes(t *testing.T) {
 	old := verifyStopGrace
@@ -350,7 +350,7 @@ func TestAJobEndsAtItsDeadlineWhateverTheCriticDoes(t *testing.T) {
 		t.Fatalf("Close took %s with a critic that ignores cancellation", took)
 	}
 	record := h.wait("t", "req-1")
-	requireDegraded(t, record, "critic did not stop")
+	requireDegraded(t, record, "a check did not stop")
 	waitForFree(t, m, h.repo)
 	close(release)
 	time.Sleep(100 * time.Millisecond)

@@ -5,11 +5,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/hosttelemetry/cmdclassify"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -127,6 +129,9 @@ func TestForgeAttachRetriesAreCountedFromTheLastProgress(t *testing.T) {
 		if !got.offloaded || got.exitCode != 255 || !strings.Contains(got.outText, "no route to host") {
 			t.Fatalf("outcome = %+v", got)
 		}
+		if got.runErr == nil || !strings.Contains(got.runErr.Error(), "lost contact with Forge job job-7 (exit 255)") {
+			t.Errorf("runErr = %v, want it to say that the job's result is unknown", got.runErr)
+		}
 		if n := len(forgeCalls(t, calls, "attach")); n != forgeAttachMaxRetries+1 {
 			t.Errorf("%d attaches, want %d", n, forgeAttachMaxRetries+1)
 		}
@@ -134,6 +139,102 @@ func TestForgeAttachRetriesAreCountedFromTheLastProgress(t *testing.T) {
 			t.Errorf("cancel calls = %q, want one for job-7", c)
 		}
 	})
+}
+
+// Losing Forge is not the code failing: whichever call loses it, the verification
+// has no result, and it must not send anyone to fix code that was never tested.
+func TestVerifyCommandDegradesWhenForgeIsLost(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	verify := func(t *testing.T, reg *Registry) (PathReport, string) {
+		t.Helper()
+		report := PathReport{Verdict: VerdictPassed}
+		reg.runVerifyCommand(offloadCtx(t), "go test ./...", &report)
+		return report, strings.Join(report.Degraded, "\n")
+	}
+	lost := func(t *testing.T, reg *Registry, want ...string) {
+		t.Helper()
+		report, degraded := verify(t, reg)
+		if report.Verdict != VerdictDegraded || len(report.Findings) != 0 || report.GateFindings["verify_command"] != 0 {
+			t.Fatalf("report = %+v, want degraded with no finding", report)
+		}
+		for _, w := range want {
+			if !strings.Contains(degraded, w) {
+				t.Errorf("degraded = %q, want %q", degraded, w)
+			}
+		}
+	}
+	for _, exit := range []string{"255", "69"} {
+		t.Run("attach exits "+exit, func(t *testing.T) {
+			reg, _ := fakeForge(t, "echo 'ssh: no route to host' >&2; exit "+exit)
+			lost(t, reg, "lost contact with Forge job job-7", "no route to host")
+		})
+		t.Run("the foreground run exits "+exit, func(t *testing.T) {
+			reg, _ := fakeForge(t, "")
+			if err := writeForegroundForgeRoute(reg.deps.ForgeRouteBin, []byte("#!/bin/sh\necho 'ssh: gone' >&2\nexit "+exit+"\n")); err != nil {
+				t.Fatal(err)
+			}
+			lost(t, reg, "lost contact with Forge job", "ssh: gone")
+		})
+	}
+	for _, exit := range []string{"255", "69", "1"} {
+		t.Run("the submit exits "+exit, func(t *testing.T) {
+			reg, _ := fakeForge(t, "")
+			if err := execfiletest.WriteFile(reg.deps.ForgeRouteBin, []byte("#!/bin/sh\necho 'ssh: gone' >&2\nexit "+exit+"\n")); err != nil {
+				t.Fatal(err)
+			}
+			lost(t, reg, "could not submit the job (exit "+exit+")", "ssh: gone")
+		})
+	}
+	t.Run("a job that fails is still a failure", func(t *testing.T) {
+		reg, _ := fakeForge(t, "echo FAIL; exit 1")
+		if report, _ := verify(t, reg); report.Verdict != VerdictFailed || report.GateFindings["verify_command"] != 1 {
+			t.Fatalf("report = %+v, want failed", report)
+		}
+	})
+}
+
+// After `;` the next part runs whatever the last one's status was, so a lost
+// first part would otherwise end in the second one's exit 0.
+func TestSplitCommandStopsAtAPhaseForgeLost(t *testing.T) {
+	reg, _ := fakeForge(t, "exit 255")
+	marker := filepath.Join(t.TempDir(), "ran")
+	phases := []cmdclassify.Phase{
+		{Command: "go test ./...", Route: cmdclassify.RouteForge},
+		{Command: "touch '" + marker + "'", Route: cmdclassify.RouteLocal, Operator: ";"},
+	}
+	var notes []string
+	ctx := offloadCtx(t)
+	got := reg.execSplitCommand(ctx, ctx, phases, unifiedExecOpts{
+		localTimeout: time.Minute, offloadTimeout: time.Minute, advisory: &execAdvisory{},
+	}, &notes)
+	if got.runErr == nil || len(got.phases) != 1 || got.phases[0].Error == "" {
+		t.Errorf("outcome = %+v, want it to stop at the lost phase", got)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("the local phase ran after the lost one")
+	}
+}
+
+// The gates and the critic run on the same deadline after the command, so an
+// offload that hangs may not use all of it.
+func TestVerifyCommandOffloadLeavesTimeForTheOtherChecks(t *testing.T) {
+	reg, calls := fakeForge(t, "exec sleep 60")
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	report := PathReport{Verdict: VerdictPassed}
+	reg.runVerifyCommand(ctx, "go test ./...", &report)
+	if err := ctx.Err(); err != nil {
+		t.Fatalf("the offload used up its caller's whole deadline: %v", err)
+	}
+	degraded := strings.Join(report.Degraded, "\n")
+	if report.Verdict != VerdictDegraded || !regexp.MustCompile(`did not finish within [1-9]s`).MatchString(degraded) {
+		t.Errorf("verdict = %q degraded = %q, want the timeout that applied, under 10s", report.Verdict, degraded)
+	}
+	if c := forgeCalls(t, calls, "cancel"); len(c) != 1 {
+		t.Errorf("cancel calls = %q, want one", c)
+	}
 }
 
 // A submit that exits 0 without naming a job says nothing about how the command

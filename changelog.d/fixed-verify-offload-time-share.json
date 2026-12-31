@@ -1,0 +1,9 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve",
+    "waylode"
+  ],
+  "summary": "A verification command offloaded to Forge gets at most half of the time its caller has left (7m30s of a 15-minute `work.verify` job), so a slow or queued job no longer uses up the time of the content gates and the critic. The report names the timeout that applied. The note for a job abandoned at its deadline says that a check did not stop, not that the critic did not."
+}

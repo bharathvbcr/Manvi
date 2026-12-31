@@ -74,6 +74,9 @@ type procSpec struct {
 	// account, so it is found outside dir's repository. A command of the
 	// agent's is run as it was written.
 	hostProgram bool
+	// searchPath, when set, is the PATH a hostProgram is looked for on, in place
+	// of this process's.
+	searchPath *string
 }
 
 // procResult is what a bounded call produced.
@@ -157,7 +160,11 @@ func runProc(ctx context.Context, spec procSpec) procResult {
 	var cmd *exec.Cmd
 	env := spec.env
 	if spec.hostProgram {
-		program, err := hostprogram.Find(ctx, spec.argv[0], spec.dir)
+		searchPath := os.Getenv("PATH")
+		if spec.searchPath != nil {
+			searchPath = *spec.searchPath
+		}
+		program, err := hostprogram.FindOn(ctx, spec.argv[0], searchPath, spec.dir)
 		if err != nil {
 			// Time that ran out before the program was had is this call's
 			// timeout, as it is when it runs out while the program runs: the

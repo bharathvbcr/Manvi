@@ -16,6 +16,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/hosttelemetry/cmdclassify"
 	"github.com/bharathvbcr/Manvi/hosttelemetry/workloadid"
+	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/internal/unixpeer"
 )
 
@@ -270,6 +271,29 @@ func (h macLeaseHandle) endedCommand(exitCode int, runErr error) (warning string
 	return fmt.Sprintf("mac lease lost as the command ended, so its last part ran without one: %v", lost), nil
 }
 
+// identityGit is the git the workload identity is read with. It runs before
+// every leased command and outside containment, so it is this package's own git
+// (gitSpec): found outside the repository, with git's allowlisted environment.
+// The lease shims are taken off PATH too, since a shim's git would wait for the
+// slot this lookup is part of asking for.
+func identityGit(ctx context.Context, dir string, args ...string) (string, error) {
+	path := stripLeaseShimDirsFromPATH(os.Getenv("PATH"), os.Getenv("WAYLODE_LEASE_BIN"), os.Getenv("GITPULSE_LEASE_BIN"))
+	spec := gitSpec(dir, "", args)
+	spec.searchPath = &path
+	spec.env = childenv.Git("GIT_OPTIONAL_LOCKS=0") // status must not rewrite the index
+	spec.stdoutLimit = maxGitCaptureBytes
+	res := runProc(ctx, spec)
+	switch {
+	case res.timedOut:
+		return "", context.DeadlineExceeded
+	case res.err != nil:
+		return "", res.err
+	case res.stdoutNote != "":
+		return "", errors.New(res.stdoutNote)
+	}
+	return strings.TrimSpace(string(res.stdout)), nil
+}
+
 // acquireMacLease acquires a PID-bound Mac host build slot from the broker
 // outside containedShellArgv. It is a no-op when no broker socket is
 // configured.
@@ -336,7 +360,7 @@ func (r *Registry) acquireMacLease(ctx context.Context, command, defaultPriority
 	var wid workloadid.Identity
 	if root != "" {
 		inspectCtx, inspectCancel := context.WithTimeout(acqCtx, 2*time.Second)
-		wid = workloadid.InspectLocalShell(inspectCtx, root, command)
+		wid = workloadid.InspectLocalShellWith(inspectCtx, root, command, identityGit)
 		inspectCancel()
 	}
 	req := macLeaseRequest{

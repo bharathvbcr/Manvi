@@ -127,17 +127,26 @@ func (s Spec) WorkloadDigest() string {
 	return s.Digest()
 }
 
+// GitRunner runs one read-only git command in dir and returns its stdout with
+// surrounding white space trimmed. A non-zero exit or a truncated output is an
+// error.
+type GitRunner func(ctx context.Context, dir string, args ...string) (string, error)
+
 // RepoNameFromDir resolves the repository directory name even from a linked
 // git worktree, without mutating the repository.
 func RepoNameFromDir(ctx context.Context, dir string) (repoName, repoRoot string, err error) {
+	return repoNameFromDir(ctx, dir, gitOut)
+}
+
+func repoNameFromDir(ctx context.Context, dir string, git GitRunner) (repoName, repoRoot string, err error) {
 	if strings.TrimSpace(dir) == "" {
 		return "", "", fmt.Errorf("empty directory")
 	}
-	common, err := gitOut(ctx, dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	common, err := git(ctx, dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil {
 		return "", "", fmt.Errorf("not a git repository (%s): %w", dir, err)
 	}
-	top, err := gitOut(ctx, dir, "rev-parse", "--show-toplevel")
+	top, err := git(ctx, dir, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return "", "", err
 	}
@@ -149,18 +158,22 @@ func RepoNameFromDir(ctx context.Context, dir string) (repoName, repoRoot string
 // working tree, or ("", "") when the tree is dirty or dir is not a git
 // checkout. It never mutates the repository or creates git objects.
 func CleanGitCheckout(ctx context.Context, dir string) (sha, subdir string) {
+	return cleanGitCheckout(ctx, dir, gitOut)
+}
+
+func cleanGitCheckout(ctx context.Context, dir string, git GitRunner) (sha, subdir string) {
 	if strings.TrimSpace(dir) == "" {
 		return "", ""
 	}
-	status, err := gitOut(ctx, dir, "status", "--porcelain")
+	status, err := git(ctx, dir, "status", "--porcelain")
 	if err != nil || strings.TrimSpace(status) != "" {
 		return "", ""
 	}
-	sha, err = gitOut(ctx, dir, "rev-parse", "HEAD")
+	sha, err = git(ctx, dir, "rev-parse", "HEAD")
 	if err != nil {
 		return "", ""
 	}
-	if prefix, err := gitOut(ctx, dir, "rev-parse", "--show-prefix"); err == nil {
+	if prefix, err := git(ctx, dir, "rev-parse", "--show-prefix"); err == nil {
 		subdir = strings.TrimSuffix(prefix, "/")
 	}
 	return strings.ToLower(strings.TrimSpace(sha)), subdir
@@ -170,12 +183,24 @@ func CleanGitCheckout(ctx context.Context, dir string) (sha, subdir string) {
 // running in dir without mutating the repository. On a clean git checkout it
 // populates Repo, SHA, Subdir, and DedupeKey; on a dirty git checkout it
 // populates Repo and leaves SHA, Subdir, and DedupeKey empty.
+//
+// It runs the first git on PATH with this process's environment, which any
+// program the repository's configuration names can then read. A caller that
+// holds credentials uses InspectLocalShellWith.
 func InspectLocalShell(ctx context.Context, dir, shell string) Identity {
-	repo, _, err := RepoNameFromDir(ctx, dir)
+	return InspectLocalShellWith(ctx, dir, shell, gitOut)
+}
+
+// InspectLocalShellWith is InspectLocalShell with every git command run by git,
+// which decides the program and its environment. That environment should set
+// GIT_OPTIONAL_LOCKS=0 (or git should add --no-optional-locks), so that status
+// does not rewrite the index.
+func InspectLocalShellWith(ctx context.Context, dir, shell string, git GitRunner) Identity {
+	repo, _, err := repoNameFromDir(ctx, dir, git)
 	if err != nil || repo == "" {
 		return Identity{}
 	}
-	sha, subdir := CleanGitCheckout(ctx, dir)
+	sha, subdir := cleanGitCheckout(ctx, dir, git)
 	dedupeKey := Spec{
 		Repo:   repo,
 		SHA:    sha,

@@ -17,6 +17,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
+	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -668,6 +669,17 @@ func TestACPPermissionModeRuntimeEnforcement(t *testing.T) {
 		if len(ro.Schemas()) != len(ro.ReadOnlySchemas()) {
 			t.Fatalf("readOnlyTools has %d schemas but only %d are read-only",
 				len(ro.Schemas()), len(ro.ReadOnlySchemas()))
+		}
+	})
+
+	t.Run("plan mode readOnlyTools keeps the claim verifier", func(t *testing.T) {
+		pipeline := tools.NewRegistry(bus.New())
+		cv, err := pipeline.EnableClaimVerify(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := readOnlyTools(pipeline).ClaimVerifier(); got == nil || got != cv {
+			t.Fatalf("ClaimVerifier() = %v, want the session's own", got)
 		}
 	})
 }
