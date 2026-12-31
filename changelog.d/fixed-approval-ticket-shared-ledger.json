@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "serve",
+    "waylode"
+  ],
+  "summary": "Two `manvi serve` processes that share an approval nonce ledger can no longer both accept one approval ticket, or lose each other's record of a used one: each locks the ledger, at its path with `.lock` added, while it checks and records a ticket. A ticket is refused, and stays unused, when the lock cannot be taken within 5 seconds."
+}

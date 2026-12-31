@@ -106,6 +106,9 @@ type Server struct {
 	// ticketVerifier verifies single-use Ed25519 human approval tickets for
 	// remote pull-request writes. Nil means no approval keys are trusted.
 	ticketVerifier *policy.TicketVerifier
+	// ticketLedgerPath is the file behind its nonce ledger, or empty when the
+	// ledger lives in memory.
+	ticketLedgerPath string
 
 	// resourceSteward serves cached host.resources.status and
 	// host.resources.directives inline. ownedSteward is true when Server created
@@ -178,6 +181,10 @@ type Options struct {
 	// ApprovalTicketVerifier optionally configures the Ed25519 single-use
 	// approval ticket verifier used to admit human-confirmed PR writes.
 	ApprovalTicketVerifier *policy.TicketVerifier
+	// ApprovalNonceLedgerPath is the file behind the verifier's nonce ledger.
+	// Set it whenever the ledger is a file: another process may use the same one,
+	// and the server then locks it around each ticket, at this path with ".lock".
+	ApprovalNonceLedgerPath string
 }
 
 // New builds a Server.
@@ -211,6 +218,7 @@ func New(w io.Writer, opts Options) *Server {
 		hostRPC:          opts.HostRPC,
 		resourceSteward:  opts.ResourceSteward,
 		ticketVerifier:   opts.ApprovalTicketVerifier,
+		ticketLedgerPath: opts.ApprovalNonceLedgerPath,
 	}
 	router := &Router{handlers: map[string]Handler{}, meta: map[string]OpMeta{}}
 	registerBuiltins := []func(*Router) error{

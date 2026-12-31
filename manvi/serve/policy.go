@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -24,6 +25,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
 	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
+	"github.com/bharathvbcr/Manvi/manvi/internal/filelock"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"mvdan.cc/sh/v3/expand"
 	"mvdan.cc/sh/v3/syntax"
@@ -2419,6 +2421,30 @@ func commandPreconditionRefusal(p CommandCheckParams, id string) (policy.Decisio
 	return policy.Decision{}, false
 }
 
+// approvalLedgerLockWait bounds the wait for another server's use of the ledger,
+// which is one read and one small write.
+var approvalLedgerLockWait = 5 * time.Second
+
+// consumeApprovalTicket checks the ticket against the command and records it as
+// used. Several servers can share one ledger file, and the ledger serialises
+// only its own process, so the read, the check and the write happen under a
+// lock beside the file. A ledger that cannot be locked accepts nothing.
+func (s *Server) consumeApprovalTicket(p CommandCheckParams) error {
+	if s.ticketLedgerPath != "" {
+		if err := os.MkdirAll(filepath.Dir(s.ticketLedgerPath), 0o700); err != nil {
+			return fmt.Errorf("lock the approval nonce ledger: %w", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), approvalLedgerLockWait)
+		defer cancel()
+		unlock, err := filelock.Lock(ctx, s.ticketLedgerPath+".lock")
+		if err != nil {
+			return fmt.Errorf("lock the approval nonce ledger: %w", err)
+		}
+		defer unlock()
+	}
+	return s.ticketVerifier.VerifyAndConsumeForCommand(p.ApprovalTicket, p.Command, "")
+}
+
 // checkCommandLine evaluates one command line by the ordinary rules.
 func (s *Server) checkCommandLine(p CommandCheckParams) (policy.Decision, *Error) {
 	// Root is optional on the wire; empty keeps the fail-closed behaviour in
@@ -2467,7 +2493,7 @@ func (s *Server) checkCommandLine(p CommandCheckParams) (policy.Decision, *Error
 	if prMutationDenied && p.ApprovalTicket != nil {
 		if s.ticketVerifier == nil {
 			d.Reason = d.Reason + " (approval ticket rejected: no trusted approval public keys configured)"
-		} else if err := s.ticketVerifier.VerifyAndConsumeForCommand(p.ApprovalTicket, p.Command, ""); err != nil {
+		} else if err := s.consumeApprovalTicket(p); err != nil {
 			d.Reason = fmt.Sprintf("%s (approval ticket rejected: %v)", d.Reason, err)
 		} else {
 			d = policy.Decision{
