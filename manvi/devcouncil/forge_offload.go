@@ -335,6 +335,27 @@ func (r *Registry) tryForgeOffload(ctx context.Context, command string) (outText
 	return outText, exitCode, timedOut, runErr, offloaded
 }
 
+const forgeRouteLocalPrefix = "forge-route: local ("
+
+// extractForgeFallbackDetail extracts the sanitized forge-route local fallback
+// reason from combined subprocess output. When forge-route emits earlier
+// warnings, offload progress, or remote output before its trailing
+// "forge-route: local (...)" line, the last matching line is preferred so
+// earlier noise does not mask the actual fallback reason.
+func extractForgeFallbackDetail(raw string) string {
+	var matched string
+	for _, candidate := range strings.Split(strings.ReplaceAll(raw, "\r", "\n"), "\n") {
+		trimmed := strings.TrimSpace(candidate)
+		if strings.HasPrefix(trimmed, forgeRouteLocalPrefix) {
+			matched = trimmed
+		}
+	}
+	if matched != "" {
+		return sanitizeAdvisoryLine(matched)
+	}
+	return sanitizeAdvisoryLine(raw)
+}
+
 // tryForgeOffloadDetailed is tryForgeOffload with a concise, sanitized
 // single-line fallbackReason populated whenever an attempted offload falls back
 // to local execution (forge-route launch failure or exit 78).
@@ -376,7 +397,7 @@ func (r *Registry) tryForgeOffloadDetailed(ctx context.Context, command string) 
 		return "", 0, false, nil, false, "forge-route launch failed: " + detail
 	}
 	if res.exitCode == forgeRouteFallbackCode {
-		detail := sanitizeAdvisoryLine(string(res.stdout))
+		detail := extractForgeFallbackDetail(string(res.stdout))
 		if detail == "" {
 			return "", 0, false, nil, false, "forge-route requested local fallback (exit 78)"
 		}
