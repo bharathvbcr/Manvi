@@ -3,6 +3,6 @@
   "consumers": [
     "jarvis"
   ],
-  "summary": "Desktop sessions and runs have a mode: `drive`, `background` (accessibility actions only, never focus), `dry_run` (resolve and validate without input) and `guide` (a click-through overlay marks the target). The broker enforces the mode of the session and the runner that of the run. `ExecutionMode` is another name for `SessionMode`, and both write `dry_run`.",
+  "summary": "Desktop sessions and runs have a mode: `drive`, `background` (accessibility actions only, never focus), `dry_run` (resolve and validate without input) and `guide` (a click-through overlay marks the target). The broker enforces the mode of the session and the runner that of the run. `ExecutionMode` is another name for `SessionMode`, and both write `dry_run`. In `dry_run` and `guide` a workflow step that needs no broker is judged by the host's policy and recorded as planned: no request is sent and no program or script is started. `background` runs requests and commands and refuses AppleScript and browser scripts, which can take the foreground.",
   "pr": "970, 971, 985"
 }
