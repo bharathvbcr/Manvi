@@ -1,0 +1,5 @@
+{
+  "kind": "fixed",
+  "consumers": ["cli"],
+  "summary": "`manvi tui` and `manvi use` now parse flags with the shared `clidocs`-driven `parseInterleavedFlags` parser, supporting flags before and after positional arguments, `--` literal prompt termination and rejection of unknown flags or extra positional args with `--prompt`/`-p` in `manvi tui`, and explicit boolean `--json` values in `manvi use`."
+}

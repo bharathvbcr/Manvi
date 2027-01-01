@@ -90,18 +90,19 @@ var commands = sync.OnceValue(func() []CommandSpec {
 		{
 			Name: "tui",
 			UsageLines: []string{
-				"  manvi [--prompt TEXT|-p TEXT] [--resume ID|-c|--continue] [--permission-mode MODE|--mode MODE]",
-				"  manvi tui [--prompt TEXT|-p TEXT] [--resume ID|-c|--continue] [--permission-mode MODE|--mode MODE]",
+				"  manvi " + FormatFlagsSyntax(TUIFlags, false) + " [--] [PROMPT...]",
+				"  manvi tui " + FormatFlagsSyntax(TUIFlags, false) + " [--] [PROMPT...]",
 				"                                    Full-screen face: transcript, composer, approvals, dashboard",
 			},
 			DocRows: []CommandDocRow{
 				{
 					Title:       "Interactive TUI",
-					Syntax:      "`manvi` or `manvi tui [--prompt TEXT\\|-p TEXT] [--resume ID\\|-c\\|--continue] [--permission-mode MODE\\|--mode MODE]`",
-					Description: "Launch the modern full-screen Elm-loop TUI (tab strip, live theme switcher, session switcher, rich markdown & diff rendering). `--prompt` submits an opening prompt, `--resume` reopens a saved session by id, `-c`/`--continue` resumes the most recent saved session, and `--permission-mode` sets the starting permission mode, so a host terminal tab can launch Manvi ready to work.",
+					Syntax:      "`manvi` or `manvi tui " + FormatFlagsSyntax(TUIFlags, true) + " [--] [PROMPT...]`",
+					Description: "Launch the modern full-screen Elm-loop TUI (tab strip, live theme switcher, session switcher, rich markdown & diff rendering). `--prompt`/`-p` or positional `PROMPT...` (after `--` for flag-like text) submits an opening prompt, `--resume` reopens a saved session by id, `-c`/`--continue` resumes the most recent saved session, and `--permission-mode`/`--mode` sets the starting permission mode, so a host terminal tab can launch Manvi ready to work.",
 				},
 			},
-			Prepare: PrepareAlways,
+			CLIFlags: TUIFlags,
+			Prepare:  PrepareAlways,
 		},
 		{
 			Name: "doctor",

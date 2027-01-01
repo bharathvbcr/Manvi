@@ -707,3 +707,97 @@ func TestACurrentArtifactOnACurrentIndexNeedsNothing(t *testing.T) {
 		t.Errorf("Degraded = %q on a state that needs nothing", plan.Degraded)
 	}
 }
+
+func TestParseTUIArgsInterleavedAndTerminator(t *testing.T) {
+	t.Run("flags after positional prompt", func(t *testing.T) {
+		opts, err := parseTUIArgs([]string{"hello", "--resume", "abc"})
+		if err != nil {
+			t.Fatalf("parseTUIArgs unexpected error: %v", err)
+		}
+		if opts.prompt != "hello" || opts.resume != "abc" {
+			t.Fatalf("got %+v, want prompt=%q resume=%q", opts, "hello", "abc")
+		}
+	})
+
+	t.Run("mode flag after positional prompt", func(t *testing.T) {
+		opts, err := parseTUIArgs([]string{"review diff", "--mode", "plan"})
+		if err != nil {
+			t.Fatalf("parseTUIArgs unexpected error: %v", err)
+		}
+		if opts.prompt != "review diff" || opts.permissionMode != permissionModePlan {
+			t.Fatalf("got %+v, want prompt=%q permissionMode=%q", opts, "review diff", permissionModePlan)
+		}
+	})
+
+	t.Run("help flag after positional prompt", func(t *testing.T) {
+		opts, err := parseTUIArgs([]string{"review diff", "--help"})
+		if err != nil {
+			t.Fatalf("parseTUIArgs unexpected error: %v", err)
+		}
+		if !opts.showHelp {
+			t.Fatalf("got %+v, want showHelp=true", opts)
+		}
+	})
+
+	t.Run("double dash treats flag-like tokens as literal prompt", func(t *testing.T) {
+		opts, err := parseTUIArgs([]string{"--", "--resume", "literal"})
+		if err != nil {
+			t.Fatalf("parseTUIArgs unexpected error: %v", err)
+		}
+		if opts.prompt != "--resume literal" || opts.resume != "" {
+			t.Fatalf("got %+v, want prompt=%q resume=%q", opts, "--resume literal", "")
+		}
+	})
+
+	t.Run("double dash treats --resume alone as literal prompt", func(t *testing.T) {
+		opts, err := parseTUIArgs([]string{"--", "--resume"})
+		if err != nil {
+			t.Fatalf("parseTUIArgs unexpected error: %v", err)
+		}
+		if opts.prompt != "--resume" || opts.resume != "" {
+			t.Fatalf("got %+v, want prompt=%q resume=%q", opts, "--resume", "")
+		}
+	})
+
+	t.Run("double dash treats --help as literal prompt", func(t *testing.T) {
+		opts, err := parseTUIArgs([]string{"--", "--help"})
+		if err != nil {
+			t.Fatalf("parseTUIArgs unexpected error: %v", err)
+		}
+		if opts.showHelp || opts.prompt != "--help" {
+			t.Fatalf("got %+v, want showHelp=false prompt=%q", opts, "--help")
+		}
+	})
+
+	t.Run("unknown flag after --prompt is rejected", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"--prompt", "hello", "--unknown"},
+			{"--prompt", "hi", "--mod", "plan"},
+		} {
+			if _, err := parseTUIArgs(args); err == nil || !strings.Contains(err.Error(), "unknown flag") {
+				t.Errorf("parseTUIArgs(%v) err = %v, want unknown flag error", args, err)
+			}
+		}
+	})
+
+	t.Run("combining --prompt or -p with positional arguments is rejected", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"--prompt", "hello", "extra"},
+			{"-p", "hello", "extra"},
+			{"extra", "--prompt", "hello"},
+			{"--prompt", "hello", "--", "extra"},
+		} {
+			if _, err := parseTUIArgs(args); err == nil || !strings.Contains(err.Error(), "unexpected") {
+				t.Errorf("parseTUIArgs(%v) err = %v, want unexpected argument error", args, err)
+			}
+		}
+	})
+
+	t.Run("tuiUsage documents positional prompt and -- terminator", func(t *testing.T) {
+		for _, want := range []string{"[PROMPT...]", "--"} {
+			if !strings.Contains(tuiUsage, want) {
+				t.Errorf("tuiUsage missing %q:\n%s", want, tuiUsage)
+			}
+		}
+	})
+}

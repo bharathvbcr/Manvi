@@ -184,9 +184,9 @@ func TestSharedCLIFlagsAppearInRenderedDocs(t *testing.T) {
 			if !strings.Contains(rendered, fl.Flag()) {
 				t.Errorf("rendered CLI docs missing flag %s for command %s", fl.Flag(), cmd.Name)
 			}
-			for _, alias := range fl.Aliases {
-				if !strings.Contains(rendered, "--"+alias) {
-					t.Errorf("rendered CLI docs missing flag alias --%s for command %s", alias, cmd.Name)
+			for i := range fl.Aliases {
+				if !strings.Contains(rendered, fl.AliasFlag(i)) {
+					t.Errorf("rendered CLI docs missing flag alias %s for command %s", fl.AliasFlag(i), cmd.Name)
 				}
 			}
 		}
