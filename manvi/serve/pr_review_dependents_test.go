@@ -18,6 +18,7 @@ import (
 type dependentDevmap struct {
 	snap     *mapclient.Status
 	spans    map[string]string // file -> outline items
+	fileErrs map[string]error  // file -> outline error
 	edges    string            // the changed symbols' callers
 	outlines int
 	err      error
@@ -31,6 +32,9 @@ func (d *dependentDevmap) Extended(_ context.Context, q devmapext.Query) (mapcli
 		return mapclient.AdvancedResult{}, fmt.Errorf("unexpected %s", q.Kind)
 	}
 	d.outlines++
+	if err := d.fileErrs[q.File]; err != nil {
+		return mapclient.AdvancedResult{}, err
+	}
 	data := `{"items":[` + d.spans[q.File] + `]}`
 	return mapclient.AdvancedResult{Data: json.RawMessage(data), Index: d.snap}, nil
 }
@@ -352,6 +356,56 @@ func TestPRDependentsNameOnlyReportedCallersByDefault(t *testing.T) {
 		if prDependentCodeOn() != want {
 			t.Errorf("%s=%q turns it on: %v", dependentCodeEnv, value, !want)
 		}
+	}
+}
+
+func TestPRDependentsDefaultModePartialAndTotalFailure(t *testing.T) {
+	root, head, scope, dm := dependentRepo(t, map[string]string{
+		"a.go": "func Old(x int) { helper(x) }\n",
+		"b.go": "func B() { Old() }\n",
+		"c.go": "func C() { Old() }\n",
+	})
+	dm.spans["b.go"] = dependentItem("b.go::B", 1, 1)
+	dm.spans["c.go"] = dependentItem("c.go::C", 1, 1)
+	callers := untouched(callerFinding("breaking_signature_changed", "a.go", "Old", "b.go::B", "c.go::C"))
+	files := newPRHeadFiles(root, head, keepText)
+
+	// Partial failure: b.go resolves while c.go fails its outline query.
+	dm.fileErrs = map[string]error{"c.go": errors.New("outline boom")}
+	part, deps := prDependents(t.Context(), dm, files, scope, callers, false)
+	if part.Status != PRDevMapImpactUsed {
+		t.Errorf("partial failure status = %q, want %q (part=%+v)", part.Status, PRDevMapImpactUsed, part)
+	}
+	if part.Items != (PRImpactCount{Shown: 0, Total: 2}) {
+		t.Errorf("partial failure items = %+v, want {Shown:0 Total:2}", part.Items)
+	}
+	if len(part.CoverageGaps) != 1 || !strings.Contains(part.CoverageGaps[0], "c.go") || !strings.Contains(part.CoverageGaps[0], "outline boom") {
+		t.Errorf("partial failure coverage gaps = %q, want c.go outline boom", part.CoverageGaps)
+	}
+	if len(deps) != 2 || deps[0].name != "b.go::B" || deps[0].withheld != "look it up" || deps[1].name != "c.go::C" || deps[1].withheld != "its lines are not known" {
+		t.Errorf("partial failure deps = %+v", deps)
+	}
+
+	// Total failure: every outline query fails.
+	dm.fileErrs = map[string]error{"b.go": errors.New("b boom"), "c.go": errors.New("c boom")}
+	part, deps = prDependents(t.Context(), dm, files, scope, callers, false)
+	if part.Status != PRDevMapImpactFailed || len(part.CoverageGaps) != 0 || !strings.Contains(part.Reason, "b.go") || !strings.Contains(part.Reason, "c.go") {
+		t.Errorf("total failure part = %+v", part)
+	}
+	if part.Items != (PRImpactCount{Shown: 0, Total: 2}) || len(deps) != 2 {
+		t.Errorf("total failure items = %+v, deps = %+v", part.Items, deps)
+	}
+
+	// Total failure: context expires before any caller resolves.
+	dm.fileErrs = nil
+	gone, cancel := context.WithCancel(t.Context())
+	cancel()
+	part, deps = prDependents(gone, dm, files, scope, callers, false)
+	if part.Status != PRDevMapImpactFailed || len(part.CoverageGaps) != 0 || !strings.Contains(part.Reason, "time ran out") {
+		t.Errorf("cancelled default mode part = %+v", part)
+	}
+	if len(deps) != 2 || !strings.Contains(deps[0].withheld, "ran out of time") {
+		t.Errorf("cancelled default mode deps = %+v", deps)
 	}
 }
 
