@@ -170,6 +170,7 @@ func prDependents(ctx context.Context, b prReviewBlaster, files *prHeadFiles, sc
 	outlines := map[string]map[string]prSymbolSpan{}
 	paths := map[string]bool{}
 	perSymbol, named := map[string]int{}, map[string]int{}
+	resolved := 0
 	var failures []string
 	var out []prDependent
 	// unread keeps a caller to check by name when its source is not shown.
@@ -254,6 +255,7 @@ func prDependents(ctx context.Context, b prReviewBlaster, files *prHeadFiles, sc
 			continue
 		}
 		if !source {
+			resolved++
 			unread(d, "look it up")
 			continue
 		}
@@ -272,7 +274,7 @@ func prDependents(ctx context.Context, b prReviewBlaster, files *prHeadFiles, sc
 	part.Files = len(paths)
 	if len(failures) > 0 {
 		reason := truncateReviewText("dependent code could not be read for "+strings.Join(failures, "; "), maxPRImpactReasonBytes)
-		if part.Items.Shown == 0 {
+		if part.Items.Shown == 0 && resolved == 0 {
 			part.Status, part.Reason = PRDevMapImpactFailed, reason
 		} else {
 			part.CoverageGaps = append(part.CoverageGaps, reason)
