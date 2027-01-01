@@ -461,13 +461,7 @@ func (fv *FileViewState) CommitPrompt() (notice string, status StatusKind) {
 			return "", StatusNeutral
 		}
 		fv.UpdateSearch(val)
-		if val == "" {
-			return "", StatusNeutral
-		}
-		if len(fv.matches) == 0 {
-			return "no matches for: " + val, StatusWarn
-		}
-		return fmt.Sprintf("match %d/%d for %q", fv.matchIdx+1, len(fv.matches), val), StatusInfo
+		return "", StatusNeutral
 	case fileViewJump:
 		if val == "" {
 			return "", StatusNeutral
@@ -566,13 +560,20 @@ func (o *Overlay) drawFileView(b *render.Buffer, r render.Rect, th Theme) render
 		fv.ensureCursorVisible()
 	}
 
-	// Draw header bar: sanitized path, line range, language, file size.
+	// Draw header bar: artifact badge, line range, language, encoding, file size, pan offset.
 	if !headerRect.Empty() {
 		b.Fill(headerRect, ' ', hdrBg)
-		hdr := render.Styled(" "+fv.Path, hdrBg.With(render.Bold))
 		sep := " " + g.Bullet + " "
+		var hdr render.Line
+		appendPart := func(text string, st render.Style) {
+			if len(hdr) == 0 {
+				hdr = render.Styled(" "+text, st)
+				return
+			}
+			hdr = hdr.Append(sep, hdrSubtle).Append(text, st)
+		}
 		if fv.IsArtifact {
-			hdr = hdr.Append(sep+"artifact", hdrAccent)
+			appendPart("artifact", hdrAccent)
 			if fv.ArtifactMeta != "" {
 				hdr = hdr.Append(" ("+fv.ArtifactMeta+")", hdrSubtle)
 			}
@@ -583,19 +584,19 @@ func (o *Overlay) drawFileView(b *render.Buffer, r render.Rect, th Theme) render
 			if fv.Truncated {
 				more = "+"
 			}
-			hdr = hdr.Append(fmt.Sprintf("%sL%d-%d/%d%s (line %d)", sep, fv.top+1, endLine, len(fv.lines), more, fv.cursor+1), hdrSubtle)
+			appendPart(fmt.Sprintf("L%d-%d/%d%s (line %d)", fv.top+1, endLine, len(fv.lines), more, fv.cursor+1), hdrSubtle)
 		} else if !fv.Binary {
-			hdr = hdr.Append(sep+"empty file", hdrSubtle)
+			appendPart("empty file", hdrSubtle)
 		}
 		if fv.Lang != "" {
-			hdr = hdr.Append(sep+fv.Lang, hdrAccent)
+			appendPart(fv.Lang, hdrAccent)
 		}
 		if fv.Encoding != "" {
-			hdr = hdr.Append(sep+fv.Encoding, hdrSubtle)
+			appendPart(fv.Encoding, hdrSubtle)
 		}
-		hdr = hdr.Append(sep+fileSizeLabel(fv.Size), hdrSubtle)
+		appendPart(fileSizeLabel(fv.Size), hdrSubtle)
 		if fv.colOffset > 0 {
-			hdr = hdr.Append(fmt.Sprintf("%scol +%d", sep, fv.colOffset), hdrSubtle)
+			appendPart(fmt.Sprintf("col +%d", fv.colOffset), hdrSubtle)
 		}
 		hdr.Truncate(headerRect.W).Draw(b, headerRect.X, headerRect.Y)
 	}
@@ -656,7 +657,7 @@ func (o *Overlay) drawFileView(b *render.Buffer, r render.Rect, th Theme) render
 				if fv.searchQuery != "" {
 					hint += fmt.Sprintf("  /%s (%s)  n/N next/prev  : line  y copy", fv.searchQuery, fv.SearchStatus())
 				} else {
-					hint += "  j/k scroll  / search  : line  y/Y copy line/file  h/l pan  n/N match"
+					hint += "  j/k scroll  / search  : line  y/Y copy  h/l pan  n/N match"
 				}
 			}
 			render.Styled(hint, hdrSubtle).Truncate(footerRect.W).Draw(b, footerRect.X, footerRect.Y)
@@ -1393,22 +1394,14 @@ func (a *App) fileViewKey(binding string) []Effect {
 		if fv.Binary {
 			return nil
 		}
-		if fv.StepMatch(1) {
-			a.setNotice(fmt.Sprintf("match %d/%d for %q", fv.matchIdx+1, len(fv.matches), fv.searchQuery), StatusInfo)
-		} else if fv.searchQuery != "" {
-			a.setNotice("no matches for: "+fv.searchQuery, StatusWarn)
-		} else {
+		if !fv.StepMatch(1) && fv.searchQuery == "" {
 			a.setNotice("no active search — press / to search", StatusInfo)
 		}
 	case "N":
 		if fv.Binary {
 			return nil
 		}
-		if fv.StepMatch(-1) {
-			a.setNotice(fmt.Sprintf("match %d/%d for %q", fv.matchIdx+1, len(fv.matches), fv.searchQuery), StatusInfo)
-		} else if fv.searchQuery != "" {
-			a.setNotice("no matches for: "+fv.searchQuery, StatusWarn)
-		} else {
+		if !fv.StepMatch(-1) && fv.searchQuery == "" {
 			a.setNotice("no active search — press / to search", StatusInfo)
 		}
 	case "y":

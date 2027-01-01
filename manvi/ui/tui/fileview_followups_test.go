@@ -257,8 +257,83 @@ func TestFileViewFooterKeepsTheWayOut(t *testing.T) {
 		}
 	}
 	fv.UpdateSearch("")
-	if _, frame := renderAppText(a, 80, 24); !strings.Contains(frame, "/ search") || !strings.Contains(frame, ": line") {
+	if _, frame := renderAppText(a, 80, 24); !strings.Contains(frame, "/ search") || !strings.Contains(frame, ": line") || !strings.Contains(frame, "n/N match") {
 		t.Errorf("the 80-column footer lost its other keys:\n%s", frame)
+	}
+}
+
+func TestFileViewSearchOmitsRedundantNoticesAndKeepsWarnings(t *testing.T) {
+	a, fv := openTestFile(t, textFile("f.txt", "alpha\nbeta\nalpha\n"), 1)
+
+	// Pressing n/N with no active search keeps the helpful prompt notice.
+	a.notice = ""
+	a.Dispatch(ActionKey{Binding: "n"})
+	if !strings.Contains(a.notice, "no active search") {
+		t.Fatalf("expected no active search notice on n, got %q", a.notice)
+	}
+	a.notice = ""
+	a.Dispatch(ActionKey{Binding: "N"})
+	if !strings.Contains(a.notice, "no active search") {
+		t.Fatalf("expected no active search notice on N, got %q", a.notice)
+	}
+
+	// Committing a search and stepping with n/N must not post redundant match-count notices.
+	a.notice = ""
+	a.Dispatch(ActionKey{Binding: "/"})
+	typeInto(a, "alpha")
+	a.Dispatch(ActionKey{Binding: "enter"})
+	if a.notice != "" {
+		t.Fatalf("expected no notice on search Enter, got %q", a.notice)
+	}
+	if _, frame := renderAppText(a, 80, 24); !strings.Contains(frame, "/alpha (1/2)") {
+		t.Fatalf("expected footer to show /alpha (1/2):\n%s", frame)
+	}
+
+	a.Dispatch(ActionKey{Binding: "n"})
+	if a.notice != "" {
+		t.Fatalf("expected no notice on n, got %q", a.notice)
+	}
+	if fv.SearchStatus() != "2/2" {
+		t.Fatalf("after n: SearchStatus = %q, want 2/2", fv.SearchStatus())
+	}
+
+	a.Dispatch(ActionKey{Binding: "N"})
+	if a.notice != "" {
+		t.Fatalf("expected no notice on N, got %q", a.notice)
+	}
+	if fv.SearchStatus() != "1/2" {
+		t.Fatalf("after N: SearchStatus = %q, want 1/2", fv.SearchStatus())
+	}
+
+	// Zero-match search is also shown in the footer as (0/0) without a redundant notice.
+	a.Dispatch(ActionKey{Binding: "/"})
+	typeInto(a, "zzz")
+	a.Dispatch(ActionKey{Binding: "enter"})
+	if a.notice != "" {
+		t.Fatalf("expected no notice on 0-match Enter, got %q", a.notice)
+	}
+	a.Dispatch(ActionKey{Binding: "n"})
+	if a.notice != "" {
+		t.Fatalf("expected no notice on 0-match n, got %q", a.notice)
+	}
+	if _, frame := renderAppText(a, 80, 24); !strings.Contains(frame, "/zzz (0/0)") {
+		t.Fatalf("expected footer to show /zzz (0/0):\n%s", frame)
+	}
+
+	// Invalid line number and past-end line jump warnings remain intact.
+	a.Dispatch(ActionKey{Binding: ":"})
+	typeInto(a, "abc")
+	a.Dispatch(ActionKey{Binding: "enter"})
+	if !strings.Contains(a.notice, "invalid line number") {
+		t.Fatalf("expected invalid line number warning, got %q", a.notice)
+	}
+
+	a.notice = ""
+	a.Dispatch(ActionKey{Binding: ":"})
+	typeInto(a, "99")
+	a.Dispatch(ActionKey{Binding: "enter"})
+	if !strings.Contains(a.notice, "3 lines") {
+		t.Fatalf("expected pastEnd warning, got %q", a.notice)
 	}
 }
 
@@ -328,8 +403,14 @@ func TestFileViewEnterOnAnEmptySearchKeepsTheLast(t *testing.T) {
 		t.Fatalf("the last search is now %q with %d matches", fv.searchQuery, len(fv.matches))
 	}
 	a.Dispatch(ActionKey{Binding: "n"})
-	if !strings.Contains(a.notice, "2/2") {
-		t.Fatalf("n says %q", a.notice)
+	if fv.SearchStatus() != "2/2" {
+		t.Fatalf("after n: SearchStatus = %q, want 2/2", fv.SearchStatus())
+	}
+	if a.notice != "" {
+		t.Fatalf("expected no redundant search notice on n, got %q", a.notice)
+	}
+	if _, frame := renderAppText(a, 100, 24); !strings.Contains(frame, "/nee (2/2)") {
+		t.Fatalf("expected footer to show /nee (2/2):\n%s", frame)
 	}
 }
 
