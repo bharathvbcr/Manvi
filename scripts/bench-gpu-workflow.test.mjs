@@ -1972,3 +1972,41 @@ test("the local GPU job refuses a runtime it does not have instead of skipping e
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("bench-gpu.yml gates scheduled GPU runs behind BENCH_GPU_SCHEDULE_ENABLED and cancels stale scheduled runs", () => {
+  const concurrencyBlock = WORKFLOW.slice(
+    WORKFLOW.indexOf("\nconcurrency:\n"),
+    WORKFLOW.indexOf("\npermissions:\n"),
+  );
+  assert.match(
+    concurrencyBlock,
+    /cancel-in-progress:\s*\$\{\{\s*github\.event_name == 'schedule'\s*\}\}/,
+    "scheduled GPU runs must set cancel-in-progress: true so stalled runs do not stack pending nightly runs",
+  );
+
+  const paidIdx = WORKFLOW.indexOf("\n  paid-comparison:\n");
+  const localJob = WORKFLOW.slice(WORKFLOW.indexOf("\n  gpu-local-matrix:\n"), paidIdx);
+  const ifBlock = localJob.slice(localJob.indexOf("    if:"), localJob.indexOf("    runs-on:"));
+  assert.match(
+    ifBlock,
+    /github\.event_name == 'schedule'[^\n]*vars\.BENCH_GPU_SCHEDULE_ENABLED == 'true'/,
+    "scheduled execution of gpu-local-matrix must require vars.BENCH_GPU_SCHEDULE_ENABLED == 'true'",
+  );
+  // On-demand workflow_dispatch and workflow_call must remain runnable without BENCH_GPU_SCHEDULE_ENABLED.
+  assert.match(
+    ifBlock,
+    /\(inputs\.called != true && github\.event_name == 'workflow_dispatch' && inputs\.enable_paid_arms != true\)/,
+  );
+  assert.match(
+    ifBlock,
+    /\(inputs\.called == true && !startsWith\(github\.event_name, 'pull_request'\) && inputs\.enable_paid_arms != true\)/,
+  );
+
+  const gpuRunnerDoc = readFileSync(path.join(ROOT, "docs/SELF_HOSTED_GPU_RUNNER.md"), "utf8");
+  assert.match(
+    gpuRunnerDoc,
+    /BENCH_GPU_SCHEDULE_ENABLED/,
+    "docs/SELF_HOSTED_GPU_RUNNER.md must document the BENCH_GPU_SCHEDULE_ENABLED opt-in variable",
+  );
+});
+
