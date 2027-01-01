@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "serve"
+  ],
+  "summary": "PR review caller checks now propagate file read errors from `readPRFileAtCommit` (such as oversized blobs over `maxPRHeadFileBytes`, symlinks, or git failures) instead of treating unreadable files as deleted, preserving unreadable JS/TS callers for review and recording a `diff_check_file_unreadable` coverage gap."
+}

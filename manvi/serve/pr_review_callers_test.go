@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -36,7 +39,13 @@ func callerSource(t *testing.T, files map[string]string, added map[string][]int)
 		}
 	}
 	return &prCallerSource{ctx: t.Context(), lines: lines, files: map[string]*prCallerFile{},
-		read: func(p string) []byte { return []byte(files[p]) }}
+		read: func(p string) ([]byte, error) {
+			text, ok := files[p]
+			if !ok {
+				return nil, fs.ErrNotExist
+			}
+			return []byte(text), nil
+		}}
 }
 
 func TestPRUntouchedCallers(t *testing.T) {
@@ -168,7 +177,7 @@ func TestPRUntouchedCallersStopsWithItsTime(t *testing.T) {
 	big := "package a\n" + strings.Repeat("func use() { call(1, 2, 3) }\n", 17000)
 	src := callerSource(t, map[string]string{"c.go": big}, nil)
 	reads := 0
-	src.read = func(string) []byte { reads++; return []byte(big) }
+	src.read = func(string) ([]byte, error) { reads++; return []byte(big), nil }
 	d := &mapclient.DiffCheck{Complete: true}
 	for i := range 3000 {
 		d.Findings = append(d.Findings, callerFinding("breaking_symbol_removed", "a.go", fmt.Sprintf("Gone%d", i), "c.go::Big"))
@@ -181,7 +190,7 @@ func TestPRUntouchedCallersStopsWithItsTime(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	src = callerSource(t, nil, nil)
 	src.ctx, reads = ctx, 0
-	src.read = func(string) []byte { reads++; cancel(); return nil }
+	src.read = func(string) ([]byte, error) { reads++; cancel(); return nil, ctx.Err() }
 	for i := range d.Findings {
 		d.Findings[i] = callerFinding("breaking_symbol_removed", fmt.Sprintf("%d/a.go", i), "Gone", "c.go::Big")
 	}
@@ -415,4 +424,143 @@ func TestPRTriageEscalatesOnUntouchedCallersOnly(t *testing.T) {
 	if !strings.Contains(reasons("devmap-diff-check-001"), "untouched_callers") || strings.Contains(reasons("dcverify-001"), "untouched_callers") {
 		t.Fatalf("with one: %s; without: %s", reasons("devmap-diff-check-001"), reasons("dcverify-001"))
 	}
+}
+
+func TestPRUntouchedCallersFileReadErrors(t *testing.T) {
+	const removed = "breaking_symbol_removed"
+	readErr := errors.New("exceeds 524288 bytes")
+
+	t.Run("unreadable JS/TS caller file is kept, cached, and records coverage gap", func(t *testing.T) {
+		reads := map[string]int{}
+		src := &prCallerSource{
+			ctx:   t.Context(),
+			lines: map[string]map[int]bool{},
+			files: map[string]*prCallerFile{},
+			read: func(p string) ([]byte, error) {
+				reads[p]++
+				if p == "big.ts" {
+					return nil, readErr
+				}
+				return nil, fs.ErrNotExist
+			},
+		}
+		d := &mapclient.DiffCheck{
+			Complete: true,
+			Findings: []mapclient.DiffCheckFinding{callerFinding(removed, "price.ts", "round", "big.ts::use")},
+		}
+		v := prUntouchedCallers(d, &mapclient.Blast{}, src)
+		if v.notRun != "" || v.gap != prCallersFileUnreadable {
+			t.Fatalf("gap = %q, notRun = %q, want gap %q", v.gap, v.notRun, prCallersFileUnreadable)
+		}
+		if got := v.found(); len(got) != 1 || len(got[0].BrokenCallers) != 1 || got[0].BrokenCallers[0].CallerSymbol != "big.ts::use" {
+			t.Fatalf("found = %+v, want big.ts::use kept", got)
+		}
+		if reads["big.ts"] != 1 {
+			t.Fatalf("reads[big.ts] = %d, want 1 (cached)", reads["big.ts"])
+		}
+	})
+
+	t.Run("unreadable defining file records coverage gap", func(t *testing.T) {
+		src := &prCallerSource{
+			ctx:   t.Context(),
+			lines: map[string]map[int]bool{},
+			files: map[string]*prCallerFile{},
+			read: func(p string) ([]byte, error) {
+				if p == "price.ts" {
+					return nil, readErr
+				}
+				if p == "use.ts" {
+					return []byte("import { round } from './price'\nexport function u() { return round(1) }\n"), nil
+				}
+				return nil, fs.ErrNotExist
+			},
+		}
+		d := &mapclient.DiffCheck{
+			Complete: true,
+			Findings: []mapclient.DiffCheckFinding{callerFinding(removed, "price.ts", "round", "use.ts::u")},
+		}
+		v := prUntouchedCallers(d, &mapclient.Blast{}, src)
+		if v.notRun != "" || v.gap != prCallersFileUnreadable {
+			t.Fatalf("gap = %q, notRun = %q, want gap %q", v.gap, v.notRun, prCallersFileUnreadable)
+		}
+	})
+
+	t.Run("unreadable renamed file records coverage gap", func(t *testing.T) {
+		src := &prCallerSource{
+			ctx:   t.Context(),
+			lines: map[string]map[int]bool{"new.go": {3: true}},
+			files: map[string]*prCallerFile{},
+			read: func(p string) ([]byte, error) {
+				if p == "new.go" {
+					return nil, readErr
+				}
+				return nil, fs.ErrNotExist
+			},
+		}
+		blast := &mapclient.Blast{
+			Seeds:        []mapclient.BlastSeed{{FilePath: "new.go", QualifiedName: "new.go::A", StartLine: 3, EndLine: 8}},
+			ChangedFiles: []mapclient.BlastChangedFile{{Path: "new.go", RenamedFrom: "old.go"}},
+		}
+		v := prUntouchedCallers(&mapclient.DiffCheck{Complete: true}, blast, src)
+		if v.notRun != "" || v.gap != prCallersFileUnreadable {
+			t.Fatalf("gap = %q, notRun = %q, want gap %q", v.gap, v.notRun, prCallersFileUnreadable)
+		}
+	})
+
+	t.Run("deleted file returning fs.ErrNotExist records no coverage gap", func(t *testing.T) {
+		src := callerSource(t, map[string]string{
+			"use.ts": "import { round } from './price'\nexport function u() { return round(1) }\n",
+		}, nil)
+		d := &mapclient.DiffCheck{
+			Complete: true,
+			Findings: []mapclient.DiffCheckFinding{callerFinding(removed, "price.ts", "round", "use.ts::u")},
+		}
+		v := prUntouchedCallers(d, &mapclient.Blast{}, src)
+		if v.notRun != "" || v.gap != "" {
+			t.Fatalf("deleted file produced gap = %q, notRun = %q", v.gap, v.notRun)
+		}
+		if got := v.found(); len(got) != 1 || len(got[0].BrokenCallers) != 1 || got[0].BrokenCallers[0].CallerSymbol != "use.ts::u" {
+			t.Fatalf("found = %+v, want use.ts::u", got)
+		}
+	})
+
+	t.Run("oversized blob over maxPRHeadFileBytes keeps JS/TS caller and records gap", func(t *testing.T) {
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		gitIn(t, root, "init", "--quiet", "--initial-branch=main")
+		bigTS := "import { round } from './price'\nexport function use() { return round(1) }\n// " + strings.Repeat("x", maxPRHeadFileBytes) + "\n"
+		if err := os.WriteFile(filepath.Join(root, "price.ts"), []byte("export function round(n: number) { return n }\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "big.ts"), []byte(bigTS), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gitIn(t, root, "add", ".")
+		gitIn(t, root, "commit", "-qm", "base")
+		base := gitIn(t, root, "rev-parse", "HEAD")
+
+		if err := os.WriteFile(filepath.Join(root, "price.ts"), []byte("export const other = 1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gitIn(t, root, "commit", "-qam", "head")
+		head := gitIn(t, root, "rev-parse", "HEAD")
+
+		doc := blastFixture{root: root, since: base, head: head, complete: true, seeds: []blastSym{{"price.ts", "round", 0}}}.json(t)
+		diff := diffCheckDoc(base, head, `{"kind":"breaking_symbol_removed","path":"price.ts","line":1,"symbol":"round","qualified_name":"price.ts::round","broken_callers":[{"target_symbol":"price.ts::round","caller_file":"big.ts","caller_symbol":"big.ts::use","confidence":1}]}`)
+		dm := &fakeBlastDevmap{data: doc, diff: diff}
+		mod, _ := reviewModuleWith(t, func(context.Context, string) DevmapClient { return dm })
+		res := runReview(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head})
+		found := slices.DeleteFunc(slices.Clone(res.PRGate.Findings), func(f prgate.FindingItem) bool { return !prIsCallerFinding(f) })
+		if len(found) != 1 {
+			t.Fatalf("oversized caller was dropped: findings = %+v", res.PRGate.Findings)
+		}
+		if !strings.Contains(res.Summary, "`price.ts::round` was removed; the name is still used by `big.ts::use`") {
+			t.Errorf("summary missing oversized caller: %s", res.Summary)
+		}
+		if !strings.Contains(res.Summary, "DevMap's check covered only part of the change") {
+			t.Errorf("summary missing coverage gap notice: %s", res.Summary)
+		}
+	})
 }
