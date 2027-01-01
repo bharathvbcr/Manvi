@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 
+	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 )
 
@@ -100,6 +101,16 @@ type PRReviewAttestation struct {
 	CarriedFindings      int    `json:"carried_findings,omitempty"`
 	KeyID                string `json:"key_id"`
 	Signature            string `json:"signature"`
+}
+
+// prAttestationScrubOptions keeps the scrubber off the attestation's own
+// digests, signatures and commit ids, beyond the ones it already leaves alone.
+// Base64 and hex can look like a credential, and a rewritten one would be signed
+// and then match nothing.
+func prAttestationScrubOptions() dcredact.StructuredOptions {
+	return dcredact.StructuredOptions{
+		ExtraAllowFields: []string{"lappi_first_pass_sha256", "prior_record_signature", "prior_head_sha"},
+	}
 }
 
 // prGateDigest is the SHA-256 of a gate report's canonical encoding.

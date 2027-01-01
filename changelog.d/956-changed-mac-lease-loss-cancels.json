@@ -1,0 +1,9 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "A command or verification run that loses its Mac build lease is cancelled instead of going on without one. That is when the broker refuses a renewal (code 2 or 75), or renewals fail for longer than the lease's TTL. The result says why, and verification is reported as degraded. A command that had already ended keeps its own result, with a warning.",
+  "pr": 956
+}

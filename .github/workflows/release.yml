@@ -1,12 +1,13 @@
 # Build and publish manvi binaries for darwin and linux (amd64, arm64) and windows (amd64).
 #
 # Triggered by version tags (v*). Each matrix cell builds on a runner of its
-# own OS and links the Gusset engine (policy decisions use Go's fnmatch;
-# see DevCouncil's docs/gusset-candidates.md): Linux fully static against
+# own OS and links the Gusset engine (manvi serve asks it policy pattern
+# questions; the Windows binary uses Go's fnmatch): Linux fully static against
 # musl, darwin against libSystem. Each binary must
 # pass its own `gusset-check` (boundary parity and the I2 panic firewall)
 # before it is uploaded; see scripts/release-build.sh. The publish job then
-# attaches every artifact plus SHA-256 checksums and the curated notes in
+# attaches every artifact plus SHA-256 checksums, Cosign keyless signature
+# bundles (SHA256SUMS.bundle, PROVENANCE.json.bundle), the curated notes in
 # docs/releases/<tag>.md and a PROVENANCE.json that records the commit, run,
 # verify run, pinned modules and toolchain. A verify gate runs first: the tag's
 # commit must have a successful verify.yml run, or nothing is built. The
@@ -315,6 +316,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -330,6 +332,10 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.22.2
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.5
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

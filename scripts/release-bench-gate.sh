@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Evaluate a manvibench results directory against a committed baseline using
-# bench/compare.py in fail-closed --strict-gate mode.
+# bench/compare.py in fail-closed stochastic gate mode (--gate-profile stochastic
+# --max-starved-fraction 0.0 --fail-on-regression).
 #
 # Required environment:
 #   RESULTS_DIR   Path containing manvibench result directories (passed as MH_RESULTS)
 #   BENCH_TAG     Tag passed to compare.py --tag
-#   BASELINE_PATH Path to committed baseline JSON (e.g. bench/ci/live-baselines/hosted-anthropic.json)
+#   BASELINE_PATH Path to committed baseline JSON (e.g. bench/baselines/gpu-live/ollama.json)
 #   GATE_JSON_OUT Output path for compare.py JSON report
 #
 # Optional threshold environment (defaults are strict):
@@ -67,7 +68,8 @@ MH_RESULTS="$RESULTS_DIR" python3 "$root/bench/compare.py" \
   --max-malformed-rate-increase "$max_malformed" \
   --max-fallback-rate-increase "$max_fallback" \
   --max-repair-rate-increase "$max_repair" \
-  --strict-gate \
+  --gate-profile stochastic \
+  --max-starved-fraction 0.0 \
   --fail-on-regression \
   --no-coverage-audit \
   --json-out "$GATE_JSON_OUT" || compare_status=$?

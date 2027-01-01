@@ -507,61 +507,74 @@ func (r *Registry) untrackedAmong(ctx context.Context, paths []string) ([]string
 // runVerifyCommand runs the operator's own check and folds its result into the
 // report.
 //
-// Exit status is the verdict. A command that cannot be started at all is
-// degraded rather than failed: "the build is broken" and "the checker is not
-// installed" are different facts, and collapsing them teaches an operator to
-// ignore the one that matters.
+// Exit status is the verdict. A command that cannot be started, or whose result
+// was lost with the connection to Forge, is degraded rather than failed: "the
+// build is broken" and "the checker did not answer" are different facts, and
+// collapsing them teaches an operator to ignore the one that matters.
 func (r *Registry) runVerifyCommand(ctx context.Context, command string, report *PathReport) {
-	// Acquire a PID-bound Mac host build lease outside containedShellArgv when
-	// the broker is configured, queuing verify runs at "gate" priority with its
-	// own capped wait independent of verifyCommandTimeout.
-	releaseLease, leaseAcquired, leaseNote, leaseErr := r.acquireMacLease(ctx, command, "gate", "manvi:verify")
-	if leaseErr != nil {
-		report.Verdict = VerdictDegraded
-		report.Degraded = append(report.Degraded, fmt.Sprintf("acquiring Mac build lease failed (%v)", leaseErr))
-		return
+	var offloadTimeout time.Duration
+	if r.willOffload(command) {
+		d, err := r.forgeOffloadTimeout()
+		if err != nil {
+			report.Verdict = VerdictDegraded
+			report.Degraded = append(report.Degraded, fmt.Sprintf("forge offload refused: %v", err))
+			return
+		}
+		// The gates and the critic run after this command on the same ctx, so an
+		// offload takes at most half of what the caller has left.
+		if deadline, ok := ctx.Deadline(); ok {
+			d = min(d, max((time.Until(deadline)/2).Truncate(time.Second), time.Second))
+		}
+		offloadTimeout = d
 	}
-	if leaseNote != "" {
-		report.Degraded = append(report.Degraded, leaseNote)
-	}
-	defer releaseLease()
 
-	cmdCtx, cancel := context.WithTimeout(ctx, verifyCommandTimeout)
-	defer cancel()
-
-	wrapped, err := r.containedShellArgv(cmdCtx, command)
-	if err != nil {
-		report.Verdict = VerdictDegraded
-		report.Degraded = append(report.Degraded, err.Error())
-		return
+	var advisory execAdvisory
+	ran := r.runUnifiedCommand(ctx, command, unifiedExecOpts{
+		leasePriority:      "gate",
+		leaseHolder:        "manvi:verify",
+		forgePriority:      forgeOffloadPriorityInteractive,
+		forgeSplitPriority: forgeOffloadPriorityInteractive,
+		localTimeout:       verifyCommandTimeout,
+		offloadTimeout:     offloadTimeout,
+		advisory:           &advisory,
+	})
+	report.Degraded = append(report.Degraded, ran.leaseNotes...)
+	// A capped run is not the run the operator configured, so the cap is
+	// reported as degraded rather than passed over.
+	if advisory.ClampNote != "" {
+		report.Degraded = append(report.Degraded, advisory.ClampNote)
 	}
-	defer func() { _ = wrapped.Close() }()
-
-	// The same environment devcouncil_exec_command gets, parallelism cap
-	// included. A capped run is not the run the operator configured, so the
-	// cap is reported as degraded rather than passed over.
-	env, clampNote := r.localExecEnvFor(r.deps.Root, leaseAcquired)
-	if clampNote != "" {
-		report.Degraded = append(report.Degraded, clampNote)
-	}
-	out, exit, timedOut, err := runArgvWithEnv(cmdCtx, r.deps.Root, wrapped.Argv, env, wrapped.ExtraFiles...)
 	switch {
-	case timedOut:
+	case ran.refused != nil:
+		report.Verdict = VerdictDegraded
+		report.Degraded = append(report.Degraded, ran.refused.Text)
+		return
+	case ran.leaseLossErr != nil:
+		report.Verdict = VerdictDegraded
+		report.Degraded = append(report.Degraded, fmt.Sprintf(
+			"the verification command was cancelled because the Mac build lease was lost (%v)", ran.leaseLossErr))
+		return
+	case ran.timedOut:
 		report.Verdict = VerdictDegraded
 		report.Degraded = append(report.Degraded, fmt.Sprintf(
 			"the verification command did not finish within %s, so it proved nothing",
-			verifyCommandTimeout))
+			ran.timeout))
 		return
-	case err != nil:
+	case ran.runErr != nil:
 		report.Verdict = VerdictDegraded
-		report.Degraded = append(report.Degraded, fmt.Sprintf(
-			"the verification command could not be started (%v), so it did not run", err))
+		// Not started, or started on Forge and lost: either way without an exit
+		// status, and what it did print may say why.
+		note := fmt.Sprintf("the verification command did not run to a result (%v), so it proved nothing", ran.runErr)
+		if out := strings.TrimSpace(ran.out); out != "" {
+			note += ":\n" + truncateOutput(out)
+		}
+		report.Degraded = append(report.Degraded, note)
 		return
-	case exit != 0:
+	case ran.exitCode != 0:
 		report.Verdict = VerdictFailed
 		report.Findings = append(report.Findings, fmt.Sprintf(
 			"the verification command exited %d:\n%s",
-			exit, truncateOutput(strings.TrimSpace(out))))
+			ran.exitCode, truncateOutput(strings.TrimSpace(ran.out))))
 		if report.GateFindings == nil {
 			report.GateFindings = map[string]int{}
 		}

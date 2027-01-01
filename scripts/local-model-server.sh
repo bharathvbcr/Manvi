@@ -36,7 +36,14 @@ cache="$2"
 pidfile="$cache/llama-server.pid"
 logfile="$cache/llama-server.log"
 port="${LOCAL_PROBE_PORT:-8080}"
+# LOCAL_PROBE_CTX is what one request may use. llama-server divides -c between its
+# slots, so the server is given that much for each of them.
 ctx="${LOCAL_PROBE_CTX:-4096}"
+slots="${LOCAL_PROBE_SLOTS:-4}"
+[[ "$ctx" =~ ^[1-9][0-9]*$ && "$slots" =~ ^[1-9][0-9]*$ ]] || {
+  printf 'LOCAL_PROBE_CTX and LOCAL_PROBE_SLOTS must be positive whole numbers\n' >&2
+  exit 2
+}
 
 sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -106,7 +113,7 @@ server="$bindir/llama-server"
 [[ -x "$server" ]] || { printf '%s has no llama-server\n' "$archive" >&2; exit 1; }
 
 stop_server
-"$server" -m "$model" --alias "$LOCAL_PROBE_MODEL_ALIAS" --jinja -ngl 0 -c "$ctx" \
+"$server" -m "$model" --alias "$LOCAL_PROBE_MODEL_ALIAS" --jinja -ngl 0 -c "$((ctx * slots))" -np "$slots" \
   --host 127.0.0.1 --port "$port" >"$logfile" 2>&1 &
 echo $! >"$pidfile"
 

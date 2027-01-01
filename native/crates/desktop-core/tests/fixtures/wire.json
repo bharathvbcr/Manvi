@@ -1,0 +1,479 @@
+{
+  "overlay_command": [
+    {
+      "action_id": "run:1",
+      "observation_id": "o-1",
+      "verb": "highlight",
+      "bounds": {
+        "x": 1.5,
+        "y": 2,
+        "width": 30,
+        "height": 40
+      },
+      "label": "Click",
+      "color": "#2563EB",
+      "duration_ms": 1500
+    },
+    {
+      "action_id": "run:2",
+      "verb": "pointer",
+      "x": 12.5,
+      "y": 24
+    },
+    {
+      "action_id": "run:3",
+      "verb": "callout",
+      "x": 12.5,
+      "y": 24,
+      "label": "Here"
+    },
+    {
+      "action_id": "guide:end",
+      "verb": "clear"
+    }
+  ],
+  "overlay_receipt": [
+    {
+      "action_id": "run:1",
+      "verb": "highlight",
+      "rendered": true,
+      "click_through": true,
+      "focus_preserved": true,
+      "dispatched_at_ms": 5
+    }
+  ],
+  "dom_query_request": [
+    {
+      "expected_origin": "https://a.example",
+      "selector": {
+        "css_selector": "input",
+        "shadow_path": [
+          "x-form"
+        ],
+        "frame_id": 3,
+        "frame_origin": "https://a.example",
+        "role": "textbox",
+        "name": "Email",
+        "identifier": "email"
+      },
+      "budget": {
+        "max_depth": 2,
+        "max_nodes": 500,
+        "max_ms": 50
+      }
+    }
+  ],
+  "dom_query_result": [
+    {
+      "origin": "https://a.example",
+      "url": "https://a.example/f",
+      "nodes": [
+        {
+          "id": "n1",
+          "tag": "input",
+          "role": "textbox",
+          "name": "Email",
+          "value": "a",
+          "shadow_depth": 1,
+          "in_closed_shadow": true,
+          "frame_id": 3,
+          "frame_origin": "https://a.example",
+          "editable": true,
+          "disabled": false
+        }
+      ],
+      "scanned_nodes": 9,
+      "truncated": true,
+      "halt_reason": "expired"
+    }
+  ],
+  "dom_write_request": [
+    {
+      "expected_origin": "https://a.example",
+      "selector": {
+        "css_selector": "input",
+        "shadow_path": [
+          "x-form"
+        ],
+        "frame_id": 3,
+        "frame_origin": "https://a.example",
+        "role": "textbox",
+        "name": "Email",
+        "identifier": "email"
+      },
+      "value": "a",
+      "verify_readback": true,
+      "budget": {
+        "max_depth": 2,
+        "max_nodes": 500,
+        "max_ms": 50
+      }
+    }
+  ],
+  "dom_write_result": [
+    {
+      "origin": "https://a.example",
+      "url": "https://a.example/f",
+      "written": true,
+      "readback_held": true,
+      "checks": [
+        {
+          "label": "Email",
+          "held": true,
+          "expected_value": "a",
+          "actual_value": "a",
+          "user_edited": true
+        }
+      ],
+      "halt_reason": "fill_error"
+    }
+  ],
+  "readback_result": [
+    {
+      "origin": "https://a.example",
+      "url": "https://a.example/f",
+      "all_held": true,
+      "checks": [
+        {
+          "label": "Email",
+          "held": true,
+          "expected_value": "a",
+          "actual_value": "a",
+          "user_edited": true
+        }
+      ],
+      "halt_reason": "missed_fields"
+    }
+  ],
+  "flow_state": [
+    {
+      "transport": "bidi",
+      "origin": "https://a.example",
+      "url": "https://a.example/f",
+      "step_count": 1,
+      "max_steps": 5,
+      "frames": [
+        {
+          "frame_id": 3,
+          "origin": "https://a.example",
+          "missed_count": 1,
+          "file_missing": true,
+          "validation_error": "Required",
+          "auth_gate": "mfa",
+          "has_final_submit": true,
+          "advance_count": 2,
+          "advance_label": "Next",
+          "step_signature": "s",
+          "has_fields": true
+        }
+      ],
+      "halt_reason": "mfa_or_captcha",
+      "halt_detail": "code"
+    }
+  ],
+  "action": [
+    {
+      "action_id": "a",
+      "observation_id": "o",
+      "target_id": "n1",
+      "kind": "set_value",
+      "text": "x",
+      "effect": "change",
+      "approval_id": "p",
+      "recovery_scope": "dismiss:1",
+      "sensitive": true
+    },
+    {
+      "action_id": "b",
+      "observation_id": "o",
+      "target_id": "n1",
+      "kind": "key_chord",
+      "modifiers": [
+        "ctrl"
+      ],
+      "key": "s",
+      "effect": "read"
+    },
+    {
+      "action_id": "c",
+      "observation_id": "o",
+      "target_id": "n1",
+      "kind": "scroll",
+      "scroll_y": -3,
+      "effect": "read"
+    }
+  ],
+  "receipt": [
+    {
+      "action_id": "a",
+      "delivery": "sent",
+      "dispatched_at_ms": 7,
+      "verified": true,
+      "pointer_motion": true,
+      "timings": {
+        "worker_spawn_ms": 1,
+        "dispatch_ms": 2
+      },
+      "readback": {
+        "observed": true,
+        "changed": true,
+        "waited_ms": 50,
+        "target_present": true,
+        "target_role": "text_field",
+        "target_name": "Email",
+        "target_value": "x",
+        "previous_value": "w",
+        "toggle_state": "on",
+        "previous_toggle_state": "off",
+        "focused": true,
+        "target_secure": true,
+        "value_skipped_reason": "secure_field",
+        "active_menu_layer": true,
+        "window_title": "Bank",
+        "state_diff": "os_path[0]:value"
+      }
+    },
+    {
+      "action_id": "b",
+      "delivery": "dry_run",
+      "dispatched_at_ms": 7,
+      "verified": false
+    }
+  ],
+  "selector": [
+    {
+      "role": "button",
+      "name": "Back",
+      "identifier": "b",
+      "ancestor_name": "Bar"
+    },
+    {
+      "native_path": [
+        0,
+        1
+      ]
+    },
+    {
+      "backend": {
+        "kind": "dom",
+        "locator": "input",
+        "fields": {
+          "a": "b"
+        }
+      }
+    }
+  ],
+  "node": [
+    {
+      "id": "n1",
+      "role": "checkbox",
+      "name": "Agree",
+      "value": "v",
+      "identifier": "agree",
+      "parent": "n0",
+      "bounds": {
+        "x": 1,
+        "y": 2,
+        "width": 3,
+        "height": 4
+      },
+      "enabled": true,
+      "editable": true,
+      "actions": [
+        "press"
+      ],
+      "handle": {
+        "kind": "os_path",
+        "path": [
+          0,
+          1
+        ]
+      },
+      "secure": true,
+      "source": "ocr_text",
+      "toggle_state": "mixed",
+      "focused": true
+    },
+    {
+      "id": "n2",
+      "role": "button",
+      "name": "",
+      "enabled": false,
+      "editable": false,
+      "actions": [],
+      "handle": {
+        "kind": "dom_backend_id",
+        "backend_id": 4
+      }
+    },
+    {
+      "id": "n3",
+      "role": "button",
+      "name": "",
+      "enabled": false,
+      "editable": false,
+      "actions": [],
+      "handle": {
+        "kind": "script_key",
+        "key": "k"
+      }
+    }
+  ],
+  "observation": [
+    {
+      "observation_id": "o",
+      "epoch": 1,
+      "captured_at_ms": 5,
+      "tree_at_ms": 4,
+      "surface": {
+        "kind": "os_window",
+        "pid": 1,
+        "window_id": 2,
+        "title": "Bank",
+        "process_identity": "1:2",
+        "bounds": {
+          "x": 1,
+          "y": 2,
+          "width": 3,
+          "height": 4
+        },
+        "foreground": true,
+        "scale": 2
+      },
+      "nodes": [
+        {
+          "id": "n1",
+          "role": "checkbox",
+          "name": "Agree",
+          "value": "v",
+          "identifier": "agree",
+          "parent": "n0",
+          "bounds": {
+            "x": 1,
+            "y": 2,
+            "width": 3,
+            "height": 4
+          },
+          "enabled": true,
+          "editable": true,
+          "actions": [
+            "press"
+          ],
+          "handle": {
+            "kind": "os_path",
+            "path": [
+              0,
+              1
+            ]
+          },
+          "secure": true,
+          "source": "ocr_text",
+          "toggle_state": "mixed",
+          "focused": true
+        },
+        {
+          "id": "n2",
+          "role": "button",
+          "name": "",
+          "enabled": false,
+          "editable": false,
+          "actions": [],
+          "handle": {
+            "kind": "dom_backend_id",
+            "backend_id": 4
+          }
+        },
+        {
+          "id": "n3",
+          "role": "button",
+          "name": "",
+          "enabled": false,
+          "editable": false,
+          "actions": [],
+          "handle": {
+            "kind": "script_key",
+            "key": "k"
+          }
+        }
+      ],
+      "screenshot": {
+        "mime_type": "image/png",
+        "base64": "AA==",
+        "width": 1,
+        "height": 1
+      },
+      "complete": true,
+      "pointer_motion": true,
+      "truncated_reason": "x",
+      "changed_rect": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "verified_t": 6,
+      "heartbeat": true,
+      "unchanged": true,
+      "delta_from_observation_id": "p",
+      "ocr_error": "ocr_unavailable"
+    },
+    {
+      "observation_id": "o",
+      "epoch": 1,
+      "captured_at_ms": 5,
+      "tree_at_ms": 4,
+      "surface": {
+        "kind": "dom_frame",
+        "origin": "https://a.example",
+        "frame_id": "f",
+        "title": "A",
+        "url": "https://a.example/x"
+      },
+      "nodes": [],
+      "mode": "semantic",
+      "complete": true
+    }
+  ],
+  "sandbox": [
+    {
+      "read_paths": [
+        "/r"
+      ],
+      "write_paths": [
+        "/w"
+      ],
+      "allowed_binaries": [
+        "sh"
+      ],
+      "denied_paths": [
+        "/d"
+      ],
+      "network_mode": "deny_all",
+      "max_timeout_ms": 5,
+      "max_output_bytes": 6
+    }
+  ],
+  "script_result": [
+    {
+      "exit_code": -1,
+      "stdout_sha256": "a",
+      "stdout_bytes": 1,
+      "stdout_truncated": true,
+      "stdout_preview": "o",
+      "stderr_sha256": "b",
+      "stderr_bytes": 2,
+      "stderr_truncated": true,
+      "stderr_preview": "e",
+      "timed_out": true,
+      "duration_ms": 3,
+      "sandbox_backend": "landlock",
+      "violations": [
+        {
+          "kind": "read",
+          "target": "/d",
+          "message": "m"
+        }
+      ]
+    }
+  ]
+}

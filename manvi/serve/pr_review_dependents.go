@@ -304,8 +304,40 @@ func (d prDependent) useLines(body []string, first int, own string) []int {
 // prSymbolSpan is a symbol's first and last line.
 type prSymbolSpan struct{ first, last int }
 
-// prNeighborEdges is the direct callers and callees of the changed symbols.
-func prNeighborEdges(ctx context.Context, b prReviewBlaster, want *mapclient.Status, seeds []mapclient.BlastSeed) (callers, callees []mapclient.Edge, failures []string) {
+func extractNeighborDegradedReason(raw jsontext.Value) string {
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return sanitizeBlastGapText(s)
+	}
+	var obj struct {
+		Code    string `json:"code"`
+		Reason  string `json:"reason"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(raw, &obj); err == nil {
+		code := sanitizeBlastGapText(obj.Code)
+		detail := sanitizeBlastGapText(cmp.Or(obj.Reason, obj.Message))
+		switch {
+		case code != "" && detail != "":
+			return code + ": " + detail
+		case code != "":
+			return code
+		case detail != "":
+			return detail
+		}
+	}
+	return "neighbors_degraded"
+}
+
+// prNeighborEdges is the direct callers and callees of the changed symbols,
+// along with any failure notices and a fail-closed completeness envelope when
+// any neighbor query fails, mismatches snapshots, truncates, or degrades.
+func prNeighborEdges(ctx context.Context, b prReviewBlaster, want *mapclient.Status, seeds []mapclient.BlastSeed) (callers, callees []mapclient.Edge, failures []string, env *mapclient.DevMapCompletenessEnvelope) {
+	var envs []mapclient.DevMapCompletenessEnvelope
+	addEnv := func(e mapclient.DevMapCompletenessEnvelope) {
+		e.Normalize()
+		envs = append(envs, e)
+	}
 	for group := range slices.Chunk(seeds, devmapext.MaxNeighborTargets) {
 		q := devmapext.Query{Kind: devmapext.QueryNeighbors, Depth: 1, Budget: prImpactEdgeBudget}
 		for _, s := range group {
@@ -318,33 +350,113 @@ func prNeighborEdges(ctx context.Context, b prReviewBlaster, want *mapclient.Sta
 		}
 		if err != nil {
 			failures = append(failures, err.Error())
+			addEnv(mapclient.DevMapCompletenessEnvelope{
+				SchemaVersion:   mapclient.CompletenessEnvelopeSchemaVersion,
+				Complete:        false,
+				WalkIncomplete:  mapclient.WalkIncompleteReason("neighbors_query_failed"),
+				DegradedReasons: []string{"neighbors_query_failed"},
+			})
 			continue
 		}
 		if why := prSameSnapshot(want, res.Index); why != "" {
 			failures = append(failures, why)
+			addEnv(mapclient.DevMapCompletenessEnvelope{
+				SchemaVersion:   mapclient.CompletenessEnvelopeSchemaVersion,
+				Complete:        false,
+				Stale:           true,
+				WalkIncomplete:  mapclient.WalkIncompleteReason("neighbors_snapshot_mismatch"),
+				DegradedReasons: []string{"neighbors_snapshot_mismatch"},
+			})
 			continue
 		}
 		type side struct {
-			Items  []mapclient.Edge `json:"items"`
-			Hidden int              `json:"hidden"`
+			Items     []mapclient.Edge `json:"items"`
+			Hidden    int              `json:"hidden"`
+			Truncated bool             `json:"truncated"`
 		}
 		var doc struct {
-			Neighbors []struct{ Callers, Callees side } `json:"neighbors"`
+			Neighbors            []struct{ Callers, Callees side }     `json:"neighbors"`
+			Truncated            bool                                  `json:"truncated"`
+			WalkIncomplete       *string                               `json:"walk_incomplete"`
+			Degraded             []jsontext.Value                      `json:"degraded"`
+			CompletenessEnvelope *mapclient.DevMapCompletenessEnvelope `json:"completeness_envelope"`
 		}
 		if err := json.Unmarshal(res.Data, &doc, json.MatchCaseInsensitiveNames(true)); err != nil || len(doc.Neighbors) == 0 {
 			failures = append(failures, "devmap neighbors returned no entries")
+			addEnv(mapclient.DevMapCompletenessEnvelope{
+				SchemaVersion:   mapclient.CompletenessEnvelopeSchemaVersion,
+				Complete:        false,
+				WalkIncomplete:  mapclient.WalkIncompleteReason("neighbors_empty_or_invalid"),
+				DegradedReasons: []string{"neighbors_empty_or_invalid"},
+			})
 			continue
 		}
-		hidden := 0
+		callerHidden, calleeHidden := 0, 0
+		truncated := doc.Truncated
 		for _, n := range doc.Neighbors {
 			callers, callees = append(callers, n.Callers.Items...), append(callees, n.Callees.Items...)
-			hidden += n.Callers.Hidden
+			callerHidden += n.Callers.Hidden
+			calleeHidden += n.Callees.Hidden
+			if n.Callers.Truncated || n.Callees.Truncated {
+				truncated = true
+			}
 		}
-		if hidden > 0 {
-			failures = append(failures, fmt.Sprintf("devmap left out %d caller edge(s)", hidden))
+		var degradedReasons []string
+		var walkIncomplete *string
+		isTruncated := truncated
+		if callerHidden > 0 {
+			failures = append(failures, fmt.Sprintf("devmap left out %d caller edge(s)", callerHidden))
+			isTruncated = true
+			walkIncomplete = mapclient.WalkIncompleteReason("neighbors_truncated")
+			degradedReasons = append(degradedReasons, "neighbors_callers_truncated")
+		}
+		if calleeHidden > 0 {
+			failures = append(failures, fmt.Sprintf("devmap left out %d callee edge(s)", calleeHidden))
+			isTruncated = true
+			walkIncomplete = mapclient.WalkIncompleteReason("neighbors_truncated")
+			degradedReasons = append(degradedReasons, "neighbors_callees_truncated")
+		}
+		if truncated && callerHidden == 0 && calleeHidden == 0 {
+			failures = append(failures, "devmap neighbors truncated")
+			walkIncomplete = mapclient.WalkIncompleteReason("neighbors_truncated")
+			degradedReasons = append(degradedReasons, "neighbors_truncated")
+		}
+		if doc.WalkIncomplete != nil {
+			if reason := sanitizeBlastGapText(*doc.WalkIncomplete); reason != "" {
+				failures = append(failures, "devmap neighbors walk incomplete: "+reason)
+				walkIncomplete = mapclient.WalkIncompleteReason(reason)
+				degradedReasons = append(degradedReasons, reason)
+			}
+		}
+		for _, rawDegraded := range doc.Degraded {
+			if reason := extractNeighborDegradedReason(rawDegraded); reason != "" {
+				failures = append(failures, "devmap neighbors degraded: "+reason)
+				degradedReasons = append(degradedReasons, reason)
+			}
+		}
+		if isTruncated || walkIncomplete != nil || len(degradedReasons) > 0 {
+			addEnv(mapclient.DevMapCompletenessEnvelope{
+				SchemaVersion:   mapclient.CompletenessEnvelopeSchemaVersion,
+				Complete:        false,
+				WalkIncomplete:  walkIncomplete,
+				Truncated:       isTruncated,
+				DegradedReasons: degradedReasons,
+			})
+		}
+		if rawEnv := sanitizeCompletenessEnvelope(doc.CompletenessEnvelope); rawEnv != nil && !rawEnv.Complete {
+			addEnv(*rawEnv)
+			if len(rawEnv.DegradedReasons) > 0 {
+				failures = append(failures, "devmap neighbors completeness envelope degraded: "+strings.Join(rawEnv.DegradedReasons, ", "))
+			} else {
+				failures = append(failures, "devmap neighbors completeness envelope incomplete")
+			}
 		}
 	}
-	return callers, callees, failures
+	if len(envs) > 0 {
+		merged := mapclient.MergeCompletenessEnvelopes(envs...)
+		env = &merged
+	}
+	return callers, callees, failures, env
 }
 
 // prSymbolLines is where every symbol of file starts and ends, by qualified

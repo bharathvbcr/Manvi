@@ -187,6 +187,21 @@ except in `no-nativetools`.
 what makes a cell reproducible; omitting `--seed` on a multi-repeat run still
 pins to `0 .. repeat-1`.
 
+### Calibration before a local sweep
+
+`--manifest bench/manifests/local-calibration-v1.json --tier local-calibration`
+runs the easy tier of the tiered manifest. `--tier` without `--manifest` is
+refused.
+
+`--pilot-tasks N` checks the first N tasks before the rest run: the sweep stops
+when their pass rate is below `--pilot-min-pass-rate` (0.15) or the share stopped
+by the step limit is above `--pilot-max-cap-share` (0.25). Episodes kept from an
+earlier run count. `--pilot-abort=false` only warns.
+
+Before a local sweep `manvibench` also checks the model server and refuses
+settings that confound a comparison; `--skip-preflight` turns that off.
+Transcripts are written for every episode unless `--transcripts=false`.
+
 ### Protocol contract and constrained tool decoding A/B
 
 The protocol stamp's required keys live in one file,

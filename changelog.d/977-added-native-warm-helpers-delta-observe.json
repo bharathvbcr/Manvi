@@ -1,0 +1,9 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "The native desktop broker keeps one helper process warm per session (at most four per broker, ended on pause, detach, cancel, timeout, transport failure or external interaction). `observe` accepts `{\"delta\":true}` and answers `unchanged:true` with `delta_from_observation_id` after one accessibility walk when the tree and window are the same, keeping the capture time of the pixels it refers to. Accessibility reads are batched on macOS and pipelined on Linux without ever reading a password value, a macOS coordinate click is refused while another window covers the target, and CI runs a live Windows qualification test.",
+  "pr": 977
+}

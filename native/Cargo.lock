@@ -363,6 +363,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "image",
+ "libc",
  "serde",
  "serde_json",
  "sha2",
@@ -376,6 +377,7 @@ dependencies = [
  "base64",
  "desktop-core",
  "image",
+ "libc",
  "serde_json",
  "tokio",
  "x11rb 0.14.0",
@@ -722,10 +724,12 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 name = "manvi-desktop"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "desktop-core",
  "desktop-linux",
  "desktop-macos",
  "desktop-windows",
+ "image",
  "libc",
  "serde",
  "serde_json",

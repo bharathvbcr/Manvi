@@ -1,0 +1,10 @@
+{
+  "kind": "added",
+  "consumers": [
+    "jarvis",
+    "cli",
+    "serve"
+  ],
+  "summary": "The desktop broker and client negotiate `screen.delta` at attach: an observation then carries only the changed screen region, or no image when nothing changed, with a whole frame every second. The client names the frame it holds with every `observe`, and the broker sends a whole frame when that is not the one it last sent, so a cancelled or refused reply cannot leave the picture wrong. Held frames are dropped on pause and detach. An observation without pixels in between keeps the held frame.",
+  "pr": 993
+}

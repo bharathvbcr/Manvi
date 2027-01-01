@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "serve"
+  ],
+  "summary": "Experimental `MANVI_EXP_AFFECTED_TESTS_GATE=1` (still off by default): moved `CARGO_TARGET_DIR` inside the in-memory private copy at `<checkout>/target`, excluded git-ignored build output directories (such as `book/`, `build/`, `dist/`, `out/`) from read-only `--ro-bind` `Keep` mounts while keeping dependency directories protected, and added an unchanged-tree baseline rerun on failing test commands that downgrades pre-existing failures to `not_run` with the baseline reason."
+}

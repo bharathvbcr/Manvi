@@ -366,6 +366,27 @@ func (g *Governor) Current() Tier {
 	return g.cur
 }
 
+// Sync aligns the governor's current tier and escalation cause with an
+// externally computed tier (such as memguard's daemon tier) and clears stale
+// hysteresis sample history so subsequent local Observe calls continue cleanly
+// from the synchronized state without re-running enter hysteresis.
+func (g *Governor) Sync(tier Tier, cause EscalationCause) {
+	if g == nil {
+		return
+	}
+	if tier == "" {
+		tier = TierClear
+	}
+	if tier == TierClear {
+		cause = EscalationCauseNone
+	} else if cause == EscalationCauseNone {
+		cause = EscalationCausePressure
+	}
+	g.cur = tier
+	g.curCause = cause
+	g.hist = nil
+}
+
 // Observe classifies snap, applies per-sensor missing-sensor escalation, and
 // advances the enter/exit hysteresis state machine.
 func (g *Governor) Observe(snap HostSnapshot) Observation {

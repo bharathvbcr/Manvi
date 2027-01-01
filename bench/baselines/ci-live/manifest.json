@@ -1,8 +1,10 @@
 {
   "schema_version": "ci-live-baseline.v1",
-  "report_file": "local-live-baseline.json",
-  "manvi_report_file": "local-live-manvi-baseline.json",
-  "commit_sha": "f13549ef90d089d9c333ba54a99f6162f90e8cfb",
+  "report_file": "v4/local-live-baseline.json",
+  "manvi_report_file": "v4/local-live-manvi-baseline.json",
+  "protocol_schema_version": 4,
+  "env_node": "gha-ubuntu-latest-cpu",
+  "commit_sha": "dea33f8f",
   "provider": "local",
   "local_runtime": "llama.cpp",
   "llama_cpp_version": "b13468",
@@ -31,12 +33,12 @@
   "local_probe_ctx": 16384,
   "coverage_audit_requested": true,
   "noise_floor": {
-    "description": "Measured across 3 seeded repeats (seeds 0, 1, 2; temperature 0.2; rotate schedule) on CPU llama-server b13468 serving Qwen2.5-0.5B-Instruct Q4_K_M. This 0.5B CPU probe validates live loopback protocol, tool decoding, token/latency stability, and loop behavior rather than large-model coding accuracy.",
-    "manvi_prompt_tokens_ci95": [4020.5, 5391.0],
-    "manvi_output_tokens_ci95": [43.0, 69.5],
-    "manvi_wall_s_ci95": [20.6, 33.0],
-    "manvi_tool_errors_ci95": [0.5, 1.0],
-    "aider_wall_s_ci95": [6.2, 6.65],
+    "description": "Measured across 3 seeded repeats (seeds 0, 1, 2; temperature 0.2; rotate schedule; --env-node gha-ubuntu-latest-cpu) on CPU llama-server b13468 serving Qwen2.5-0.5B-Instruct Q4_K_M. This 0.5B CPU probe validates live loopback protocol, tool decoding, token/latency stability, and loop behavior rather than large-model coding accuracy.",
+    "manvi_prompt_tokens_ci95": [2645.0, 5490.5],
+    "manvi_output_tokens_ci95": [19.0, 86.5],
+    "manvi_wall_s_ci95": [25.6, 45.0],
+    "manvi_tool_errors_ci95": [0.0, 0.0],
+    "aider_wall_s_ci95": [30.2, 45.0],
     "recommended_gate_thresholds": {
       "max_drop": 0.15,
       "max_prompt_tokens_increase": 0.5,
@@ -47,26 +49,30 @@
       "max_malformed_rate_increase": 0.25
     }
   },
-  "notes": "Generated from a real loopback llama-server run via scripts/local-model-server.sh (zero paid spend). Raw transcripts are intentionally excluded from git and uploaded as CI workflow artifacts.",
+  "notes": "Generated from a real loopback llama-server run via scripts/local-model-server.sh with --env-node gha-ubuntu-latest-cpu (zero paid spend). Legacy frozen v3/v4 baselines in bench/baselines/ci-live/ are preserved unmodified; active schema v4 baselines live under bench/baselines/ci-live/v4/. Raw transcripts are intentionally excluded from git and uploaded as CI workflow artifacts.",
   "solvable_tier": {
-    "report_file": "local-solvable-baseline.json",
-    "tasks_dir": "bench/ci/solvable-tasks",
+    "report_file": "v4/local-solvable-baseline.json",
+    "tasks_dir": "bench/ci/solvable-tasks-v2",
     "tasks": [
-      "addfix",
-      "kvspec"
+      "clampfn",
+      "kvspec",
+      "revfn",
+      "subfn"
     ],
     "harnesses": [
       "manvi"
     ],
-    "repeat_count": 3,
+    "repeat_count": 5,
     "seed_base": 0,
     "temperature": 0.2,
     "core_tools_only": true,
     "max_steps": 4,
     "timeout_s": 45,
     "local_probe_ctx": 16384,
-    "measured_pass_rate": 0.5,
+    "env_node": "gha-ubuntu-latest-cpu",
+    "measured_pass_rate": 0.6,
     "coverage_audit_skipped": false,
+    "zero_width_fraction": 0.0102,
     "recommended_gate_thresholds": {
       "max_drop": 0.15,
       "max_prompt_tokens_increase": 0.5,
@@ -76,6 +82,6 @@
       "max_tool_errors_increase": 0.5,
       "max_malformed_rate_increase": 0.25
     },
-    "description": "Calibrated zero-spend CPU small-model slice on the SHA-pinned Qwen2.5-0.5B-Instruct Q4_K_M loopback llama-server achieving 50.0% pass rate (3/6 episodes) and non-skipped Monte-Carlo coverage auditing so pass-rate regression gating (--max-drop 0.15 without --allow-zero-pass-baseline) is mathematically active in nightly CI."
+    "description": "Calibrated harness-neutral zero-spend CPU small-model slice (4 tasks x 5 repeats) on the SHA-pinned Qwen2.5-0.5B-Instruct Q4_K_M loopback llama-server with --env-node gha-ubuntu-latest-cpu achieving 60.0% pass rate (12/20 episodes, 95% CI [50.0%, 70.0%]), non-zero variance across repeats (degenerate_intervals empty), and non-skipped Monte-Carlo coverage auditing (zero_width_fraction 0.0102) so strict stochastic pass-rate regression gating (--max-drop 0.15 without --allow-drift, --wire-probe-only, or --allow-zero-pass-baseline) is mathematically active in nightly CI."
   }
 }

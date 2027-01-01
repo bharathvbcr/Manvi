@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"image/png"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -56,7 +57,7 @@ func TestSensitiveInputTargetsNamesTheWrittenControlOnly(t *testing.T) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
 	for i := range want {
-		if got[i] != want[i] {
+		if !reflect.DeepEqual(got[i], want[i]) {
 			t.Fatalf("rung %d: got %+v, want %+v", i, got[i], want[i])
 		}
 	}
@@ -94,7 +95,7 @@ func TestSensitiveInputNodeIsMaskedWhenTheApplicationReformatsTheSecret(t *testi
 	opts := RunOptions{
 		Program: compileSensitiveEntry(t), Desktop: d,
 		Inputs:   map[string]workflow.Value{"card": {Type: "string", Text: secret}},
-		Session:  Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window},
+		Session:  Session{ID: "session", RunID: "run", Epoch: 1, Surface: o.Surface},
 		OnRecord: func(r Record) error { records = append(records, r); return nil },
 	}
 	ctx := safetyContext(t)

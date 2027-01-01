@@ -54,15 +54,26 @@ func judgeFrame(frame string) (preamble bool, failure *transport.Error) {
 		kind = name
 	}
 	if kind == EventError || name == EventError || ev.Error != nil {
-		message := "unspecified"
-		retryable := false
 		if ev.Error != nil {
-			message = ev.Error.Type + ": " + ev.Error.Message
-			retryable = retryableErrorType(ev.Error.Type)
+			return false, streamErrorFailure(ev.Error.Type, ev.Error.Message)
 		}
-		return false, transport.StreamFailure(Name, "stream error: "+message, 0, retryable)
+		return false, streamErrorFailure("", "")
 	}
 	return kind == EventMessageStart || kind == EventPing, nil
+}
+
+// streamErrorFailure classifies an Anthropic SSE error frame into a typed
+// in-stream *transport.Error. Used by both preflight and post-preflight stream
+// decoding so transient overloads and permanent refusals (including
+// context-length overflows) carry identical classification.
+func streamErrorFailure(errType, errMsg string) *transport.Error {
+	message := "unspecified"
+	retryable := false
+	if errType != "" || errMsg != "" {
+		message = errType + ": " + errMsg
+		retryable = retryableErrorType(errType)
+	}
+	return transport.StreamFailure(Name, "stream error: "+message, 0, retryable)
 }
 
 // retryableErrorType reports whether an in-stream error type is a transient

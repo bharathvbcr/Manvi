@@ -1,0 +1,9 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "waylode",
+    "serve"
+  ],
+  "summary": "Refusals for host pressure now carry one consistent reason, cause and retry delay whether memguard, the host resource steward or a held queue refused. A memguard daemon speaking an unsupported schema is refused as a non-retryable `E_DEPENDENCY`, and an unreadable disk sensor is reported as `host_sensor_unavailable` rather than as pressure.",
+  "pr": 953
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "With `MANVI_FORGE_OFFLOAD` on, a heavy `MANVI_VERIFY_COMMAND` runs through `forge-route` like an agent's own commands, at `gate` priority, and runs locally when Forge hands it back. Mac build lease requests also carry the repository, commit, subdirectory and a workload key when the checkout is clean; brokers that do not know these fields are asked again without them.",
+  "pr": 1011
+}

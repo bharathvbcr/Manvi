@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
+	"github.com/bharathvbcr/Manvi/manvi/internal/proctree"
 )
 
 // Bounds on one child.
@@ -344,11 +345,8 @@ func (w *Workspace) exec(ctx context.Context, program string, args, env []string
 	cmd.WaitDelay = waitDelay
 
 	start := time.Now()
-	err := cmd.Run()
-	if cmd.Process != nil {
-		// A grandchild the command left behind must not outlive the segment.
-		proc.KillGroup(cmd.Process.Pid)
-	}
+	// A grandchild the command leaves behind must not outlive the segment.
+	err := proctree.Run(cmd)
 	res := Result{Argv: slices.Clone(args), Truncated: out.cut, Duration: time.Since(start), Output: w.clean(out)}
 	if cmd.ProcessState != nil {
 		res.Exit = cmd.ProcessState.ExitCode()

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -38,7 +39,7 @@ func (d *testDesktop) Resolve(_ context.Context, _ Session, _ string, selector S
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for _, n := range d.observation.Nodes {
-		if n.Name == selector.Name {
+		if n.Name == selector.Name || (selector.Name == "" && len(selector.NativePath) > 0 && slices.Equal(n.Handle.osPath(), selector.NativePath)) {
 			return n, nil
 		}
 	}
@@ -107,7 +108,7 @@ func runFixture(t *testing.T, change bool) (RunOptions, *testDesktop) {
 		t.Fatal(err)
 	}
 	d := &testDesktop{observation: o}
-	return RunOptions{Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window}}, d
+	return RunOptions{Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Surface: o.Surface}}, d
 }
 
 func TestRunnerCompletesWithFreshObservationAndNoModel(t *testing.T) {

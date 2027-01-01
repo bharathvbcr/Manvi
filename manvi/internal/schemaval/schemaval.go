@@ -51,6 +51,13 @@ type kindRequired struct {
 
 func (kindRequired) isErrorKind() {}
 
+type kindDependentRequired struct {
+	Property string
+	Missing  []string
+}
+
+func (kindDependentRequired) isErrorKind() {}
+
 type kindAdditionalProperties struct {
 	Properties []string
 }
@@ -199,18 +206,19 @@ type schemaNode struct {
 	enumVals []any
 
 	// Object keywords
-	propKeys            []string // sorted keys of properties
-	properties          map[string]*schemaNode
-	patternProperties   []patternProp
-	required            []string
-	dependentRequired   map[string][]string
-	hasAdditionalProps  bool
-	additionalPropsBool *bool
-	additionalPropsNode *schemaNode
-	hasMinProperties    bool
-	minProperties       int
-	hasMaxProperties    bool
-	maxProperties       int
+	propKeys              []string // sorted keys of properties
+	properties            map[string]*schemaNode
+	patternProperties     []patternProp
+	required              []string
+	dependentRequiredKeys []string // sorted keys of dependentRequired
+	dependentRequired     map[string][]string
+	hasAdditionalProps    bool
+	additionalPropsBool   *bool
+	additionalPropsNode   *schemaNode
+	hasMinProperties      bool
+	minProperties         int
+	hasMaxProperties      bool
+	maxProperties         int
 
 	// Array keywords
 	prefixItems []*schemaNode
@@ -443,8 +451,14 @@ func (c *compiler) compileObjectSchema(node *schemaNode, obj map[string]any, ptr
 		if !ok {
 			return fmt.Errorf("dependentRequired at %s must be an object", ptr)
 		}
-		depReq := make(map[string][]string, len(depMap))
-		for k, rawList := range depMap {
+		keys := make([]string, 0, len(depMap))
+		for k := range depMap {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		depReq := make(map[string][]string, len(keys))
+		for _, k := range keys {
+			rawList := depMap[k]
 			arr, ok := rawList.([]any)
 			if !ok {
 				return fmt.Errorf("dependentRequired[%q] at %s must be an array", k, ptr)
@@ -459,6 +473,7 @@ func (c *compiler) compileObjectSchema(node *schemaNode, obj map[string]any, ptr
 			}
 			depReq[k] = reqs
 		}
+		node.dependentRequiredKeys = keys
 		node.dependentRequired = depReq
 	}
 
@@ -1655,6 +1670,34 @@ func (n *schemaNode) validateObject(obj map[string]any, loc []string) []*Validat
 		}
 	}
 
+	for _, trigger := range n.dependentRequiredKeys {
+		if _, ok := obj[trigger]; !ok {
+			continue
+		}
+		var missing []string
+		var seen map[string]struct{}
+		for _, req := range n.dependentRequired[trigger] {
+			if _, ok := obj[req]; ok {
+				continue
+			}
+			if seen == nil {
+				seen = make(map[string]struct{}, len(n.dependentRequired[trigger]))
+			}
+			if _, dup := seen[req]; dup {
+				continue
+			}
+			seen[req] = struct{}{}
+			missing = append(missing, req)
+		}
+		if len(missing) > 0 {
+			errs = append(errs, &ValidationError{
+				InstanceLocation: cloneLoc(loc),
+				SchemaLocation:   n.ptr,
+				Kind:             kindDependentRequired{Property: trigger, Missing: missing},
+			})
+		}
+	}
+
 	// Validate declared properties in deterministic sorted order.
 	for _, k := range n.propKeys {
 		val, ok := obj[k]
@@ -2161,6 +2204,17 @@ func FormatLeaf(ve *ValidationError, cs *CompiledSchema) string {
 			return fmt.Sprintf("missing required %s %s", noun, strings.Join(quoted, ", "))
 		}
 		return fmt.Sprintf("%s: missing required %s %s", path, noun, strings.Join(quoted, ", "))
+	case kindDependentRequired:
+		missing := slicesCloneSorted(k.Missing)
+		quoted := quoteStrings(missing)
+		noun := "field"
+		if len(quoted) > 1 {
+			noun = "fields"
+		}
+		if path == "" {
+			return fmt.Sprintf("property %q requires %s %s", k.Property, noun, strings.Join(quoted, ", "))
+		}
+		return fmt.Sprintf("%s: property %q requires %s %s", path, k.Property, noun, strings.Join(quoted, ", "))
 	case kindAdditionalProperties:
 		extra := slicesCloneSorted(k.Properties)
 		quoted := quoteStrings(extra)

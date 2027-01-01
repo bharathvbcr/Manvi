@@ -1,0 +1,10 @@
+{
+  "kind": "added",
+  "consumers": [
+    "jarvis",
+    "cli",
+    "serve"
+  ],
+  "summary": "Computer-use runs take `RunOptions.Hints` learned from earlier runs (rung order, `native_path` and visual fallbacks, a bounded first wait, read-only recoveries) and a `ReadOnlyAllowlist` for what a recovery may press. Selectors gain `native_path` and a `backend` envelope for elements another worker resolves, which replaces the unreleased `css_selector`, `shadow_path` and `frame_origin` fields of `computer.Selector`. Visual anchors can opt into bounded tolerance for another DPI scale, small colour differences and similarity. `scale_tolerance` is at most 1. A read-only target or recovery needs a name or an identifier: a tree position does not say what a control does. `strategy_index` is the position that was tried, and `ladder_rung` the compiled rung when the two differ. A control that only a learned fallback finds is masked like the reviewed one when a sensitive input is written into it; a host that sanitizes outside a run passes the hints to `computer.EffectivePolicy`.",
+  "pr": 992
+}

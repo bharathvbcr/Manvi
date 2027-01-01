@@ -193,6 +193,63 @@ func (m *ManviSession) Effective() Effective {
 	return m.effective.clone()
 }
 
+// SetModel updates the active local model on an initialized ManviSession so the
+// next turn runs against the newly selected model without restarting the thread.
+func (m *ManviSession) SetModel(ctx context.Context, model string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return "", errors.New("manvi session model must be non-empty")
+	}
+
+	m.mu.Lock()
+	if m.closed.Load() || m.ctx.Err() != nil {
+		m.mu.Unlock()
+		return "", ErrSessionClosed
+	}
+	if !m.ready || (m.wire == nil && m.loop == nil) {
+		m.mu.Unlock()
+		return "", errors.New("manvi session is not initialized")
+	}
+	if m.started && !m.finished {
+		m.mu.Unlock()
+		return "", ErrTurnInFlight
+	}
+	wire := m.wire
+	if wire == nil {
+		m.model = model
+		m.effective.Model = model
+		m.loop.SetModel(model)
+		m.mu.Unlock()
+		return model, nil
+	}
+	m.mu.Unlock()
+
+	raw, err := m.callWorker(ctx, manviMethodSetModel, manviWorkerSetModelParams{Model: model})
+	if err != nil {
+		return "", err
+	}
+	var res manviWorkerSetModelResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return "", fmt.Errorf("decode manvi worker set_model result: %w", err)
+	}
+	applied := strings.TrimSpace(res.Model)
+	if applied == "" {
+		applied = model
+	}
+	m.mu.Lock()
+	m.model = applied
+	if res.Effective.Model != "" {
+		m.effective = res.Effective
+	} else {
+		m.effective.Model = applied
+	}
+	m.mu.Unlock()
+	return applied, nil
+}
+
 func (m *ManviSession) callWorker(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	rawParams, err := json.Marshal(params)
 	if err != nil {

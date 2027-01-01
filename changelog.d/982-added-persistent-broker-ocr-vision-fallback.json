@@ -1,0 +1,9 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "`manvi-desktop` blacks out password fields in every image it returns, and reads the text of a window whose accessibility tree says little with the recognizer of the machine (Vision, `Windows.Media.Ocr`, or an installed `tesseract`), after also hiding the `protected_regions` given at attach. Recognized text appears as nodes with `source: \"ocr_text\"` that accept only an approved click, which first checks that the pixels are unchanged; without a recognizer the observation stands and reports `ocr_error`. The host also hides recognized text that lies over a control its privacy policy protects, or whose place is not known while there is one. A node that the platform calls a password field says `secure`, and its value never leaves the broker.",
+  "pr": 982
+}

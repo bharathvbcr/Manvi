@@ -1,0 +1,12 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "waylode",
+    "serve"
+  ],
+  "summary": "Added optional `serve.state` and `work.runs.managed.queue` operations to `contracts/serve.ops.schema.json` alongside additive structured Forge occupancy fields (`updated_at`, `slots_in_force`, `queue_depth`, `running`).",
+  "migration_steps": [
+    "No action is needed to keep working: existing `serve.status`, `host.resources.status`, and `work.runs.managed.continue` contracts are unchanged. Re-vendor `contracts/serve.ops.schema.json` when adopting `serve.state` or `work.runs.managed.queue`."
+  ],
+  "pr": 1010
+}

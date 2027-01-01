@@ -28,8 +28,8 @@ func TestEnvelopeGoldenStateFixture(t *testing.T) {
 		t.Fatalf("read golden state_v1.json: %v", err)
 	}
 	var snap HostSnapshot
-	if err := DecodeEnvelope(raw, KindHostSnapshot, &snap); err != nil {
-		t.Fatalf("DecodeEnvelope(state_v1.json): %v", err)
+	if err := DecodeEnvelopeStrict(raw, KindHostSnapshot, &snap); err != nil {
+		t.Fatalf("DecodeEnvelopeStrict(state_v1.json): %v", err)
 	}
 	if snap.SchemaVersion != SchemaVersion || snap.Kind != KindHostSnapshot {
 		t.Fatalf("envelope = (%d, %q), want (%d, %q)", snap.SchemaVersion, snap.Kind, SchemaVersion, KindHostSnapshot)
@@ -44,8 +44,8 @@ func TestEnvelopeGoldenStateFixture(t *testing.T) {
 		t.Fatalf("MarshalEnvelope: %v", err)
 	}
 	var roundTrip HostSnapshot
-	if err := DecodeEnvelope(out, KindHostSnapshot, &roundTrip); err != nil {
-		t.Fatalf("round-trip DecodeEnvelope: %v", err)
+	if err := DecodeEnvelopeStrict(out, KindHostSnapshot, &roundTrip); err != nil {
+		t.Fatalf("round-trip DecodeEnvelopeStrict: %v", err)
 	}
 	if roundTrip.SchemaVersion != SchemaVersion || roundTrip.Kind != KindHostSnapshot {
 		t.Fatalf("round-trip envelope = (%d, %q)", roundTrip.SchemaVersion, roundTrip.Kind)
@@ -73,22 +73,76 @@ func TestEnvelopeGoldenStateFixture(t *testing.T) {
 	}
 }
 
-func TestEnvelopeRejectsUnknownFieldsAndBadVersionLoudly(t *testing.T) {
+func TestDecodeEnvelopeForwardCompatAndStrictHelper(t *testing.T) {
 	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
 
-	t.Run("unknown_field_in_state_file", func(t *testing.T) {
+	t.Run("accepts_unknown_additive_field_in_v1_envelope", func(t *testing.T) {
+		raw := []byte(`{"schema_version":1,"kind":"host_snapshot","tier":"elevated","raw_tier":"elevated","reasons":["pressure_level=2 (elevated)"],"sampled_at_unix_ms":1797336000000,"future_additive_metric":{"nested":true},"extra_flag":123}`)
+		var snap HostSnapshot
+		if err := DecodeEnvelope(raw, KindHostSnapshot, &snap); err != nil {
+			t.Fatalf("DecodeEnvelope(additive field) = %v, want nil", err)
+		}
+		if !snap.HasDaemonTier() || snap.Tier != TierElevated || snap.RawTier != TierElevated {
+			t.Fatalf("decoded snapshot = %+v, want HasDaemonTier()==true and tier=elevated", snap)
+		}
+
+		// Strict helper still catches unknown fields for golden/contract tests.
+		var strictSnap HostSnapshot
+		if err := DecodeEnvelopeStrict(raw, KindHostSnapshot, &strictSnap); !errors.Is(err, ErrUnknownField) {
+			t.Fatalf("DecodeEnvelopeStrict(additive field) = %v, want ErrUnknownField", err)
+		}
+
+		// ReadSnapshotFresh also accepts the forward-compatible v1 file with zero warnings.
 		logs := captureSlog(t)
 		p := filepath.Join(t.TempDir(), "state.json")
-		raw := `{"schema_version":1,"kind":"host_snapshot","sampled_at_unix_ms":1797336000000,"unexpected_field":123}`
+		if err := os.WriteFile(p, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, fresh, err := ReadSnapshotFresh(p, now, DefaultMaxAge)
+		if err != nil || !fresh {
+			t.Fatalf("ReadSnapshotFresh(additive field) = (fresh=%v, err=%v), want fresh and nil err", fresh, err)
+		}
+		if !got.HasDaemonTier() || got.Tier != TierElevated {
+			t.Fatalf("ReadSnapshotFresh tier = %q (HasDaemonTier=%v), want elevated", got.Tier, got.HasDaemonTier())
+		}
+		if logs.Len() != 0 {
+			t.Fatalf("expected zero warning logs on forward-compatible v1 payload, got: %q", logs.String())
+		}
+	})
+
+	t.Run("rejects_invalid_tier_with_unknown_field_present", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "state.json")
+		raw := `{"schema_version":1,"kind":"host_snapshot","tier":"bogus","sampled_at_unix_ms":1797336000000,"future_additive_metric":1}`
 		if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		_, fresh, err := ReadSnapshotFresh(p, now, DefaultMaxAge)
-		if fresh || !errors.Is(err, ErrUnknownField) {
-			t.Fatalf("ReadSnapshotFresh(unknown field) = (fresh=%v, err=%v), want ErrUnknownField", fresh, err)
+		if fresh || !errors.Is(err, ErrUnsupportedSchemaVersion) {
+			t.Fatalf("ReadSnapshotFresh(invalid tier) = (fresh=%v, err=%v), want ErrUnsupportedSchemaVersion", fresh, err)
 		}
-		if !strings.Contains(logs.String(), "unexpected_field") && !strings.Contains(logs.String(), "unknown") {
-			t.Fatalf("expected loud log entry for unknown field, got: %q", logs.String())
+	})
+
+	t.Run("rejects_bad_version_and_wrong_kind_even_with_unknown_field", func(t *testing.T) {
+		var snap HostSnapshot
+		badVer := []byte(`{"schema_version":2,"kind":"host_snapshot","sampled_at_unix_ms":1797336000000,"future_field":1}`)
+		if err := DecodeEnvelope(badVer, KindHostSnapshot, &snap); !errors.Is(err, ErrUnsupportedVersion) {
+			t.Fatalf("DecodeEnvelope(v2 + unknown) = %v, want ErrUnsupportedVersion", err)
+		}
+		wrongKind := []byte(`{"schema_version":1,"kind":"forge_status","sampled_at_unix_ms":1797336000000,"future_field":1}`)
+		if err := DecodeEnvelope(wrongKind, KindHostSnapshot, &snap); !errors.Is(err, ErrUnexpectedKind) {
+			t.Fatalf("DecodeEnvelope(wrong kind + unknown) = %v, want ErrUnexpectedKind", err)
+		}
+	})
+}
+
+func TestEnvelopeRejectsUnknownFieldsAndBadVersionLoudly(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+
+	t.Run("strict_decoder_rejects_unknown_field", func(t *testing.T) {
+		raw := []byte(`{"schema_version":1,"kind":"host_snapshot","sampled_at_unix_ms":1797336000000,"unexpected_field":123}`)
+		var snap HostSnapshot
+		if err := DecodeEnvelopeStrict(raw, KindHostSnapshot, &snap); !errors.Is(err, ErrUnknownField) {
+			t.Fatalf("DecodeEnvelopeStrict(unknown field) = %v, want ErrUnknownField", err)
 		}
 	})
 
@@ -196,4 +250,51 @@ func TestReadSnapshotFreshRejectsFutureTimestampAndUntrustedFile(t *testing.T) {
 			t.Fatalf("ValidateTrustedFileInfo(foreign uid) = %v, want ErrUntrustedFile", err)
 		}
 	})
+
+	t.Run("local_state_file_rejects_small_forward_skew", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "state.json")
+		if err := WriteSnapshotAtomic(p, calmSnap(now.Add(time.Millisecond))); err != nil {
+			t.Fatalf("WriteSnapshotAtomic: %v", err)
+		}
+		_, fresh, err := ReadSnapshotFresh(p, now, DefaultMaxAge)
+		if fresh || !errors.Is(err, ErrFutureTimestamp) {
+			t.Fatalf("ReadSnapshotFresh(+1ms) = (fresh=%v, err=%v), want ErrFutureTimestamp", fresh, err)
+		}
+	})
+}
+
+func TestCheckRemoteTimestamp(t *testing.T) {
+	if MaxCrossHostClockSkew != 5*time.Second {
+		t.Fatalf("MaxCrossHostClockSkew = %s, want 5s", MaxCrossHostClockSkew)
+	}
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name    string
+		ts      time.Time
+		wantErr bool
+	}{
+		{name: "zero_timestamp_ignored", ts: time.Time{}, wantErr: false},
+		{name: "past_1s_accepted", ts: now.Add(-time.Second), wantErr: false},
+		{name: "0s_skew_accepted", ts: now, wantErr: false},
+		{name: "900ms_skew_accepted", ts: now.Add(900 * time.Millisecond), wantErr: false},
+		{name: "5s_skew_accepted", ts: now.Add(MaxCrossHostClockSkew), wantErr: false},
+		{name: "5s_plus_1ns_skew_rejected", ts: now.Add(MaxCrossHostClockSkew + time.Nanosecond), wantErr: true},
+		{name: "6s_skew_rejected", ts: now.Add(6 * time.Second), wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := CheckRemoteTimestamp(tc.ts, now)
+			if tc.wantErr {
+				if !errors.Is(err, ErrFutureTimestamp) {
+					t.Fatalf("CheckRemoteTimestamp(%s, %s) = %v, want wrapped ErrFutureTimestamp", tc.ts, now, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("CheckRemoteTimestamp(%s, %s) = %v, want nil", tc.ts, now, err)
+			}
+		})
+	}
 }

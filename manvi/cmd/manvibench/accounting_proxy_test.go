@@ -684,3 +684,96 @@ func TestToolErrorsNobodyCouldSeeAreNotRecordedAsZero(t *testing.T) {
 		t.Error("the Anthropic format marks errors, so none is a count of 0")
 	}
 }
+
+func TestAccountingProxyUniformWireToolErrorRubric(t *testing.T) {
+	var step int
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		step++
+		switch r.URL.Path {
+		case "/v1/chat/completions":
+			if step == 1 {
+				// 1 valid call, 1 malformed JSON args, 1 unknown tool name.
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{
+					"id":"c1",
+					"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[
+						{"id":"tc1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"calc.py\"}"}},
+						{"id":"tc2","type":"function","function":{"name":"read_file","arguments":"{\"path\":"}},
+						{"id":"tc3","type":"function","function":{"name":"nonexistent_tool","arguments":"{}"}}
+					]}}]
+				}`))
+				return
+			}
+			// HTTP 400 protocol rejection for malformed tool schema/call.
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"invalid tool_calls arguments JSON"}}`))
+		case "/v1/responses":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"id":"r1",
+				"output":[
+					{"type":"function_call","id":"fc1","name":"read_file","arguments":"{\"path\":\"notes.txt\"}"},
+					{"type":"function_call","id":"fc2","name":"read_file","arguments":"{bad-json"}
+				]
+			}`))
+		case "/v1/messages":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu1\",\"name\":\"read_file\"}}\n\n")
+			_, _ = fmt.Fprint(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\"}}\n\n")
+			_, _ = fmt.Fprint(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	proxy, err := startAccountingProxy(context.Background(), accountingProxyConfig{
+		UpstreamBaseURL: upstream.URL + "/v1",
+		MaxSteps:        10,
+	})
+	if err != nil {
+		t.Fatalf("startAccountingProxy: %v", err)
+	}
+	defer func() { _ = proxy.Close() }()
+
+	post := func(path, body string) {
+		t.Helper()
+		resp, err := http.Post(proxy.URL()+path, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		_, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+	}
+
+	// Step 1: OpenAI Chat with declared tool "read_file" + plain-text tool result error in history.
+	post("/chat/completions", `{
+		"model":"m",
+		"tools":[{"type":"function","function":{"name":"read_file"}}],
+		"messages":[
+			{"role":"user","content":"go"},
+			{"role":"tool","tool_call_id":"prev_err","content":"Error: file not found"},
+			{"role":"tool","tool_call_id":"prev_ok","content":"def double(x): return x * 2"}
+		]
+	}`)
+	// Step 2: OpenAI Chat 400 tool protocol rejection.
+	post("/chat/completions", `{"model":"m","messages":[{"role":"user","content":"retry"}]}`)
+	// Step 3: OpenAI Responses with 1 valid + 1 malformed JSON arguments.
+	post("/responses", `{"model":"m","tools":[{"type":"function","name":"read_file"}],"input":[]}`)
+	// Step 4: Anthropic Messages SSE with malformed streamed input_json_delta.
+	post("/messages", `{"model":"m","stream":true,"tools":[{"name":"read_file"}],"messages":[]}`)
+
+	snap := proxy.Snapshot()
+	if !snap.SawToolDefinitions {
+		t.Errorf("SawToolDefinitions = false, want true")
+	}
+	// ToolCalls: 3 (OpenAI Chat) + 2 (OpenAI Responses) + 1 (Anthropic SSE) = 6.
+	if snap.ToolCalls != 6 {
+		t.Errorf("ToolCalls = %d, want 6", snap.ToolCalls)
+	}
+	// ToolErrors: 1 (prev_err plain text) + 2 (Chat malformed+unknown) + 1 (HTTP 400 reject) + 1 (Responses malformed) + 1 (Anthropic SSE malformed) = 6.
+	if snap.ToolErrors != 6 {
+		t.Errorf("ToolErrors = %d, want 6", snap.ToolErrors)
+	}
+}

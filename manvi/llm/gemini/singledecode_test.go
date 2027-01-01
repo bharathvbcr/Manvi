@@ -251,6 +251,7 @@ var adversarialFrames = []struct{ event, data string }{
 	{"step.delta", `{"index":1,"delta":{"type":"arguments","arguments":"\"un"},"event_type":"step.delta"}`},
 	{"step.start", `{"index":0,"step":{"type":"thought"},"event_type":"step.delta"}`},
 	{"", `{"index":0,"delta":{"type":"text","text":"unnamed"},"event_type":"step.delta"}`},
+	{"step.start", `{"index":0,"step":{"type":"function_call","name":"list_dir","arguments":{"path":"."}},"event_type":"step.start"}`},
 	{"error", `{"error":{"message":"overloaded","code":"unavailable"},"event_type":"error"}`},
 	{"error", `{"error":{"message":5},"event_type":"error"}`},
 	{"step.delta", `{"index":0,"delta":{"type":"text","text":"x"},"event_type":"step.delta","unknown":{"deep":[1,{"a":null}]}}`},
@@ -265,6 +266,18 @@ func frameStream(event, data string) string {
 	fmt.Fprintf(&b, "data: %s\n\n", data)
 	b.WriteString(coda)
 	return b.String()
+}
+
+// drainBothWays reads one body through the single pass and through the two
+// passes. A call that arrives without an id is given one from a process-wide
+// counter, so both reads start it at the same number; otherwise every such
+// frame reads as a difference.
+func drainBothWays(t *testing.T, body string) (once, twice decodeRun) {
+	t.Helper()
+	start := anonCallSeq.Load()
+	once = drainFrames(t, body, false)
+	anonCallSeq.Store(start)
+	return once, drainFrames(t, body, true)
 }
 
 // TestOneDecodeMatchesTwo holds the single-pass decode to the two-pass decode
@@ -290,8 +303,7 @@ func TestOneDecodeMatchesTwo(t *testing.T) {
 
 	for name, body := range corpus {
 		t.Run(name, func(t *testing.T) {
-			twice := drainFrames(t, body, true)
-			once := drainFrames(t, body, false)
+			once, twice := drainBothWays(t, body)
 			if !reflect.DeepEqual(once.errs, twice.errs) {
 				t.Errorf("errors differ:\none:  %q\ntwo:  %q", once.errs, twice.errs)
 			}
@@ -350,8 +362,7 @@ func FuzzOneDecodeMatchesTwo(f *testing.F) {
 			t.Skip("a line break would split the frame into SSE fields of its own")
 		}
 		body := frameStream(event, data)
-		twice := drainFrames(t, body, true)
-		once := drainFrames(t, body, false)
+		once, twice := drainBothWays(t, body)
 		if !reflect.DeepEqual(once, twice) {
 			t.Errorf("one decode and two disagree on %q / %s:\none: %+v\ntwo: %+v", event, data, once, twice)
 		}

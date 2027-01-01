@@ -88,11 +88,14 @@ func applyPermissionMode(reg *flags.Registry, rawMode string) error {
 }
 
 // readOnlyTools returns a subset of r containing only tools marked ReadOnly.
+// It is the same agent's surface, so it keeps r's claim verifier.
 func readOnlyTools(r *tools.Registry) *tools.Registry {
 	if r == nil {
 		return nil
 	}
-	return r.Subset(func(t tools.Tool) bool { return t.ReadOnly })
+	sub := r.Subset(func(t tools.Tool) bool { return t.ReadOnly })
+	sub.SetClaimVerifier(r.ClaimVerifier())
+	return sub
 }
 
 // validateYoloPermissionModeConflict fails closed when --yolo is combined with

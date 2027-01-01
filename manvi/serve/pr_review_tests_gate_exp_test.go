@@ -297,6 +297,8 @@ func TestTestsRanNeedsATest(t *testing.T) {
 		{"go", "ok  \tm/a\t0.004s [no tests to run]\n", false},
 		{"go", "?   \tm/integ\t[no test files]\nok  \tm/a\t0.004s\n", true},
 		{"pytest", "3 skipped in 0.01s", false},
+		{"pytest", ".s                                  [100%]\n", true},
+		{"pytest", "ss                                  [100%]\n", false},
 		{"pytest", "\x1b[32m\x1b[1m1017 passed\x1b[0m, 2 skipped in 7.58s", true},
 		{"sh", " \x1b[2m      Tests \x1b[22m \x1b[1m\x1b[32m3598 passed\x1b[39m\x1b[22m (3598)\n", true},
 		{"sh", "No test files found, exiting with code 0\n", false},
@@ -363,4 +365,325 @@ func TestAffectedTestsGateRunsAFixWithoutShowingItsWorktree(t *testing.T) {
 	if res := affectedTestsGateRunner(wt, repo)(t.Context(), wt, []string{"go", "test", "-count=1", "."}, 4*time.Minute); res.ExitCode != 0 || res.Err != nil {
 		t.Fatalf("exit %d (%v): %s", res.ExitCode, res.Err, res.Output)
 	}
+}
+
+func TestAffectedTestsGateBuildEnvUsesInTreeCargoTargetDir(t *testing.T) {
+	t.Parallel()
+	checkout := filepath.Join(t.TempDir(), "mdbook")
+	env := affectedTestsGateBuildEnv(checkout)
+	wantTarget := "CARGO_TARGET_DIR=" + filepath.Join(checkout, "target")
+	if !slices.Contains(env, wantTarget) {
+		t.Fatalf("affectedTestsGateBuildEnv(%q) = %v; want %q", checkout, env, wantTarget)
+	}
+	if slices.Contains(env, "CARGO_TARGET_DIR="+affectedTestsGateScratch+"/target") {
+		t.Fatalf("CARGO_TARGET_DIR must not point outside the checkout private copy: %v", env)
+	}
+	if !slices.Contains(env, "GOCACHE="+affectedTestsGateScratch+"/go-build") {
+		t.Fatalf("GOCACHE missing from build env: %v", env)
+	}
+}
+
+func TestPlanPrivateCopyExcludesIgnoredBuildOutputDirs(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	write := func(name, text string) {
+		t.Helper()
+		p := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git := func(args ...string) {
+		t.Helper()
+		if out, err := exec.CommandContext(t.Context(), "git", append([]string{"-C", root, "-c", "user.name=t", "-c", "user.email=t@t"}, args...)...).CombinedOutput(); err != nil { //nolint:gosec // G204: literal git; test arguments
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	write(".gitignore", "book/\nbuild/\ndist/\ndeps/\nnode_modules/\ntarget/\n")
+	write("Cargo.toml", crateManifest("mdbook-like", ""))
+	write("src/lib.rs", "pub fn ok() -> bool { true }\n")
+	write("_fixture/certs/test.pem", "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n")
+	git("init", "-q")
+	git("add", "-A")
+	git("commit", "-qm", "init")
+
+	// Pre-existing ignored build outputs and dependency directories on host.
+	write("book/index.html", "<html>stale</html>")
+	write("build/out.txt", "stale")
+	write("dist/app.js", "stale")
+	write("target/debug/bin", "stale")
+	write("deps/lib.txt", "installed")
+	write("node_modules/pkg/index.js", "installed")
+
+	names, private, err := planPrivateCopy(t.Context(), root, root, false)
+	if err != nil {
+		t.Fatalf("planPrivateCopy: %v", err)
+	}
+	for _, excluded := range []string{"book", "build", "dist", "target"} {
+		if slices.Contains(private.Keep, excluded) || slices.Contains(private.Aside, excluded) {
+			t.Errorf("ignored build output %q should not be mounted read-only (Keep=%v Aside=%v)", excluded, private.Keep, private.Aside)
+		}
+	}
+	if !slices.Contains(private.Keep, "deps") {
+		t.Errorf("dependency dir deps should stay in Keep: %v", private.Keep)
+	}
+	if !slices.Contains(private.Aside, "node_modules") {
+		t.Errorf("node_modules should stay in Aside: %v", private.Aside)
+	}
+	if !slices.Contains(private.Keep, ".git") {
+		t.Errorf(".git should stay in Keep: %v", private.Keep)
+	}
+	if slices.Contains(names, "_fixture/certs/test.pem") {
+		t.Errorf("tracked *.pem fixture must stay filtered by FindSecretPaths pending owner security approval")
+	}
+}
+
+func TestAffectedTestsGateRunnerInTreeTargetAndIgnoredBook(t *testing.T) {
+	work, err := os.MkdirTemp("", "manvi-gate-book-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(work) })
+	checkout := filepath.Join(work, "repo")
+	write := func(name, text string) {
+		t.Helper()
+		p := filepath.Join(checkout, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git := func(args ...string) {
+		t.Helper()
+		if out, err := exec.CommandContext(t.Context(), "git", append([]string{"-C", checkout, "-c", "user.name=t", "-c", "user.email=t@t"}, args...)...).CombinedOutput(); err != nil { //nolint:gosec // G204: literal git; test arguments
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	write("go.mod", "module booktest\n\ngo 1.27\n")
+	write(".gitignore", "book/\ntarget/\n")
+	write("book_test.go", `package booktest
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestInTreeTargetAndWritableBook(t *testing.T) {
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetDir := os.Getenv("CARGO_TARGET_DIR")
+	if targetDir != filepath.Join(wd, "target") {
+		t.Fatalf("CARGO_TARGET_DIR=%q; want %q inside private copy", targetDir, filepath.Join(wd, "target"))
+	}
+	if err := os.MkdirAll(filepath.Join(targetDir, "debug"), 0o750); err != nil {
+		t.Fatalf("mkdir in-tree target: %v", err)
+	}
+	if !strings.HasPrefix(targetDir, wd+string(filepath.Separator)) {
+		t.Fatalf("CARGO_TARGET_DIR %q is outside workspace %q", targetDir, wd)
+	}
+	if err := os.RemoveAll("book"); err != nil {
+		t.Fatalf("remove ignored book/: %v", err)
+	}
+	if err := os.MkdirAll("book", 0o750); err != nil {
+		t.Fatalf("mkdir book/: %v", err)
+	}
+	if err := os.WriteFile("book/generated.html", []byte("ok"), 0o600); err != nil {
+		t.Fatalf("write book/generated.html: %v", err)
+	}
+}
+`)
+	if err := os.MkdirAll(checkout, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	git("init", "-q")
+	git("add", "-A")
+	git("commit", "-qm", "init")
+	// Pre-existing ignored book/ on host, as left by an earlier suite run.
+	write("book/stale.html", "host-stale")
+
+	res := affectedTestsGateRunner(checkout, checkout)(t.Context(), checkout, []string{"go", "test", "-count=1", "."}, 4*time.Minute)
+	if sandbox.ProbeHostContainment(t.Context()).Backend != sandbox.ContainmentBackendBwrap {
+		// Non-bubblewrap hosts must explicitly report not_run rather than failing silently.
+		if res.ExitCode != -1 || res.Err == nil || !strings.Contains(res.Err.Error(), "bubblewrap") {
+			t.Fatalf("non-bwrap host: want explicit not_run mentioning bubblewrap, got exit=%d err=%v", res.ExitCode, res.Err)
+		}
+		return
+	}
+	if res.ExitCode != 0 || res.Err != nil {
+		t.Fatalf("in-tree target + ignored book/ failed: exit=%d err=%v output=%s", res.ExitCode, res.Err, res.Output)
+	}
+	// Host checkout must remain untouched.
+	if b, err := os.ReadFile(filepath.Join(checkout, "book", "stale.html")); err != nil || string(b) != "host-stale" { //nolint:gosec // G304: file under this test's own t.TempDir
+		t.Fatalf("host book/stale.html was modified: %q %v", b, err)
+	}
+	if _, err := os.Lstat(filepath.Join(checkout, "book", "generated.html")); err == nil {
+		t.Fatal("private copy write to book/generated.html reached the host")
+	}
+	if _, err := os.Lstat(filepath.Join(checkout, "target")); err == nil {
+		t.Fatal("private copy write to target/ reached the host")
+	}
+}
+
+func TestRunAffectedTestsGateDowngradesPreBrokenBaselineToNotRun(t *testing.T) {
+	if affectedTestsGateOn() {
+		t.Fatal("affectedTestsGateOn() must stay off by default")
+	}
+	t.Setenv(affectedTestsGateEnv, "1")
+
+	root := t.TempDir()
+	write := func(name, text string) {
+		t.Helper()
+		p := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gitOut := func(args ...string) string {
+		t.Helper()
+		out, err := exec.CommandContext(t.Context(), "git", append([]string{"-C", root, "-c", "user.name=t", "-c", "user.email=t@t"}, args...)...).CombinedOutput() //nolint:gosec // G204: literal git; test arguments
+		if err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	commit := func(msg string) string {
+		gitOut("add", "-A")
+		gitOut("commit", "-qm", msg)
+		return gitOut("rev-parse", "HEAD")
+	}
+
+	gitOut("init", "-q")
+	write("Cargo.toml", crateManifest("sample", ""))
+	write("src/lib.rs", "// BROKEN_BASE\n")
+	brokenBase := commit("broken base")
+
+	write("src/lib.rs", "// BROKEN_BASE\n// harmless comment\n")
+	brokenHead := commit("harmless change on broken base")
+
+	var calls int
+	runner := func(_ context.Context, dir string, _ []string, _ time.Duration) PRVerifyCmdResult {
+		calls++
+		b, err := os.ReadFile(filepath.Join(dir, "src", "lib.rs")) //nolint:gosec // G304: file under this test's own t.TempDir
+		if err != nil {
+			return PRVerifyCmdResult{ExitCode: -1, Err: err}
+		}
+		if strings.Contains(string(b), "BROKEN_BASE") || strings.Contains(string(b), "REGRESSION") {
+			return PRVerifyCmdResult{ExitCode: 1, Output: "test failed", DurationMS: 5, Err: errors.New("exit status 1")}
+		}
+		return PRVerifyCmdResult{ExitCode: 0, Output: "test result: ok. 1 passed", DurationMS: 5}
+	}
+	mod := &PRReviewModule{Deps: PRReviewDeps{RunVerificationCmd: runner}}
+	on := true
+
+	t.Run("pre-broken base commit downgrades to not_run", func(t *testing.T) {
+		calls = 0
+		v := mod.runPRVerificationChecks(t.Context(), root, PRReviewCoverage{}, &mapclient.Blast{}, nil,
+			PRReviewParams{RunAffectedTests: &on, BaseSHA: brokenBase, HeadSHA: brokenHead}, "", "", "src/lib.rs")
+		if len(v.Checks) != 1 {
+			t.Fatalf("checks=%+v", v.Checks)
+		}
+		if v.Checks[0].Status != PRCheckNotRun {
+			t.Fatalf("pre-broken base commit reported %q (reason=%q); want %q", v.Checks[0].Status, v.Checks[0].Reason, PRCheckNotRun)
+		}
+		if !strings.Contains(v.Checks[0].Reason, "unchanged tree") {
+			t.Fatalf("reason %q should explain unchanged-tree baseline failure", v.Checks[0].Reason)
+		}
+		if calls != 2 {
+			t.Fatalf("runner calls=%d; want 2 (changed tree + baseline)", calls)
+		}
+	})
+
+	write("src/lib.rs", "// HEALTHY\n")
+	healthyBase := commit("healthy base")
+	write("src/lib.rs", "// REGRESSION\n")
+	regressionHead := commit("introduce regression")
+
+	t.Run("regression on healthy base stays failed", func(t *testing.T) {
+		calls = 0
+		v := mod.runPRVerificationChecks(t.Context(), root, PRReviewCoverage{}, &mapclient.Blast{}, nil,
+			PRReviewParams{RunAffectedTests: &on, BaseSHA: healthyBase, HeadSHA: regressionHead}, "", "", "src/lib.rs")
+		if len(v.Checks) != 1 || v.Checks[0].Status != PRCheckFailed {
+			t.Fatalf("regression on healthy base should stay failed, got %+v", v.Checks)
+		}
+		if calls != 2 {
+			t.Fatalf("runner calls=%d; want 2 (changed tree + baseline)", calls)
+		}
+	})
+
+	write("src/lib.rs", "// HEALTHY\n// harmless\n")
+	healthyHead := commit("healthy head")
+
+	t.Run("passing head skips baseline rerun", func(t *testing.T) {
+		calls = 0
+		v := mod.runPRVerificationChecks(t.Context(), root, PRReviewCoverage{}, &mapclient.Blast{}, nil,
+			PRReviewParams{RunAffectedTests: &on, BaseSHA: healthyBase, HeadSHA: healthyHead}, "", "", "src/lib.rs")
+		if len(v.Checks) != 1 || v.Checks[0].Status != PRCheckPassed {
+			t.Fatalf("healthy head should pass, got %+v", v.Checks)
+		}
+		if calls != 1 {
+			t.Fatalf("runner calls=%d; want 1 (no baseline rerun on pass)", calls)
+		}
+	})
+
+	write("pyproject.toml", "")
+	write("src/app.py", "def f(): return 1\n")
+	pyBase := commit("python base")
+	write("tests/test_new.py", "def test_new(): assert False\n")
+	pyHead := commit("add failing new test")
+
+	t.Run("newly added failing test file stays failed", func(t *testing.T) {
+		pyCalls := 0
+		pyMod := &PRReviewModule{Deps: PRReviewDeps{
+			RunVerificationCmd: func(_ context.Context, _ string, _ []string, _ time.Duration) PRVerifyCmdResult {
+				pyCalls++
+				return PRVerifyCmdResult{ExitCode: 1, Output: "1 failed", Err: errors.New("exit status 1")}
+			},
+		}}
+		blast := &mapclient.Blast{Tests: []mapclient.BlastTest{{Path: "tests/test_new.py"}}}
+		v := pyMod.runPRVerificationChecks(t.Context(), root, PRReviewCoverage{}, blast, nil,
+			PRReviewParams{RunAffectedTests: &on, BaseSHA: pyBase, HeadSHA: pyHead}, "", "", "src/app.py")
+		if len(v.Checks) != 1 || v.Checks[0].Status != PRCheckFailed {
+			t.Fatalf("newly added failing test should stay failed, got %+v", v.Checks)
+		}
+		if pyCalls != 1 {
+			t.Fatalf("pyCalls=%d; want 1 (skip baseline when target test file does not exist on base)", pyCalls)
+		}
+	})
+
+	t.Run("autofix on pre-broken checkout downgrades to not_run and still refuses verification", func(t *testing.T) {
+		checkoutDir := gateTree(t, map[string]string{"Cargo.toml": crateManifest("only", ""), "src/lib.rs": "// BROKEN_BASE\n"})
+		wtDir := gateTree(t, map[string]string{"Cargo.toml": crateManifest("only", ""), "src/lib.rs": "// BROKEN_BASE\n// fix attempt\n"})
+		fixCalls := 0
+		fixMod := &PRReviewModule{Deps: PRReviewDeps{
+			RunVerificationCmd: func(_ context.Context, _ string, _ []string, _ time.Duration) PRVerifyCmdResult {
+				fixCalls++
+				return PRVerifyCmdResult{ExitCode: 1, Output: "pre-existing failure", Err: errors.New("exit status 1")}
+			},
+		}}
+		summary, err := fixMod.verifyAutoFixTestsGate(t.Context(), checkoutDir, wtDir, []string{"src/lib.rs"}, nil, nil)
+		if err == nil {
+			t.Fatal("fix on pre-broken checkout must not be verified")
+		}
+		if !strings.Contains(summary, "affected_tests:rust:not_run") {
+			t.Fatalf("summary=%q; want affected_tests:rust:not_run", summary)
+		}
+		if !strings.Contains(err.Error(), "unchanged tree") {
+			t.Fatalf("err=%q; want unchanged-tree baseline reason", err.Error())
+		}
+		if fixCalls != 2 {
+			t.Fatalf("fixCalls=%d; want 2 (worktree + unchanged checkout)", fixCalls)
+		}
+	})
 }

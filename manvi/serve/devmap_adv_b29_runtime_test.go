@@ -197,6 +197,9 @@ func TestAdvB29RuntimeCloseWhileCallsAreInFlight(t *testing.T) {
 	for i := 0; i < maxWarmDevmapPoolEntries; i++ {
 		h := p.ForRoot(context.Background(), resolvedDir(t))
 		c, done := h.lease(context.Background())
+		if c == nil {
+			t.Fatal("an open pool gave out no client")
+		}
 		rec.enter(c)
 		hs = append(hs, held{h, c, done})
 	}
@@ -222,7 +225,7 @@ func TestAdvB29RuntimeCloseWhileCallsAreInFlight(t *testing.T) {
 	for _, x := range hs {
 		c, done := x.h.lease(context.Background())
 		done()
-		if c == x.c {
+		if c != nil && c == x.c {
 			t.Errorf("a handle used after Close ran on the client Close already closed (%s)", c.Root)
 		}
 		if n := rec.count(x.c); n != 1 {

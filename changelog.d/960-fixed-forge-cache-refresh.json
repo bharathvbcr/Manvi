@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "serve"
+  ],
+  "summary": "`manvi serve` keeps `forge-route`'s status cache warm with `MANVI_FORGE_OFFLOAD` alone, and probes again after a cached probe error instead of waiting for the cache to age.",
+  "pr": 960
+}

@@ -222,8 +222,21 @@ func PrepareDevMapSandbox(ctx context.Context, cfg DevMapConfig, sandboxDir, pri
 	return nil
 }
 
+// nativeDevMapTools mirrors _DEVMAP_TOOLS in bench/mh/ergonomics.py so native
+// code-graph tool calls are counted consistently with ergonomics telemetry and
+// compare.py adoption metrics.
+var nativeDevMapTools = map[string]bool{
+	"devcouncil_code":          true,
+	"devcouncil_code_extended": true,
+	"devcouncil_graph_query":   true,
+	"devcouncil_graph_context": true,
+	"devcouncil_code_dead":     true,
+	"devcouncil_impact":        true,
+}
+
 // CountDevMapInvocations counts how many tool calls in log invoked DevMap
-// either via a devmap-named tool or via devcouncil_exec_command running devmap.
+// either via a native code-graph tool, a devmap-named tool, or via
+// devcouncil_exec_command running devmap.
 func CountDevMapInvocations(log *session.Log) int {
 	if log == nil {
 		return 0
@@ -237,8 +250,8 @@ func CountDevMapInvocations(log *session.Log) int {
 		if err := json.Unmarshal(ev.Data, &tc); err != nil {
 			continue
 		}
-		nameLower := strings.ToLower(tc.Name)
-		if strings.Contains(nameLower, "devmap") {
+		nameLower := strings.ToLower(strings.TrimSpace(tc.Name))
+		if nativeDevMapTools[nameLower] || strings.Contains(nameLower, "devmap") {
 			count++
 			continue
 		}

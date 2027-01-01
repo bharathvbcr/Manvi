@@ -139,11 +139,13 @@ func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, st
 	// file with settings it does not hold and never named the one that does.
 	reportConfigFiles(out)
 
-	verifier := toolBinaryFor(ctx, projectRoot(), "MANVI_VERIFY_BINARY", "dcverify")
+	verifier, verifierErr := resolveToolBinaryFor(ctx, projectRoot(), "MANVI_VERIFY_BINARY", "dcverify")
 	reportHelperTool(ctx, out, helperToolSpec{
-		Label:  "verifier",
-		Name:   "dcverify",
-		Binary: verifier,
+		Label:          "verifier",
+		Name:           "dcverify",
+		Binary:         verifier,
+		ResolveErr:     verifierErr,
+		RefusedDetails: []string{"secret_scan, stub_detection, and diff_coverage will report as degraded"},
 		Probe: func(probeCtx context.Context) probeVerdict {
 			if compatRes, err := verifyCompanionBinary(probeCtx, "dcverify", verifier); err != nil {
 				return probeVerdict{
@@ -173,11 +175,17 @@ func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, st
 		},
 	})
 
-	searcher := grepClient(ctx, projectRoot())
+	searcher, searcherErr := resolveGrepClient(ctx, projectRoot())
+	var searcherBin string
+	if searcher != nil {
+		searcherBin = searcher.Binary
+	}
 	reportHelperTool(ctx, out, helperToolSpec{
-		Label:  "searcher",
-		Name:   "dcgrep",
-		Binary: searcher.Binary,
+		Label:          "searcher",
+		Name:           "dcgrep",
+		Binary:         searcherBin,
+		ResolveErr:     searcherErr,
+		RefusedDetails: []string{"devcouncil_grep will refuse rather than report zero matches"},
 		Probe: func(probeCtx context.Context) probeVerdict {
 			if compatRes, err := verifyCompanionBinary(probeCtx, "dcgrep", searcher.Binary); err != nil {
 				return probeVerdict{
@@ -218,16 +226,23 @@ func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, st
 		_, _ = fmt.Fprintln(out, "                  created or written through it; commands that keep state will refuse")
 		_, _ = fmt.Fprintln(out, "  artifact fs     NOT PROBED: the state directory was refused")
 	} else {
-		client := storeClient(ctx)
-		// Closed when the probe is done: doctor is a command, not a long-lived
-		// process, but the client's child outlives it for a minute otherwise, and
-		// a test binary that runs doctor sees it as a leak.
-		defer client.Close()
+		client, storeErr := resolveStoreClient(ctx)
+		var storeBin, storeDisplay string
+		if client != nil {
+			// Closed when the probe is done: doctor is a command, not a long-lived
+			// process, but the client's child outlives it for a minute otherwise, and
+			// a test binary that runs doctor sees it as a leak.
+			defer client.Close()
+			storeBin = client.Binary
+			storeDisplay = fmt.Sprintf("%s -> %s", client.Binary, client.DB)
+		}
 		reportHelperTool(probeCtx, out, helperToolSpec{
-			Label:   "store",
-			Name:    "dcstore",
-			Binary:  client.Binary,
-			Display: fmt.Sprintf("%s -> %s", client.Binary, client.DB),
+			Label:          "store",
+			Name:           "dcstore",
+			Binary:         storeBin,
+			Display:        storeDisplay,
+			ResolveErr:     storeErr,
+			RefusedDetails: []string{"lease checks cannot run; writes that need one will be refused"},
 			Probe: func(ctx context.Context) probeVerdict {
 				if compatRes, err := verifyCompanionBinary(ctx, "dcstore", client.Binary); err != nil {
 					return probeVerdict{
@@ -273,7 +288,8 @@ func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, st
 			},
 		})
 
-		reportDevMap(out, probeCtx, mapClient(ctx, projectRoot()))
+		mc, mapErr := resolveMapClient(ctx, projectRoot())
+		reportDevMapResolved(out, probeCtx, mc, mapErr)
 
 		if store, err := newArtifactStore(); err != nil {
 			_, _ = fmt.Fprintf(out, "  artifact fs     NOT PROBED: the artifact store was refused: %s\n", hygiene.EscapeLine(err.Error()))
@@ -546,16 +562,28 @@ type probeVerdict struct {
 // routes through reportHelperTool so the binary path, untrustedNote trust check,
 // and fail-closed verdict rendering cannot drift or be omitted for any tool.
 type helperToolSpec struct {
-	Label   string
-	Name    string
-	Binary  string
-	Display string
-	Probe   func(context.Context) probeVerdict
+	Label          string
+	Name           string
+	Binary         string
+	Display        string
+	ResolveErr     error
+	RefusedDetails []string
+	Probe          func(context.Context) probeVerdict
 }
 
 // reportHelperTool renders one companion binary row: its resolved binary path,
 // any release-build untrustedNote explanation, and its structured probe verdict.
+// When ResolveErr is non-nil (the tool was refused by hostprogram policy or
+// lookup failed), it prints the refusal error directly and skips path checks,
+// compatibility probes, and rebuild advice.
 func reportHelperTool(ctx context.Context, out io.Writer, spec helperToolSpec) {
+	if spec.ResolveErr != nil {
+		_, _ = fmt.Fprintf(out, "  %-15s REFUSED: %s\n", spec.Label, hygiene.EscapeLine(spec.ResolveErr.Error()))
+		for _, detail := range spec.RefusedDetails {
+			_, _ = fmt.Fprintf(out, "                  %s\n", detail)
+		}
+		return
+	}
 	display := spec.Display
 	if display == "" {
 		display = spec.Binary
@@ -613,10 +641,20 @@ func reportHelperTool(ctx context.Context, out io.Writer, spec helperToolSpec) {
 // when there was something to read. Both halves now always report, including
 // when what they have to report is that they could not look.
 func reportDevMap(out io.Writer, ctx context.Context, mc *devmap.Client) {
+	reportDevMapResolved(out, ctx, mc, nil)
+}
+
+func reportDevMapResolved(out io.Writer, ctx context.Context, mc *devmap.Client, resolveErr error) {
+	var binary string
+	if mc != nil {
+		binary = mc.Binary
+	}
 	reportHelperTool(ctx, out, helperToolSpec{
-		Label:  "devmap",
-		Name:   "devmap",
-		Binary: mc.Binary,
+		Label:          "devmap",
+		Name:           "devmap",
+		Binary:         binary,
+		ResolveErr:     resolveErr,
+		RefusedDetails: []string{"navigation tools will report unavailable; the scope rung falls back to same-directory"},
 		Probe: func(probeCtx context.Context) probeVerdict {
 			if compatRes, err := verifyCompanionBinary(probeCtx, "devmap", mc.Binary); err != nil {
 				return probeVerdict{

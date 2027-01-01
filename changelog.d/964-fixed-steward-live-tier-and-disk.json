@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "serve"
+  ],
+  "summary": "The host resource steward applies its local disk check on top of the live memguard tier, so a nearly full disk is no longer hidden by a calm daemon.",
+  "pr": 964
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "A pull request review whose DevMap impact was skipped or never configured now recommends `needs_review` and is not shortened by triage, instead of being read as complete. The Lappi first-pass miss rate also counts a pass that the deterministic gate or a verification check blocked.",
+  "pr": 1034
+}

@@ -169,6 +169,20 @@ func TestQuotePathReadsAsThePlatformsOwnPath(t *testing.T) {
 	}
 }
 
+// The allow-list is given out by value: a caller that edits what it was given
+// does not change what is allowed.
+func TestSingleLinkFileSystemsCannotBeEditedByACaller(t *testing.T) {
+	given := singleLinkFileSystems("linux")
+	if len(given) == 0 {
+		t.Fatal("linux has no allowed file systems, so this proves nothing")
+	}
+	given[0] = "nfs"
+	_ = append(given, "fuse")
+	if singleLinkFileSystemAllowed("linux", "nfs") || singleLinkFileSystemAllowed("linux", "fuse") || !singleLinkFileSystemAllowed("linux", "ext2/ext3/ext4") {
+		t.Fatalf("a caller's edit changed the allow-list: %q", singleLinkFileSystems("linux"))
+	}
+}
+
 func TestQuotePathWindowsDoesNotCollideAcrossBranches(t *testing.T) {
 	for _, pair := range []struct {
 		name    string
@@ -177,6 +191,8 @@ func TestQuotePathWindowsDoesNotCollideAcrossBranches(t *testing.T) {
 	}{
 		{"newline", `a\nb`, "a\nb"},
 		{"drive_newline", `C:\\a\nb`, "C:\\a\nb"},
+		{"escape_named_folder", `C:\u202e`, "C:\u202e"},
+		{"share_bell", `\\server\a`, "\\\\server\a"},
 		{"drive_bidi", `C:\\a\u202eb`, "C:\\a\u202eb"},
 		{"invalid_utf8", `a\xffb`, "a\xffb"},
 		{"drive_invalid_utf8", `C:\\a\xffb`, "C:\\a\xffb"},

@@ -3,6 +3,7 @@ package serve
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -231,4 +232,175 @@ func TestPRReviewSARIFMergeCorroborationAndFailClosed(t *testing.T) {
 	if len(badGate.Degraded) != 1 || badGate.Degraded[0].Code != "sarif_unsupported_version" {
 		t.Fatalf("unexpected degraded items: %+v", badGate.Degraded)
 	}
+}
+
+func buildTestSARIF(runs ...string) string {
+	var b strings.Builder
+	b.WriteString(`{"version":"2.1.0","runs":[`)
+	for i, run := range runs {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(run)
+	}
+	b.WriteString(`]}`)
+	return b.String()
+}
+
+func buildTestSARIFRun(toolName string, results []string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, `{"tool":{"driver":{"name":%q}},"results":[`, toolName)
+	for i, res := range results {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(res)
+	}
+	b.WriteString(`]}`)
+	return b.String()
+}
+
+func buildTestSARIFLowResults(prefix string, count int) []string {
+	results := make([]string, count)
+	for i := range count {
+		results[i] = fmt.Sprintf(
+			`{"ruleId":"%s.rule.%d","level":"note","locations":[{"physicalLocation":{"artifactLocation":{"uri":"pkg/file_%d.go"},"region":{"startLine":%d}}}]}`,
+			prefix, i+1, i+1, i+1,
+		)
+	}
+	return results
+}
+
+func TestPRReviewSARIFPerFileCapAndFailClosedTruncation(t *testing.T) {
+	t.Run("single file truncation fails closed", func(t *testing.T) {
+		dir := t.TempDir()
+		checkout := t.TempDir()
+		sarifPath := filepath.Join(dir, "noisy.sarif")
+		payload := buildTestSARIF(buildTestSARIFRun("Linter", buildTestSARIFLowResults("lint", prSARIFMaxResultsPerFile+1)))
+		if err := os.WriteFile(sarifPath, []byte(payload), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		gate := prgate.Report{Mode: "enforce", Outcome: prgate.OutcomeSuccess, ExitCode: prgate.ExitPass}
+		mergePRGateSARIFInputs(&gate, checkout, []string{sarifPath})
+
+		if gate.Outcome != prgate.OutcomeError || gate.ExitCode != prgate.ExitError {
+			t.Fatalf("got outcome=%q exit=%d, want error/%d", gate.Outcome, gate.ExitCode, prgate.ExitError)
+		}
+		if gate.ErrorCode != "degraded" {
+			t.Fatalf("got error_code=%q, want degraded", gate.ErrorCode)
+		}
+		if len(gate.Findings) != prSARIFMaxResultsPerFile {
+			t.Fatalf("got %d findings, want %d", len(gate.Findings), prSARIFMaxResultsPerFile)
+		}
+		if gate.Summary.Degraded != 1 || len(gate.Degraded) != 1 {
+			t.Fatalf("got %d degraded items (summary=%d), want 1: %+v", len(gate.Degraded), gate.Summary.Degraded, gate.Degraded)
+		}
+		if gate.Degraded[0].Code != "sarif_results_truncated" {
+			t.Fatalf("got degraded code=%q, want sarif_results_truncated", gate.Degraded[0].Code)
+		}
+	})
+
+	t.Run("two files do not starve later security findings", func(t *testing.T) {
+		dir := t.TempDir()
+		checkout := t.TempDir()
+		file1 := filepath.Join(dir, "noisy.sarif")
+		file2 := filepath.Join(dir, "security.sarif")
+
+		payload1 := buildTestSARIF(buildTestSARIFRun("Linter", buildTestSARIFLowResults("lint", prSARIFMaxResultsPerFile)))
+		payload2 := buildTestSARIF(buildTestSARIFRun("Semgrep", []string{
+			`{"ruleId":"go.lang.security.sqli","level":"error","locations":[{"physicalLocation":{"artifactLocation":{"uri":"backend/db.go"},"region":{"startLine":42}}}]}`,
+		}))
+		if err := os.WriteFile(file1, []byte(payload1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file2, []byte(payload2), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		gate := prgate.Report{Mode: "enforce", Outcome: prgate.OutcomeSuccess, ExitCode: prgate.ExitPass}
+		mergePRGateSARIFInputs(&gate, checkout, []string{file1, file2})
+
+		if gate.Outcome != prgate.OutcomeFailure || gate.ExitCode != prgate.ExitFail {
+			t.Fatalf("got outcome=%q exit=%d, want failure/%d", gate.Outcome, gate.ExitCode, prgate.ExitFail)
+		}
+		if gate.Summary.BlockingFindings != 1 {
+			t.Fatalf("got blocking_findings=%d, want 1", gate.Summary.BlockingFindings)
+		}
+		if len(gate.Findings) != prSARIFMaxResultsPerFile+1 {
+			t.Fatalf("got %d findings, want %d", len(gate.Findings), prSARIFMaxResultsPerFile+1)
+		}
+		if len(gate.Degraded) != 0 || gate.Summary.Degraded != 0 {
+			t.Fatalf("expected no degraded items, got %+v", gate.Degraded)
+		}
+	})
+
+	t.Run("trailing ignored results at cap boundary do not trigger truncation", func(t *testing.T) {
+		dir := t.TempDir()
+		checkout := t.TempDir()
+		sarifPath := filepath.Join(dir, "boundary.sarif")
+
+		results := buildTestSARIFLowResults("lint", prSARIFMaxResultsPerFile)
+		results = append(results,
+			`{"ruleId":"ignored.pass","kind":"pass","level":"error"}`,
+			`{"ruleId":"ignored.na","kind":"notApplicable","level":"error"}`,
+			`{"ruleId":"ignored.info","kind":"informational","level":"error"}`,
+			`{"ruleId":"ignored.suppressed","level":"error","suppressions":[{"status":"accepted"}]}`,
+			`{"ruleId":"ignored.suppressed.empty","level":"error","suppressions":[{}]}`,
+		)
+		payload := buildTestSARIF(buildTestSARIFRun("Linter", results))
+		if err := os.WriteFile(sarifPath, []byte(payload), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		gate := prgate.Report{Mode: "enforce", Outcome: prgate.OutcomeSuccess, ExitCode: prgate.ExitPass}
+		mergePRGateSARIFInputs(&gate, checkout, []string{sarifPath})
+
+		if gate.Outcome != prgate.OutcomeSuccess || gate.ExitCode != prgate.ExitPass {
+			t.Fatalf("got outcome=%q exit=%d, want success/%d", gate.Outcome, gate.ExitCode, prgate.ExitPass)
+		}
+		if len(gate.Findings) != prSARIFMaxResultsPerFile {
+			t.Fatalf("got %d findings, want %d", len(gate.Findings), prSARIFMaxResultsPerFile)
+		}
+		if len(gate.Degraded) != 0 || gate.Summary.Degraded != 0 {
+			t.Fatalf("expected no degraded items, got %+v", gate.Degraded)
+		}
+	})
+
+	t.Run("multi-run file emits one truncation item and still ingests later files", func(t *testing.T) {
+		dir := t.TempDir()
+		checkout := t.TempDir()
+		file1 := filepath.Join(dir, "multirun.sarif")
+		file2 := filepath.Join(dir, "security.sarif")
+
+		run1 := buildTestSARIFRun("LinterA", buildTestSARIFLowResults("run1", 3000))
+		run2 := buildTestSARIFRun("LinterB", buildTestSARIFLowResults("run2", 2001))
+		run3 := buildTestSARIFRun("LinterC", buildTestSARIFLowResults("run3", 5))
+		payload1 := buildTestSARIF(run1, run2, run3)
+		payload2 := buildTestSARIF(buildTestSARIFRun("Semgrep", []string{
+			`{"ruleId":"go.lang.security.sqli","level":"error","locations":[{"physicalLocation":{"artifactLocation":{"uri":"backend/db.go"},"region":{"startLine":42}}}]}`,
+		}))
+		if err := os.WriteFile(file1, []byte(payload1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file2, []byte(payload2), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		gate := prgate.Report{Mode: "enforce", Outcome: prgate.OutcomeSuccess, ExitCode: prgate.ExitPass}
+		mergePRGateSARIFInputs(&gate, checkout, []string{file1, file2})
+
+		if gate.Outcome != prgate.OutcomeError || gate.ExitCode != prgate.ExitError {
+			t.Fatalf("got outcome=%q exit=%d, want error/%d", gate.Outcome, gate.ExitCode, prgate.ExitError)
+		}
+		if gate.Summary.BlockingFindings != 1 {
+			t.Fatalf("got blocking_findings=%d, want 1", gate.Summary.BlockingFindings)
+		}
+		if len(gate.Findings) != prSARIFMaxResultsPerFile+1 {
+			t.Fatalf("got %d findings, want %d", len(gate.Findings), prSARIFMaxResultsPerFile+1)
+		}
+		if len(gate.Degraded) != 1 || gate.Degraded[0].Code != "sarif_results_truncated" {
+			t.Fatalf("got degraded=%+v, want single sarif_results_truncated", gate.Degraded)
+		}
+	})
 }

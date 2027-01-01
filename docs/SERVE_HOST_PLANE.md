@@ -82,8 +82,8 @@ manvi serve --listen /absolute/private-dir/serve.sock --schedules
     "allow_same_dir": false,
     "budget_authority_enforced": false,
     "command_allowlist_default": "demote",
-    "contract_digest": "e7a2498e6c237b923e8f27baa110b203c5ba3bd28b991ba345869fbd60a8099d",
-    "contract_manifest_digest": "817cb5355efb12d114f411d4b28511cb0905f37c32d5f450b94bab3b9aad226d",
+    "contract_digest": "0f84675ad6c08ddbd52fae8c5e298f9913fe7b38e52c52657f80c32947d80778",
+    "contract_manifest_digest": "f8b11b33720330fef7c0536d4c7ff2e7e48a7c77a7ce5af7b56913ff9edf87ed",
     "contract_package_version": "1.2.0",
     "governance": {
       "active_grant_count": 0,
@@ -452,9 +452,11 @@ demotion.
 |---|---|---|---|
 | `allowed_commands` | `string[]` | no | omitempty; nullable |
 | `allowed_push_branch` | `string` | no | omitempty |
+| `approval_ticket` | `object` | no | omitempty; nullable |
 | `command` | `string` | yes | — |
 | `enforce_allowlist` | `boolean` | no | omitempty |
 | `host_argv` | `string[]` | no | omitempty; nullable |
+| `pr_head_oid` | `string` | no | omitempty |
 | `root` | `string` | no | omitempty |
 | `scope` | `object` | no | omitempty; nullable |
 | `secret_gate` | `object` | no | omitempty; nullable |

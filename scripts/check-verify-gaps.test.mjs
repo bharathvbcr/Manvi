@@ -86,8 +86,14 @@ test("the macos verdict CI produced is fully expected", () => {
   // and their tests run; the one skip that remains is the treefile test that needs
   // a case-sensitive volume, which APFS is not. Five Linux-only tests join them,
   // from run 51601266035, the first macOS go-test leg to reach this check since
-  // they were added.
+  // they were added. The live Jarvis test and four bubblewrap tests were added
+  // from their skip conditions, before a macOS run had reached them.
   const skips = [
+    "github.com/bharathvbcr/Manvi/manvi/mcp.TestJarvisMCPRuntimeSmoke",
+    "github.com/bharathvbcr/Manvi/manvi/serve.TestAffectedTestsThatRanNothingAreNotRun/private_copy",
+    "github.com/bharathvbcr/Manvi/manvi/serve.TestRequiredChecksSeeIgnoredBuildOutputs",
+    "github.com/bharathvbcr/Manvi/manvi/serve.TestRequiredCargoCheckBuildsBesideAReadOnlyTarget",
+    "github.com/bharathvbcr/Manvi/manvi/serve.TestBaselineComparesWholeRunsOfRealTools",
     "github.com/bharathvbcr/Manvi/manvi/agent.TestSpendBreakerLinuxXDGSplitAndLegacyFallback",
     "github.com/bharathvbcr/Manvi/manvi/sandbox.TestBwrapWorkspaceIsolationLive",
     "github.com/bharathvbcr/Manvi/manvi/sandbox.TestBwrapAbsentGitAdminPathsLive",
@@ -131,7 +137,7 @@ test("the macos verdict CI produced is fully expected", () => {
   const log = [
     "PASS with gates that did not run:",
     `    - ${skips.length} of 3005 test(s) skipped, so their assertions did not run: ${skips.join(", ")}`,
-    "    - anthropic, gemini and xai are verified against scripted servers only.",
+      "    - anthropic, gemini and xai are verified against scripted servers only.",
   ].join("\n");
   assert.deepEqual(compare(parseVerdict(log), EXPECTED, "macos-latest"), { unexpectedGaps: [], unexpectedSkips: [], stale: [] });
 });

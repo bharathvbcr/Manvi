@@ -11,11 +11,13 @@
 # Besides the binaries the release carries one CycloneDX SBOM per binary
 # (<binary>.sbom.cdx.json, see release-sbom.sh), the versioned contract
 # package (manvi-contracts-<version>.tgz) and serve.ops.schema.json,
-# SHA256SUMS over binaries, SBOMs, and contract assets, and PROVENANCE.json.
+# SHA256SUMS over binaries, SBOMs, and contract assets, PROVENANCE.json, and
+# keyless Cosign signature bundles (SHA256SUMS.bundle, PROVENANCE.json.bundle).
 # The provenance names the commit, workflow run, verify run, pinned modules and
-# toolchain, and repeats each binary's digest, so a downloader can compare it
-# with `gh run view` and `shasum -c`. It is a record, not a signature; see the
-# release notes for what it does and does not prove.
+# toolchain, and repeats each binary's digest, so a downloader can verify the
+# bundles with `cosign verify-blob --bundle` and check every artifact with
+# `shasum -c`. Keyless signing is skipped when RELEASE_DRY_RUN=1 or
+# RELEASE_UNSIGNED=1 so dry runs do not write to the Sigstore transparency log.
 #
 # RELEASE_UNSIGNED=1 (a dry run with allow_unsigned and no Apple secrets) expects
 # the darwin binaries under their ...-UNSIGNED names and puts an UNSIGNED banner
@@ -73,8 +75,17 @@ notes="dist/RELEASE_NOTES.md"
   printf -- '- Every binary (`manvi`, `manvi-desktop`, `anthropic-account`, and `manvi-proxy-bridge`) has a CycloneDX SBOM beside it (`<binary>.sbom.cdx.json`); `SHA256SUMS` covers all binaries, SBOMs, and contract assets (`manvi-contracts-%s.tgz` and `serve.ops.schema.json`).\n' "$contract_version"
   if [[ "$unsigned" == "1" ]]; then
     printf -- '- macOS: UNSIGNED (see above).\n'
+    printf -- '- Cosign keyless signature bundles (`SHA256SUMS.bundle`, `PROVENANCE.json.bundle`) are skipped for unsigned runs.\n'
   else
     printf -- '- macOS binaries (`manvi`, `manvi-desktop`, and `anthropic-account`) are signed with a Developer ID certificate and notarized.\n'
+    repo_slug="${GH_REPO:-bharathvbcr/Manvi}"
+    cert_identity="https://github.com/${repo_slug}/.github/workflows/release.yml@refs/tags/${RELEASE_TAG}"
+    printf -- '- `SHA256SUMS` and `PROVENANCE.json` are signed with keyless Cosign (`SHA256SUMS.bundle`, `PROVENANCE.json.bundle`). Verify before checking digests:\n'
+    printf -- '  ```bash\n'
+    printf -- '  cosign verify-blob --bundle SHA256SUMS.bundle --certificate-identity "%s" --certificate-oidc-issuer "https://token.actions.githubusercontent.com" SHA256SUMS\n' "$cert_identity"
+    printf -- '  cosign verify-blob --bundle PROVENANCE.json.bundle --certificate-identity "%s" --certificate-oidc-issuer "https://token.actions.githubusercontent.com" PROVENANCE.json\n' "$cert_identity"
+    printf -- '  shasum -a 256 -c SHA256SUMS\n'
+    printf -- '  ```\n'
   fi
 } > "$notes"
 
@@ -115,6 +126,19 @@ jq -n \
 test -s dist/PROVENANCE.json
 
 files=("${binaries[@]}" "${sboms[@]}" "$contract_tarball" "$contract_schema" dist/SHA256SUMS dist/PROVENANCE.json)
+
+if [[ "$dry_run" == "1" ]]; then
+  echo "dry run: skipping Cosign keyless signing of dist/SHA256SUMS and dist/PROVENANCE.json"
+elif [[ "$unsigned" == "1" ]]; then
+  echo "unsigned release: skipping Cosign keyless signing of dist/SHA256SUMS and dist/PROVENANCE.json"
+else
+  command -v cosign >/dev/null || { echo "cosign is required to sign SHA256SUMS and PROVENANCE.json" >&2; exit 1; }
+  cosign sign-blob --yes --bundle dist/SHA256SUMS.bundle dist/SHA256SUMS
+  cosign sign-blob --yes --bundle dist/PROVENANCE.json.bundle dist/PROVENANCE.json
+  test -s dist/SHA256SUMS.bundle
+  test -s dist/PROVENANCE.json.bundle
+  files+=(dist/SHA256SUMS.bundle dist/PROVENANCE.json.bundle)
+fi
 
 if [[ "$unsigned" != "1" ]]; then
   if [[ -n "${WAYLODE_RELEASE_MANIFEST_SIGNING_KEY:-}" ]]; then

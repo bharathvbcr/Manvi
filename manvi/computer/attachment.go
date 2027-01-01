@@ -35,15 +35,51 @@ type AttachmentReadiness struct {
 }
 
 // AttachFocusedReady waits for the selected application's window to become
-// available. It retries only explicit not_sent discovery failures with no
-// attached session, for at most 32 attempts started within ten seconds; an
-// attempt in flight when that window closes is allowed to finish, so the whole
-// call returns within 25 seconds. A caller's own cancellation or deadline still
-// interrupts an attempt in flight, which retires the broker, so a caller should
-// not give this call a deadline of its own shorter than that bound. A successful
-// or uncertain attachment is never retried; callers must retire the client on an
-// uncertain error.
+// available, focusing it on attach. It retries only explicit not_sent discovery
+// failures with no attached session, for at most 32 attempts started within ten
+// seconds; an attempt in flight when that window closes is allowed to finish,
+// so the whole call returns within 25 seconds. A caller's own cancellation or
+// deadline still interrupts an attempt in flight, which retires the broker, so
+// a caller should not give this call a deadline of its own shorter than that
+// bound. A successful or uncertain attachment is never retried; callers must
+// retire the client on an uncertain error.
 func (c *Client) AttachFocusedReady(ctx context.Context, runID string, pid uint32, readOnly []Selector) (Session, AttachmentReadiness, error) {
+	return c.AttachReadyWithMode(ctx, runID, pid, readOnly, ModeDrive)
+}
+
+// AttachFocusedReadyWithSandbox is AttachFocusedReady for a session that may run
+// script actions within the reviewed OS sandbox manifest.
+func (c *Client) AttachFocusedReadyWithSandbox(ctx context.Context, runID string, pid uint32, readOnly []Selector, sandbox *SandboxManifest) (Session, AttachmentReadiness, error) {
+	return c.attachReady(ctx, runID, pid, readOnly, ModeDrive, true, sandbox)
+}
+
+// AttachBackgroundReady waits for the selected application's window to become
+// available and attaches a ModeBackground session without focusing it. Dry-run
+// and guide sessions name their own mode through AttachReadyWithMode, because
+// the broker refuses input for them.
+func (c *Client) AttachBackgroundReady(ctx context.Context, runID string, pid uint32, readOnly []Selector) (Session, AttachmentReadiness, error) {
+	return c.AttachReadyWithMode(ctx, runID, pid, readOnly, ModeBackground)
+}
+
+// AttachReady waits for the selected application's window to become available
+// for a ModeDrive session, and focuses it only when focus is true.
+func (c *Client) AttachReady(ctx context.Context, runID string, pid uint32, readOnly []Selector, focus bool) (Session, AttachmentReadiness, error) {
+	return c.attachReady(ctx, runID, pid, readOnly, ModeDrive, focus, nil)
+}
+
+// AttachReadyWithMode waits for the selected application's window to become
+// available and attaches with the requested SessionMode. Only ModeDrive focuses
+// the window during attachment; dry_run, background, and guide never activate
+// the target window.
+func (c *Client) AttachReadyWithMode(ctx context.Context, runID string, pid uint32, readOnly []Selector, mode SessionMode) (Session, AttachmentReadiness, error) {
+	normalized, err := NormalizeSessionMode(mode)
+	if err != nil {
+		return Session{}, AttachmentReadiness{}, err
+	}
+	return c.attachReady(ctx, runID, pid, readOnly, normalized, normalized.RequiresForeground(), nil)
+}
+
+func (c *Client) attachReady(ctx context.Context, runID string, pid uint32, readOnly []Selector, mode SessionMode, focus bool, sandbox *SandboxManifest) (Session, AttachmentReadiness, error) {
 	call, cancelCall := context.WithTimeout(ctx, attachmentTimeout+attachmentCallGrace)
 	defer cancelCall()
 	window, cancelWindow := context.WithTimeout(call, attachmentTimeout)
@@ -51,8 +87,14 @@ func (c *Client) AttachFocusedReady(ctx context.Context, runID string, pid uint3
 	// Freeze the trusted form-input allowance across the whole admission.
 	readOnly = ownedSelectors(readOnly)
 	return waitForAttachment(window, call, func(ctx context.Context) (Session, error) {
-		return c.AttachFocused(ctx, runID, pid, readOnly)
+		return c.attach(ctx, runID, pid, readOnly, mode, focus, sandbox)
 	}, attachmentAttempts, attachmentBackoff)
+}
+
+// AttachGuideReady waits for the selected application's window to become
+// available in strict non-mutating guide mode without stealing window focus.
+func (c *Client) AttachGuideReady(ctx context.Context, runID string, pid uint32, readOnly []Selector) (Session, AttachmentReadiness, error) {
+	return c.AttachReadyWithMode(ctx, runID, pid, readOnly, ModeGuide)
 }
 
 // waitForAttachment starts attempts while window is open and runs each one

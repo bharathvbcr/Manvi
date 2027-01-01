@@ -241,6 +241,91 @@ type Result struct {
 	// View and without DeferredShown the answer is shown as returned and
 	// handlers act at once.
 	OnShown func()
+	// ExecPlacement records where a shell command ran (Forge, Mac, or split
+	// across phases), why that route was chosen, an optional Forge job ID, and
+	// per-phase execution records. Nil for non-exec tools or commands refused
+	// before execution.
+	ExecPlacement *ExecPlacement `json:"exec_placement,omitempty"`
+}
+
+// ExecPlacement describes where a command executed ("forge", "mac", or
+// "split"), why that route was chosen, an optional Forge job ID, and per-phase
+// execution details for split commands.
+type ExecPlacement struct {
+	Placement   string               `json:"placement"`
+	RouteReason string               `json:"route_reason,omitempty"`
+	ForgeJobID  string               `json:"forge_job_id,omitempty"`
+	Phases      []ExecPhasePlacement `json:"phases,omitempty"`
+}
+
+// ExecPhasePlacement records the planned route, actual host, outcome, and any
+// Forge job ID or fallback reason for one executed phase of a split command.
+type ExecPhasePlacement struct {
+	Index          int    `json:"index"`
+	PlannedRoute   string `json:"planned_route,omitempty"`
+	ActualHost     string `json:"actual_host"`
+	Operator       string `json:"operator,omitempty"`
+	RouteReason    string `json:"route_reason,omitempty"`
+	ForgeJobID     string `json:"forge_job_id,omitempty"`
+	FallbackReason string `json:"fallback_reason,omitempty"`
+	ExitCode       int    `json:"exit_code,omitempty"`
+	TimedOut       bool   `json:"timed_out,omitempty"`
+	Error          string `json:"error,omitempty"`
+}
+
+// Clone returns a deep copy of p, or nil when p is nil.
+func (p *ExecPlacement) Clone() *ExecPlacement {
+	if p == nil {
+		return nil
+	}
+	cp := p.deepCopy()
+	return &cp
+}
+
+// deepCopy copies a placement that is known to exist.
+func (p *ExecPlacement) deepCopy() ExecPlacement {
+	cp := *p
+	if len(p.Phases) > 0 {
+		cp.Phases = slices.Clone(p.Phases)
+	}
+	return cp
+}
+
+// Scrub returns a deep copy of p with scrub applied to every string field,
+// along with whether any field changed. When p is nil it returns (nil, false).
+func (p *ExecPlacement) Scrub(scrub func(string) string) (*ExecPlacement, bool) {
+	if p == nil {
+		return nil, false
+	}
+	cp := p.deepCopy()
+	if scrub == nil {
+		return &cp, false
+	}
+	rewrote := false
+	watch := func(s string) string {
+		if s == "" {
+			return s
+		}
+		out := scrub(s)
+		if out != s {
+			rewrote = true
+		}
+		return out
+	}
+	cp.Placement = watch(cp.Placement)
+	cp.RouteReason = watch(cp.RouteReason)
+	cp.ForgeJobID = watch(cp.ForgeJobID)
+	for i := range cp.Phases {
+		ph := &cp.Phases[i]
+		ph.PlannedRoute = watch(ph.PlannedRoute)
+		ph.ActualHost = watch(ph.ActualHost)
+		ph.Operator = watch(ph.Operator)
+		ph.RouteReason = watch(ph.RouteReason)
+		ph.ForgeJobID = watch(ph.ForgeJobID)
+		ph.FallbackReason = watch(ph.FallbackReason)
+		ph.Error = watch(ph.Error)
+	}
+	return &cp, rewrote
 }
 
 // Qualified reports whether the outcome was reached by anything other than the
@@ -496,6 +581,7 @@ type Registry struct {
 	bus                *bus.Bus
 	outputCapEnabled   bool
 	claimVerifier      *ClaimVerifier
+	derived            bool
 	// scrub removes watched credentials from every result text. Nil means no
 	// scrubbing, which is what a registry built without a composition root
 	// gets — tests, mostly.
@@ -1727,7 +1813,7 @@ func (r *Registry) Subset(keep func(Tool) bool) *Registry {
 		onActivationChange: r.onActivationChange,
 		bus:                r.bus,
 		outputCapEnabled:   r.outputCapEnabled,
-		claimVerifier:      r.claimVerifier,
+		derived:            true,
 		scrub:              r.scrub,
 	}
 	for name, t := range r.tools {
@@ -1780,7 +1866,7 @@ func (r *Registry) CloneEmpty() *Registry {
 		groupLastUsed:    make(map[string]int),
 		bus:              r.bus,
 		outputCapEnabled: r.outputCapEnabled,
-		claimVerifier:    r.claimVerifier,
+		derived:          true,
 		scrub:            r.scrub,
 	}
 }
@@ -1958,6 +2044,9 @@ func (r *Registry) run(ctx context.Context, call Call, override Handler) (result
 		for i, d := range result.Denials {
 			result.Denials[i].Reason = r.scrubText(d.Reason)
 		}
+		if result.ExecPlacement != nil {
+			result.ExecPlacement, _ = result.ExecPlacement.Scrub(r.scrubText)
+		}
 		if len(result.Content) > 0 {
 			if result.Text != "" {
 				result = Errorf("tool result cannot contain both Text and Content")
@@ -1991,7 +2080,12 @@ func (r *Registry) run(ctx context.Context, call Call, override Handler) (result
 		return cancelledBeforeRun("admission", err)
 	}
 
-	pre, err := r.preExecute(ctx, call)
+	// Route claim verification bus events to this registry's verifier (or an
+	// explicit nil binding for unattached derived child registries) without
+	// mutating the ctx passed to tool handlers.
+	busCtx := r.claimVerifyContext(ctx)
+
+	pre, err := r.preExecute(busCtx, call)
 	if err != nil {
 		return Errorf("tool pipeline: %v", err)
 	}
@@ -2030,7 +2124,7 @@ func (r *Registry) run(ctx context.Context, call Call, override Handler) (result
 		result = execResult
 	}
 
-	post, panicked, err := r.postExecute(ctx, call, result)
+	post, panicked, err := r.postExecute(busCtx, call, result)
 	if err != nil {
 		return Errorf("tool pipeline: %v", err)
 	}

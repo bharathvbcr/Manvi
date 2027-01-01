@@ -36,6 +36,11 @@ type Program struct {
 // back to the bare name. Nothing is remembered: what is in a checkout, and which
 // folders are checkouts, can change between two calls.
 func Find(ctx context.Context, name, root string) (Program, error) {
+	return FindOn(ctx, name, os.Getenv("PATH"), root)
+}
+
+// FindOn is Find on path in place of this process's PATH.
+func FindOn(ctx context.Context, name, path, root string) (Program, error) {
 	// The search takes an empty root to mean the working directory.
 	if root == "" {
 		return Program{}, errors.New(name + ": no repository to search outside of")
@@ -44,7 +49,7 @@ func Find(ctx context.Context, name, root string) (Program, error) {
 	if err != nil {
 		return Program{}, refusal(ctx, name, root, err)
 	}
-	program, err := search(ctx, name, os.Getenv("PATH"), folder)
+	program, err := search(ctx, name, path, folder)
 	if err != nil {
 		return Program{}, refusal(ctx, name, root, err)
 	}

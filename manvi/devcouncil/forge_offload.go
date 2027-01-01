@@ -1,14 +1,23 @@
 package devcouncil
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
 
 	"github.com/bharathvbcr/Manvi/hosttelemetry"
 	"github.com/bharathvbcr/Manvi/hosttelemetry/cmdclassify"
@@ -33,6 +42,37 @@ const maxForgeOffloadTimeout = 4 * time.Hour
 // invoke remote.Cancel over SSH before escalating to group SIGKILL.
 const forgeOffloadGracefulStop = 7 * time.Second
 
+const (
+	// forgeDetachedHeartbeatTTLSeconds is the finite server-side liveness lease
+	// TTL passed with --detach so orphaned jobs expire if Manvi crashes.
+	forgeDetachedHeartbeatTTLSeconds = 180
+	// forgeAttachExitSSHDrop is the SSH transport drop exit code (255).
+	forgeAttachExitSSHDrop = 255
+	// forgeAttachExitNoDaemon is forge-sched's exitNoDaemon code (69).
+	forgeAttachExitNoDaemon = 69
+	// forgeAttachMaxRetries bounds reconnect attempts in a row that bring no
+	// new output.
+	forgeAttachMaxRetries = 12
+	// forgeAttachMaxRetryDelay caps the doubling delay between them, which
+	// together stay well inside the heartbeat TTL.
+	forgeAttachMaxRetryDelay = 5 * time.Second
+	// forgeCancelTimeout bounds the explicit `forge-route cancel <job-id>` call.
+	forgeCancelTimeout = 7 * time.Second
+	// forgeOutputLimit caps captured offload output at 1 MiB.
+	forgeOutputLimit = 1024 * 1024
+	// forgeStatusLimit caps what forge-route says about itself on stderr, and
+	// the job ID a detached submit prints.
+	forgeStatusLimit = 64 * 1024
+)
+
+// forgeAttachRetryDelay is the first delay between transient attach retries; tests
+// may shorten it for fast deterministic execution.
+var forgeAttachRetryDelay = 500 * time.Millisecond
+
+var forgeJobIDRe = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+})
+
 // forgeRouteEnvAllowlist are non-secret configuration variables passed to
 // forge-route on top of sanitizedEnv. Operator credentials and API keys are
 // never forwarded.
@@ -55,6 +95,8 @@ var forgeRouteEnvAllowlist = []string{
 	"FORGE_ROUTE_CALM_SPILL",
 	"FORGE_ROUTE_CALM_SPILL_MIN_MEM_MIB",
 	"FORGE_ROUTE_SHARDS",
+	"FORGE_ROUTE_ARTIFACT_CACHE_DIR",
+	"FORGE_ROUTE_ARTIFACT_CACHE_MAX_BYTES",
 	"FORGE_ROUTE_MEMGUARD_LOG",
 	"FORGE_ROUTE_STATE_FILE",
 	"FORGE_MAC_LEASE_SOCK",
@@ -329,26 +371,227 @@ func forgeRouteEnvForWithPressure(dir string, hostBrokerActive bool, brokerSock 
 	return env
 }
 
+// forgeOffloadOutcome captures the result of one forge-route offload attempt,
+// including an optional sanitized Forge job ID and any fallback reason when
+// execution fell back to Mac.
+type forgeOffloadOutcome struct {
+	outText        string
+	exitCode       int
+	timedOut       bool
+	runErr         error
+	offloaded      bool
+	fallbackReason string
+	jobID          string
+	artifactOutcome
+}
+
+// Compiled on first use: nothing here is needed at startup, and package-level
+// regexps count against the init budget.
+var (
+	forgeJobLineRe = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)^forge(?:-route|-sched)?:.*?\b(?:offloaded to forge job|identical job|job)\s+([A-Za-z0-9._:-]+)`)
+	})
+	forgeJobKVRe = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)(?:^|\s)(?:forge_job_id|job_id)=([A-Za-z0-9._:-]+)`)
+	})
+)
+
+// extractForgeJobID parses an optional Forge job ID emitted by forge-route,
+// forge, or forge-sched and sanitizes it with sanitizeAdvisoryLine.
+func extractForgeJobID(output string) string {
+	for _, rawLine := range strings.Split(strings.ReplaceAll(output, "\r", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if m := forgeJobLineRe().FindStringSubmatch(line); len(m) == 2 {
+			if id := sanitizeForgeJobID(m[1]); id != "" {
+				return id
+			}
+		}
+		if m := forgeJobKVRe().FindStringSubmatch(line); len(m) == 2 {
+			if id := sanitizeForgeJobID(m[1]); id != "" {
+				return id
+			}
+		}
+	}
+	return ""
+}
+
+func sanitizeForgeJobID(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), ".,;:)]}")
+	return sanitizeAdvisoryLine(trimmed)
+}
+
+// The priorities an offload is queued at: "gate" for a command somebody is
+// waiting on, "adhoc" for the Forge phase of a split one.
+const (
+	forgeOffloadPriorityInteractive = "gate"
+	forgeOffloadPriorityBackground  = "adhoc"
+)
+
 // tryForgeOffload attempts to offload an eligible heavy build/test command via
 // forge-route after EvaluateCommand, EvaluateRedirectsOpsInRoot, and guardBegin
 // have already succeeded. It returns offloaded=false whenever forge-route is
 // unavailable, disabled, or requests local fallback (exit 78), so the caller
 // falls back cleanly to local contained execution.
 func (r *Registry) tryForgeOffload(ctx context.Context, command string) (outText string, exitCode int, timedOut bool, runErr error, offloaded bool) {
-	outText, exitCode, timedOut, runErr, offloaded, _ = r.tryForgeOffloadDetailed(ctx, command)
-	return outText, exitCode, timedOut, runErr, offloaded
+	out := r.tryForgeOffloadDetailed(ctx, command, forgeOffloadPriorityInteractive, nil)
+	return out.outText, out.exitCode, out.timedOut, out.runErr, out.offloaded
+}
+
+const forgeRouteLocalPrefix = "forge-route: local ("
+
+// extractForgeFallbackDetail extracts the sanitized forge-route local fallback
+// reason from combined subprocess output. When forge-route emits earlier
+// warnings, offload progress, or remote output before its trailing
+// "forge-route: local (...)" line, the last matching line is preferred so
+// earlier noise does not mask the actual fallback reason.
+func extractForgeFallbackDetail(raw string) string {
+	var matched string
+	for _, candidate := range strings.Split(strings.ReplaceAll(raw, "\r", "\n"), "\n") {
+		trimmed := strings.TrimSpace(candidate)
+		if strings.HasPrefix(trimmed, forgeRouteLocalPrefix) {
+			matched = trimmed
+		}
+	}
+	if matched != "" {
+		return sanitizeAdvisoryLine(matched)
+	}
+	return sanitizeAdvisoryLine(raw)
+}
+
+// cleanArtifactPatterns trims the artifact patterns a caller asked for, drops
+// empty ones and refuses any that could name a file outside the repository.
+func cleanArtifactPatterns(patterns []string) ([]string, error) {
+	var out []string
+	for _, raw := range patterns {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		if !repoRelative(p) || strings.ContainsFunc(p, unicode.IsControl) {
+			return nil, fmt.Errorf("artifact %q must be a path or glob relative to the repository root, with forward slashes and no \"..\"", raw)
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+// repoRelative reports whether p, written with forward slashes, stays below the
+// directory it is relative to. A colon is refused with the backslash: on
+// Windows either can start a path somewhere else.
+func repoRelative(p string) bool {
+	return p != "" && !strings.HasPrefix(p, "/") && !strings.ContainsAny(p, `\:`) &&
+		path.Clean(p) != "." && !slices.Contains(strings.Split(p, "/"), "..")
+}
+
+// parseDetachedJobID reads the job ID that `forge-route --detach` prints alone
+// on stdout.
+func parseDetachedJobID(stdout string) (string, bool) {
+	id := strings.TrimSpace(stdout)
+	return id, forgeJobIDRe().MatchString(id)
+}
+
+// unsupportedForgeFlag reports that forge-route refused one of names as a flag
+// it does not have, which an older one does before it submits anything.
+func unsupportedForgeFlag(output string, names ...string) bool {
+	for line := range strings.Lines(strings.ToLower(output)) {
+		if !strings.Contains(line, "flag provided but not defined") &&
+			!strings.Contains(line, "unknown flag") &&
+			!strings.Contains(line, "flag needs an argument") {
+			continue
+		}
+		for _, name := range names {
+			if strings.Contains(line, "-"+name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// joinOutput puts b after a, on a line of its own.
+func joinOutput(a, b string) string {
+	if a != "" && b != "" && !strings.HasSuffix(a, "\n") {
+		a += "\n"
+	}
+	return a + b
+}
+
+// forgeInterrupted reports that ctx ended the call: a call that finished by
+// itself just before ctx did keeps its own result.
+func forgeInterrupted(ctx context.Context, res procResult) bool {
+	return res.timedOut || (ctx.Err() != nil && res.err != nil)
+}
+
+// forgeInterruptedOutcome is the outcome of an offload that ctx ended.
+func forgeInterruptedOutcome(ctx context.Context, outText, jobID string) forgeOffloadOutcome {
+	out := forgeOffloadOutcome{outText: outText, offloaded: true, jobID: jobID}
+	if err := ctx.Err(); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		out.runErr = err
+	} else {
+		out.timedOut = true
+	}
+	return out
+}
+
+func forgeLaunchFailure(err error) forgeOffloadOutcome {
+	detail := sanitizeAdvisoryLine(err.Error())
+	if detail == "" {
+		return forgeOffloadOutcome{fallbackReason: "forge-route launch failed"}
+	}
+	return forgeOffloadOutcome{fallbackReason: "forge-route launch failed: " + detail}
+}
+
+func forgeLocalFallback(output string) forgeOffloadOutcome {
+	detail := extractForgeFallbackDetail(output)
+	if detail == "" {
+		return forgeOffloadOutcome{fallbackReason: "forge-route requested local fallback (exit 78)"}
+	}
+	return forgeOffloadOutcome{fallbackReason: "forge-route local fallback (exit 78): " + detail}
+}
+
+// forgeContactLost reports an exit status that is the connection's or the
+// daemon's and not the job's.
+func forgeContactLost(exitCode int) bool {
+	return exitCode == forgeAttachExitSSHDrop || exitCode == forgeAttachExitNoDaemon
+}
+
+// forgeLostContactError says that a job's result is unknown, so that no caller
+// reads the transport's exit status as the command's.
+func forgeLostContactError(jobID string, exitCode int) error {
+	return fmt.Errorf("lost contact with Forge job %s (exit %d), so its result is unknown", cmp.Or(jobID, "(no ID reported)"), exitCode)
+}
+
+// forgeCall is one validated forge-route invocation: the binary, its
+// environment, the arguments that describe the job, and the live output sink
+// (nil for none).
+type forgeCall struct {
+	bin     string
+	env     []string
+	jobArgs []string
+	live    io.Writer
 }
 
 // tryForgeOffloadDetailed is tryForgeOffload with a concise, sanitized
 // single-line fallbackReason populated whenever an attempted offload falls back
-// to local execution (forge-route launch failure or exit 78).
-func (r *Registry) tryForgeOffloadDetailed(ctx context.Context, command string) (outText string, exitCode int, timedOut bool, runErr error, offloaded bool, fallbackReason string) {
+// to local execution (forge-route launch failure or exit 78), plus a sanitized
+// Forge job ID when forge-route names one. An empty priority is the interactive
+// one.
+//
+// The job is submitted detached and its log followed by attach, so a dropped
+// connection does not lose it. A forge-route too old for that runs it in the
+// foreground, and so does a job with artifacts (nil for none): the forge-route
+// that waits for the job is the one that fetches them. It puts them in a
+// directory of their own, and installArtifacts moves them into the repository.
+func (r *Registry) tryForgeOffloadDetailed(ctx context.Context, command, priority string, artifacts *artifactRequest) forgeOffloadOutcome {
 	if !looksOffloadableCommand(command) {
-		return "", 0, false, nil, false, ""
+		return forgeOffloadOutcome{}
 	}
 	bin := r.resolveForgeRouteBin()
 	if bin == "" {
-		return "", 0, false, nil, false, ""
+		return forgeOffloadOutcome{}
 	}
 	brokerSock := r.macLeaseBrokerSock()
 	if brokerSock != "" && validateMacLeaseSockPath(brokerSock, r.deps.Root) != nil {
@@ -360,35 +603,216 @@ func (r *Registry) tryForgeOffloadDetailed(ctx context.Context, command string) 
 			snapPtr = &snap
 		}
 	}
+	jobArgs := []string{"--priority", cmp.Or(strings.TrimSpace(priority), forgeOffloadPriorityInteractive), "--dir", r.deps.Root}
+	var artifactDir string
+	if artifacts != nil {
+		dir, err := os.MkdirTemp("", "manvi-artifacts-")
+		if err != nil {
+			return forgeOffloadOutcome{fallbackReason: "no directory to receive artifacts in: " + sanitizeAdvisoryLine(err.Error())}
+		}
+		defer func() { _ = os.RemoveAll(dir) }()
+		artifactDir = dir
+		jobArgs = append(jobArgs, "--artifact-dir", dir)
+		for _, pattern := range artifacts.patterns {
+			jobArgs = append(jobArgs, "--artifact", pattern)
+		}
+	}
+	call := forgeCall{
+		bin:     bin,
+		env:     forgeRouteEnvForWithPressure(r.deps.Root, brokerSock != "", brokerSock, snapPtr),
+		jobArgs: append(jobArgs, "--shell", command),
+	}
+	if r.deps.ForgeOffloadOutput != nil {
+		live := &liveOutput{w: r.deps.ForgeOffloadOutput}
+		defer live.stop()
+		call.live = live
+	}
+	if artifacts == nil {
+		if out, supported := r.runDetachedForge(ctx, call); supported {
+			return out
+		}
+	}
+	out := r.runForegroundForge(ctx, call)
+	if artifacts != nil && out.offloaded && !out.timedOut && out.runErr == nil {
+		out.artifactOutcome = installArtifacts(r.deps.Root, artifactDir, artifacts.admit)
+	}
+	return out
+}
+
+// runForegroundForge runs the job with forge-route attached to it throughout.
+func (r *Registry) runForegroundForge(ctx context.Context, call forgeCall) forgeOffloadOutcome {
 	res := runProc(ctx, procSpec{
-		argv:         []string{bin, "--no-local-fallback", "--dir", r.deps.Root, "--shell", command},
+		argv:         append([]string{call.bin, "--no-local-fallback"}, call.jobArgs...),
 		dir:          r.deps.Root,
-		env:          forgeRouteEnvForWithPressure(r.deps.Root, brokerSock != "", brokerSock, snapPtr),
-		stdoutLimit:  1024 * 1024,
+		env:          call.env,
+		stdoutLimit:  forgeOutputLimit,
 		combined:     true,
+		keepTail:     true,
+		onOutput:     call.live,
 		gracefulStop: forgeOffloadGracefulStop,
 	})
-	if res.timedOut {
-		return string(res.stdout), 0, true, nil, true, ""
-	}
-	if res.failedToRun() {
-		// Never block local execution if forge-route cannot be launched.
-		detail := sanitizeAdvisoryLine(res.err.Error())
-		if detail == "" {
-			return "", 0, false, nil, false, "forge-route launch failed"
-		}
-		return "", 0, false, nil, false, "forge-route launch failed: " + detail
-	}
-	if res.exitCode == forgeRouteFallbackCode {
-		detail := sanitizeAdvisoryLine(string(res.stdout))
-		if detail == "" {
-			return "", 0, false, nil, false, "forge-route requested local fallback (exit 78)"
-		}
-		return "", 0, false, nil, false, "forge-route local fallback (exit 78): " + detail
-	}
 	output := string(res.stdout)
-	if res.stdoutNote != "" {
-		output = strings.TrimRight(output, "\n") + "\n" + res.stdoutNote + "\n"
+	jobID := extractForgeJobID(output)
+	switch {
+	case forgeInterrupted(ctx, res):
+		return forgeInterruptedOutcome(ctx, output, jobID)
+	case res.failedToRun():
+		// Never block local execution if forge-route cannot be launched.
+		return forgeLaunchFailure(res.err)
+	case res.exitCode == forgeRouteFallbackCode:
+		return forgeLocalFallback(output)
+	case res.exitCode == 2 && jobID == "" && unsupportedForgeFlag(output, "priority", "artifact"):
+		return forgeOffloadOutcome{fallbackReason: "forge-route is too old for this offload: " + sanitizeAdvisoryLine(output)}
 	}
-	return output, res.exitCode, false, nil, true, ""
+	out := forgeOffloadOutcome{outText: output, exitCode: res.exitCode, offloaded: true, jobID: jobID}
+	if forgeContactLost(res.exitCode) {
+		out.runErr = forgeLostContactError(jobID, res.exitCode)
+	}
+	return out
+}
+
+// runDetachedForge submits the job with --detach and follows its log. supported
+// is false when forge-route is too old to have the flags, and nothing was
+// submitted then.
+func (r *Registry) runDetachedForge(ctx context.Context, call forgeCall) (out forgeOffloadOutcome, supported bool) {
+	res := runProc(ctx, procSpec{
+		argv: append([]string{call.bin, "--no-local-fallback",
+			"--detach", "--heartbeat-ttl", strconv.Itoa(forgeDetachedHeartbeatTTLSeconds)}, call.jobArgs...),
+		dir:          r.deps.Root,
+		env:          call.env,
+		stdoutLimit:  forgeStatusLimit,
+		stderrLimit:  forgeStatusLimit,
+		keepTail:     true,
+		gracefulStop: forgeOffloadGracefulStop,
+	})
+	stdout, stderr := string(res.stdout), string(res.stderr)
+	jobID, haveID := parseDetachedJobID(stdout)
+	switch {
+	case forgeInterrupted(ctx, res):
+		if !haveID {
+			jobID = extractForgeJobID(stderr)
+			haveID = forgeJobIDRe().MatchString(jobID)
+		}
+		if haveID {
+			// Submitted before the time ran out: nobody will read its result.
+			r.cancelForgeJob(ctx, call, jobID)
+		}
+		return forgeInterruptedOutcome(ctx, joinOutput(stdout, stderr), sanitizeForgeJobID(jobID)), true
+	case res.failedToRun():
+		// Never block local execution if forge-route cannot be launched.
+		return forgeLaunchFailure(res.err), true
+	case res.exitCode == forgeRouteFallbackCode:
+		return forgeLocalFallback(joinOutput(stderr, stdout)), true
+	case res.exitCode == 2 && unsupportedForgeFlag(joinOutput(stderr, stdout), "heartbeat-ttl", "detach", "priority"):
+		return forgeOffloadOutcome{}, false
+	case res.exitCode != 0:
+		// The command has no exit status: this one is the submit's own.
+		return forgeOffloadOutcome{
+			outText:   joinOutput(stdout, stderr),
+			exitCode:  res.exitCode,
+			runErr:    fmt.Errorf("forge-route could not submit the job (exit %d)", res.exitCode),
+			offloaded: true,
+			jobID:     extractForgeJobID(stderr),
+		}, true
+	case !haveID:
+		// The job may be running, so it is neither rerun locally nor reported
+		// as a success: only its own exit status could say that.
+		return forgeOffloadOutcome{
+			outText:   joinOutput(stdout, stderr),
+			runErr:    errors.New("forge-route accepted the job but reported no job ID, so its result is unknown"),
+			offloaded: true,
+			jobID:     extractForgeJobID(stderr),
+		}, true
+	}
+	if call.live != nil {
+		_, _ = call.live.Write(res.stderr)
+	}
+	out = r.followForgeJob(ctx, call, jobID)
+	out.offloaded = true
+	out.jobID = sanitizeForgeJobID(jobID)
+	return out, true
+}
+
+// followForgeJob streams a detached job's log until the job ends, reattaching
+// at the byte it had reached when the connection or the daemon goes away. The
+// job is cancelled whenever this stops following it before its end.
+func (r *Registry) followForgeJob(ctx context.Context, call forgeCall, jobID string) forgeOffloadOutcome {
+	log := newCapture(forgeOutputLimit, true, call.live)
+	failures := 0
+	for {
+		// The log is forge-route's stdout alone, so its length is the offset;
+		// forge-route's own messages go to stderr.
+		offset := log.written()
+		res := runProc(ctx, procSpec{
+			argv:         []string{call.bin, "attach", jobID, "--offset", strconv.FormatInt(offset, 10)},
+			dir:          r.deps.Root,
+			env:          call.env,
+			stdout:       log,
+			stderrLimit:  forgeStatusLimit,
+			keepTail:     true,
+			onOutput:     call.live,
+			gracefulStop: forgeOffloadGracefulStop,
+		})
+		text, _, _ := log.snapshot()
+		// What forge-route said of itself explains an end that is not success.
+		withStatus := joinOutput(string(text), string(res.stderr))
+		switch {
+		case forgeInterrupted(ctx, res):
+			r.cancelForgeJob(ctx, call, jobID)
+			return forgeInterruptedOutcome(ctx, withStatus, "")
+		case res.failedToRun():
+			r.cancelForgeJob(ctx, call, jobID)
+			return forgeOffloadOutcome{outText: withStatus, exitCode: -1, runErr: res.err}
+		case res.exitCode == 0:
+			return forgeOffloadOutcome{outText: string(text)}
+		case !forgeContactLost(res.exitCode):
+			return forgeOffloadOutcome{outText: withStatus, exitCode: res.exitCode}
+		}
+
+		if log.written() > offset {
+			failures = 0
+		}
+		if failures == forgeAttachMaxRetries {
+			r.cancelForgeJob(ctx, call, jobID)
+			return forgeOffloadOutcome{outText: withStatus, exitCode: res.exitCode, runErr: forgeLostContactError(sanitizeForgeJobID(jobID), res.exitCode)}
+		}
+		delay := min(forgeAttachRetryDelay<<failures, forgeAttachMaxRetryDelay)
+		failures++
+		slog.Warn("forge offload reattaching after disconnect",
+			"job_id", sanitizeForgeJobID(jobID),
+			"exit_code", res.exitCode,
+			"offset", log.written(),
+			"attempt", failures,
+		)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			r.cancelForgeJob(ctx, call, jobID)
+			return forgeInterruptedOutcome(ctx, withStatus, "")
+		case <-timer.C:
+		}
+	}
+}
+
+// cancelForgeJob asks Forge to stop a job nobody is following any more. It runs
+// after ctx has ended, so it has its own short deadline. A job it cannot reach
+// ends when its heartbeat TTL does.
+func (r *Registry) cancelForgeJob(ctx context.Context, call forgeCall, jobID string) {
+	res := runProc(context.WithoutCancel(ctx), procSpec{
+		argv:        []string{call.bin, "cancel", jobID},
+		dir:         r.deps.Root,
+		env:         call.env,
+		timeout:     forgeCancelTimeout,
+		stdoutLimit: 4096,
+		combined:    true,
+	})
+	if res.err != nil || res.timedOut {
+		slog.Warn("forge offload job was not cancelled; it ends when its heartbeat expires",
+			"job_id", sanitizeForgeJobID(jobID),
+			"exit_code", res.exitCode,
+			"timed_out", res.timedOut,
+			"detail", sanitizeAdvisoryLine(string(res.stdout)),
+		)
+	}
 }

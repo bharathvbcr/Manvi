@@ -17,6 +17,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/internal/childgroup"
 	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
+	"github.com/bharathvbcr/Manvi/manvi/internal/proctree"
 )
 
 // procWaitDelay bounds how long a descendant may hold the stdio pipes after
@@ -59,10 +60,24 @@ type procSpec struct {
 	// stdoutLimit, in the order the child wrote it.
 	stdoutLimit, stderrLimit int
 	combined                 bool
+	// onOutput, when non-nil, receives each captured output chunk as bytes
+	// arrive, from both streams but one chunk at a time, and none after runProc
+	// has returned. Write errors from onOutput are ignored so a slow or broken sink
+	// never causes os/exec to tear down the child's pipe with SIGPIPE.
+	onOutput io.Writer
+	// keepTail, when true, splits the capture limit into a fixed head slice
+	// (256 KiB of 1 MiB, or proportionally for smaller limits) and a
+	// ring-buffered tail slice (768 KiB of 1 MiB) joined with a truncation
+	// marker in snapshot(). When false, default head-only limitWriter behavior
+	// is preserved.
+	keepTail bool
 	// hostProgram says argv[0] names a program this package asks on its own
 	// account, so it is found outside dir's repository. A command of the
 	// agent's is run as it was written.
 	hostProgram bool
+	// searchPath, when set, is the PATH a hostProgram is looked for on, in place
+	// of this process's.
+	searchPath *string
 }
 
 // procResult is what a bounded call produced.
@@ -102,8 +117,9 @@ func (r procResult) failedToRun() bool {
 //     started and left in that group does not survive the call: `sleep 30 &`
 //     used to outlive the tool call that ran it, unattached to anything that
 //     would clean it up.
-//     The limit is the group itself, and the group kill is unix-only:
-//     proc.ConfigureGroup and proc.KillGroup do nothing elsewhere. A
+//     On Windows a job object stands in for the group, and is ended when ctx
+//     ends but not on the other ways out: there a daemon such as devmap's has no
+//     way to leave it. The limit is the group itself. A
 //     descendant that leaves the group, by setsid or setpgid, or a
 //     double-forked daemon that does so, is not signalled and outlives the call,
 //     reparented to init/launchd. Nothing here bounds it afterwards: macOS has
@@ -146,7 +162,11 @@ func runProc(ctx context.Context, spec procSpec) procResult {
 	var cmd *exec.Cmd
 	env := spec.env
 	if spec.hostProgram {
-		program, err := hostprogram.Find(ctx, spec.argv[0], spec.dir)
+		searchPath := os.Getenv("PATH")
+		if spec.searchPath != nil {
+			searchPath = *spec.searchPath
+		}
+		program, err := hostprogram.FindOn(ctx, spec.argv[0], searchPath, spec.dir)
 		if err != nil {
 			// Time that ran out before the program was had is this call's
 			// timeout, as it is when it runs out while the program runs: the
@@ -192,10 +212,18 @@ func runProc(ctx context.Context, spec procSpec) procResult {
 		cmd.ExtraFiles = spec.extraFiles
 	}
 
-	stdout := newCapture(spec.stdoutLimit)
+	var live io.Writer
+	if spec.onOutput != nil {
+		lo := &liveOutput{w: spec.onOutput}
+		// A copy goroutine abandoned at the deadline must not keep writing to
+		// the caller's sink after this call has returned.
+		defer lo.stop()
+		live = lo
+	}
+	stdout := newCapture(spec.stdoutLimit, spec.keepTail, live)
 	stderr := stdout
 	if !spec.combined {
-		stderr = newCapture(spec.stderrLimit)
+		stderr = newCapture(spec.stderrLimit, spec.keepTail, live)
 	}
 	cmd.Stdout = stdout
 	if spec.stdout != nil {
@@ -207,7 +235,7 @@ func runProc(ctx context.Context, spec procSpec) procResult {
 
 	var exitCode int
 	runFn := func() error {
-		err := cmd.Start()
+		tree, err := proctree.Start(cmd)
 		if err == nil {
 			pgid := 0
 			if cmd.Process != nil {
@@ -221,13 +249,14 @@ func runProc(ctx context.Context, spec procSpec) procResult {
 					defer hooks.OnExit(pgid)
 				}
 			}
+			defer tree.Close()
 			err = cmd.Wait()
 		}
 		// Reaped on a clean or failed exit as well as on the deadline. Read
 		// here, inside the goroutine that owns cmd, because on a timeout this
 		// goroutine may still be writing it.
-		if cmd.Process != nil {
-			proc.KillGroup(cmd.Process.Pid)
+		if tree != nil && (runtime.GOOS != "windows" || ctx.Err() != nil) {
+			tree.Kill()
 		}
 		if cmd.ProcessState != nil {
 			exitCode = cmd.ProcessState.ExitCode()
@@ -278,24 +307,165 @@ func runProc(ctx context.Context, spec procSpec) procResult {
 	return res
 }
 
-// lockedCapture serialises a limitWriter between the copy goroutine and a
-// reader that may arrive while it is still running.
+const (
+	// headTailHeadBytes and headTailTotalBytes define the default 1/4 head
+	// (256 KiB) and 3/4 tail (768 KiB) split for a 1 MiB keepTail capture.
+	headTailHeadBytes  = 256 * 1024
+	headTailTotalBytes = 1024 * 1024
+)
+
+// lockedCapture serialises a capture between the copy goroutine and a reader
+// that may arrive while it is still running. When keepTail is true, it retains
+// a fixed head slice and a ring-buffered tail slice within the cap; otherwise
+// it delegates to limitWriter for head-only capture. When onOutput is non-nil,
+// every written chunk is also teed to onOutput as bytes arrive.
 type lockedCapture struct {
-	mu  sync.Mutex
+	mu       sync.Mutex
+	onOutput io.Writer
+	keepTail bool
+	total    int64 // bytes written to it, kept or not
+
+	// Head-only capture state (keepTail == false).
 	buf bytes.Buffer
 	lw  limitWriter
+
+	// Head+tail capture state (keepTail == true).
+	headLimit int
+	tailLimit int
+	head      []byte
+	tail      []byte
+	tailPos   int
+	tailFull  bool
+	dropped   int
 }
 
-func newCapture(limit int) *lockedCapture {
-	c := &lockedCapture{}
-	c.lw = limitWriter{w: &c.buf, limit: limit}
+func headTailSplit(limit int) (headLimit, tailLimit int) {
+	if limit <= 0 {
+		return 0, 0
+	}
+	headLimit = int(int64(limit) * headTailHeadBytes / headTailTotalBytes)
+	if limit >= 2 && headLimit == 0 {
+		headLimit = 1
+	}
+	tailLimit = limit - headLimit
+	return headLimit, tailLimit
+}
+
+func newCapture(limit int, keepTail bool, onOutput io.Writer) *lockedCapture {
+	c := &lockedCapture{
+		onOutput: onOutput,
+		keepTail: keepTail,
+	}
+	if keepTail {
+		c.headLimit, c.tailLimit = headTailSplit(limit)
+	} else {
+		c.lw = limitWriter{w: &c.buf, limit: limit}
+	}
 	return c
 }
 
 func (c *lockedCapture) Write(p []byte) (int, error) {
 	c.mu.Lock()
+	if c.keepTail {
+		c.writeHeadTailLocked(p)
+	} else {
+		_, _ = c.lw.Write(p)
+	}
+	c.total += int64(len(p))
+	c.mu.Unlock()
+	// Outside mu, so a slow sink cannot hold up snapshot at a deadline.
+	if c.onOutput != nil && len(p) > 0 {
+		_, _ = c.onOutput.Write(p)
+	}
+	return len(p), nil
+}
+
+// written is how many bytes have been written so far, kept or not.
+func (c *lockedCapture) written() int64 {
+	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.lw.Write(p)
+	return c.total
+}
+
+// liveOutput passes output on to w one chunk at a time, whichever stream it
+// came from, until stop. It never reports an error: see procSpec.onOutput.
+type liveOutput struct {
+	mu      sync.Mutex
+	w       io.Writer
+	stopped atomic.Bool
+}
+
+func (l *liveOutput) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.stopped.Load() {
+		_, _ = l.w.Write(p)
+	}
+	return len(p), nil
+}
+
+// stop ends the forwarding. It does not wait for a write in progress, which a
+// blocked sink could hold forever.
+func (l *liveOutput) stop() { l.stopped.Store(true) }
+
+func (c *lockedCapture) writeHeadTailLocked(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	if len(c.head) < c.headLimit {
+		need := c.headLimit - len(c.head)
+		if len(p) <= need {
+			c.head = append(c.head, p...)
+			return
+		}
+		c.head = append(c.head, p[:need]...)
+		p = p[need:]
+	}
+	if c.tailLimit <= 0 {
+		c.dropped += len(p)
+		return
+	}
+	if len(p) >= c.tailLimit {
+		prevTailLen := len(c.tail)
+		if c.tailFull {
+			prevTailLen = c.tailLimit
+		}
+		c.dropped += prevTailLen + (len(p) - c.tailLimit)
+		if len(c.tail) < c.tailLimit {
+			c.tail = make([]byte, c.tailLimit)
+		}
+		copy(c.tail, p[len(p)-c.tailLimit:])
+		c.tailPos = 0
+		c.tailFull = true
+		return
+	}
+	if !c.tailFull {
+		if len(c.tail)+len(p) <= c.tailLimit {
+			c.tail = append(c.tail, p...)
+			if len(c.tail) == c.tailLimit {
+				c.tailPos = 0
+				c.tailFull = true
+			} else {
+				c.tailPos = len(c.tail)
+			}
+			return
+		}
+		fill := c.tailLimit - len(c.tail)
+		c.tail = append(c.tail, p[:fill]...)
+		rem := p[fill:]
+		copy(c.tail, rem)
+		c.tailPos = len(rem)
+		c.tailFull = true
+		c.dropped += len(rem)
+		return
+	}
+	c.dropped += len(p)
+	first := min(len(p), c.tailLimit-c.tailPos)
+	copy(c.tail[c.tailPos:], p[:first])
+	if first < len(p) {
+		copy(c.tail, p[first:])
+	}
+	c.tailPos = (c.tailPos + len(p)) % c.tailLimit
 }
 
 // snapshot copies what has been captured so far, the truncation note, and how
@@ -303,7 +473,41 @@ func (c *lockedCapture) Write(p []byte) (int, error) {
 func (c *lockedCapture) snapshot() ([]byte, string, int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return bytes.Clone(c.buf.Bytes()), c.lw.truncationNote(), c.lw.dropped
+	if !c.keepTail {
+		return bytes.Clone(c.buf.Bytes()), c.lw.truncationNote(), c.lw.dropped
+	}
+	tailLen := len(c.tail)
+	if c.tailFull {
+		tailLen = c.tailLimit
+	}
+	if c.dropped == 0 {
+		out := make([]byte, 0, len(c.head)+tailLen)
+		out = append(out, c.head...)
+		if c.tailFull {
+			out = append(out, c.tail[c.tailPos:]...)
+			out = append(out, c.tail[:c.tailPos]...)
+		} else {
+			out = append(out, c.tail...)
+		}
+		return out, "", 0
+	}
+	note := truncationNoteFor(len(c.head)+tailLen, c.dropped)
+	out := make([]byte, 0, len(c.head)+len(note)+2+tailLen)
+	out = append(out, c.head...)
+	if len(c.head) > 0 && c.head[len(c.head)-1] != '\n' {
+		out = append(out, '\n')
+	}
+	out = append(out, note...)
+	if tailLen > 0 {
+		out = append(out, '\n')
+		if c.tailFull {
+			out = append(out, c.tail[c.tailPos:]...)
+			out = append(out, c.tail[:c.tailPos]...)
+		} else {
+			out = append(out, c.tail...)
+		}
+	}
+	return out, note, c.dropped
 }
 
 // limitWriter forwards at most limit bytes to w and silently discards the rest,

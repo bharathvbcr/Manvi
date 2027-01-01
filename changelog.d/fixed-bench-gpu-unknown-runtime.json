@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "A workflow that calls the GPU benchmark workflow with a `runtime` other than `all`, `ollama`, `vllm` or `lm-studio` now fails. It used to pass without running a benchmark."
+}
