@@ -1,0 +1,9 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve",
+    "waylode"
+  ],
+  "summary": "The Linux desktop broker (`native/`) moves to `zbus` 5.19.3 (and `zbus_macros` 5.19.3), fixing RUSTSEC-2026-0752 (a D-Bus service deadlock) so `cargo audit` passes on `native/Cargo.lock`."
+}
