@@ -1287,3 +1287,41 @@ func TestBuildCLIReviewModuleFailsClosedWithoutDcredact(t *testing.T) {
 		}
 	})
 }
+
+func TestReviewHelpSubcommandAndInvalidFlagStderr(t *testing.T) {
+	t.Run("review help prints reviewUsage", func(t *testing.T) {
+		var out, notes bytes.Buffer
+		if st := exitStatus(&out, &notes, []string{"review", "help"}); st != 0 {
+			t.Fatalf("manvi review help exited %d (stdout=%q stderr=%q)", st, out.String(), notes.String())
+		}
+		if notes.Len() != 0 {
+			t.Errorf("manvi review help wrote unexpected stderr: %q", notes.String())
+		}
+		if out.String() != reviewUsage {
+			t.Errorf("manvi review help did not print reviewUsage:\ngot:\n%s\nwant:\n%s", out.String(), reviewUsage)
+		}
+	})
+
+	t.Run("review invalid flag prints error once with double-dash usage", func(t *testing.T) {
+		var out, notes bytes.Buffer
+		if st := exitStatus(&out, &notes, []string{"review", "--bogus"}); st != 1 {
+			t.Fatalf("manvi review --bogus exited %d, want 1 (stdout=%q stderr=%q)", st, out.String(), notes.String())
+		}
+		if out.Len() != 0 {
+			t.Errorf("manvi review --bogus wrote unexpected stdout: %q", out.String())
+		}
+		stderr := notes.String()
+		if strings.Contains(stderr, "Usage of review:") {
+			t.Errorf("manvi review --bogus leaked raw Go FlagSet usage:\n%s", stderr)
+		}
+		if got := strings.Count(stderr, "flag provided but not defined"); got != 1 {
+			t.Errorf("manvi review --bogus printed parse error %d times, want 1:\n%s", got, stderr)
+		}
+		if !strings.Contains(stderr, "manvi review:") {
+			t.Errorf("manvi review --bogus stderr missing 'manvi review:' prefix:\n%s", stderr)
+		}
+		if !strings.Contains(stderr, reviewUsage) {
+			t.Errorf("manvi review --bogus stderr missing reviewUsage:\n%s", stderr)
+		}
+	})
+}

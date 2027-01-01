@@ -1,0 +1,5 @@
+{
+  "kind": "fixed",
+  "consumers": ["cli"],
+  "summary": "`manvi help <subcommand>` now routes to the target subcommand's help output (and rejects unknown or internal commands with a non-zero exit status), and `manvi review` now supports `manvi review help` while silencing raw Go `FlagSet` stderr output on invalid flags."
+}

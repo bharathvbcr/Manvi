@@ -217,8 +217,12 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 }
 
 func reviewCommandWithLoader(ctx context.Context, out, notes io.Writer, loadReg func() (*flags.Registry, error), args []string, mod *serve.PRReviewModule) error {
+	if helpRequested(args) || (len(args) > 0 && args[0] == "help") {
+		_, err := io.WriteString(out, reviewUsage)
+		return err
+	}
 	fs := flag.NewFlagSet("review", flag.ContinueOnError)
-	fs.SetOutput(notes)
+	fs.SetOutput(io.Discard)
 
 	var (
 		checkoutPath       string
@@ -286,7 +290,11 @@ func reviewCommandWithLoader(ctx context.Context, out, notes io.Writer, loadReg 
 	fs.BoolVar(&showHelp, "h", false, "show help")
 
 	if err := fs.Parse(args); err != nil {
-		return err
+		if errors.Is(err, flag.ErrHelp) {
+			_, werr := io.WriteString(out, reviewUsage)
+			return werr
+		}
+		return fmt.Errorf("manvi review: %w\n\n%s", err, reviewUsage)
 	}
 	if showHelp {
 		_, _ = io.WriteString(out, reviewUsage)
