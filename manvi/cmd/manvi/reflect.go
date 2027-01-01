@@ -73,39 +73,33 @@ type reflectOptions struct {
 	timeout time.Duration
 }
 
+var reflectFlagSpecs = []strictFlagSpec{
+	{name: "--help", aliases: []string{"-h"}},
+	{name: clidocs.ReflectFlagSession.Flag(), takesValue: true},
+	{name: clidocs.ReflectFlagLibrary.Flag(), takesValue: true},
+	{name: clidocs.ReflectFlagTimeout.Flag(), takesValue: true},
+}
+
 func parseReflectArgs(args []string) (opts reflectOptions, help bool, err error) {
 	opts.timeout = defaultReflectTimeout
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		next := func() (string, error) {
-			if i+1 >= len(args) {
-				return "", fmt.Errorf("%s needs a value", arg)
-			}
-			i++
-			return args[i], nil
+	parsed, err := parseStrictSpecArgs("reflect", args, reflectFlagSpecs)
+	if err != nil {
+		return reflectOptions{}, false, err
+	}
+	if parsed.bools["--help"] {
+		return reflectOptions{}, true, nil
+	}
+	if len(parsed.positional) > 0 {
+		return reflectOptions{}, false, unexpectedArgError("reflect", parsed.positional[0])
+	}
+	opts.session = parsed.values[clidocs.ReflectFlagSession.Flag()]
+	opts.library = parsed.values[clidocs.ReflectFlagLibrary.Flag()]
+	if raw, ok := parsed.values[clidocs.ReflectFlagTimeout.Flag()]; ok {
+		d, convErr := time.ParseDuration(raw)
+		if convErr != nil || d <= 0 {
+			return reflectOptions{}, false, fmt.Errorf("--timeout must be a positive duration such as 5m, got %q", raw)
 		}
-		switch arg {
-		case "-h", "--help":
-			return reflectOptions{}, true, nil
-		case clidocs.ReflectFlagSession.Flag():
-			opts.session, err = next()
-		case clidocs.ReflectFlagLibrary.Flag():
-			opts.library, err = next()
-		case clidocs.ReflectFlagTimeout.Flag():
-			var raw string
-			if raw, err = next(); err == nil {
-				d, convErr := time.ParseDuration(raw)
-				if convErr != nil || d <= 0 {
-					return reflectOptions{}, false, fmt.Errorf("--timeout must be a positive duration such as 5m, got %q", raw)
-				}
-				opts.timeout = d
-			}
-		default:
-			return reflectOptions{}, false, fmt.Errorf("reflect: unknown argument %q\n\n%s", arg, reflectUsage)
-		}
-		if err != nil {
-			return reflectOptions{}, false, err
-		}
+		opts.timeout = d
 	}
 	if strings.TrimSpace(opts.session) == "" {
 		return reflectOptions{}, false, fmt.Errorf("reflect: --session is required\n\n%s", reflectUsage)

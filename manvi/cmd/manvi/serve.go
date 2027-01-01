@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -37,13 +38,16 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/session"
 )
 
-const serveUsage = `manvi serve — expose the harness's planes to a host process over stdio
+var serveUsage = `manvi serve — expose the harness's planes to a host process over stdio
 
 Usage:
   manvi serve [--posture host|devcouncil] [--workbench-db /absolute/profile.sqlite]
   manvi serve --listen /absolute/dir/serve.sock [--idle-exit 5m] [--posture ...] [--workbench-db ...]
   manvi serve --listen /absolute/dir/serve.sock --schedules
   manvi serve --attach /absolute/dir/serve.sock
+
+Options:
+` + clidocs.FormatOptionLines(clidocs.ServeFlags, 48) + `  -h, --help, help                                Show this help
 
 Speaks NDJSON on stdin/stdout: one JSON request object per line in, one
 response object per line out, correlated by the caller's "id". Diagnostics go
@@ -108,6 +112,203 @@ auto-fix verification). Off by default so untrusted pull-request code is never
 executed unless the operator opts in.
 `
 
+type serveOptions struct {
+	posture               serve.Posture
+	hostPostureNamed      bool
+	schedules             bool
+	allowVerificationExec bool
+	workbenchDB           string
+	legacyWorkbenchCRUD   bool
+	moduleDeclPaths       []string
+	approvalPubKeys       []ed25519.PublicKey
+	approvalNonceLedger   string
+	memguardSocket        string
+	listenPath            string
+	attachPath            string
+	idleExit              time.Duration
+	hostResourceCfg       serve.HostResourceConfig
+}
+
+func defaultServeOptions() serveOptions {
+	return serveOptions{
+		posture:  serve.PostureHost,
+		idleExit: defaultServeIdleExit,
+	}
+}
+
+func serveFlagSpecs() []strictFlagSpec {
+	specs := make([]strictFlagSpec, 0, len(clidocs.ServeFlags)+1)
+	specs = append(specs, strictFlagSpec{name: "--help", aliases: []string{"-h"}})
+	for _, fl := range clidocs.ServeFlags {
+		flag := fl.Flag()
+		aliases := make([]string, len(fl.Aliases))
+		for i := range fl.Aliases {
+			aliases[i] = fl.AliasFlag(i)
+		}
+		specs = append(specs, strictFlagSpec{
+			name:       flag,
+			aliases:    aliases,
+			takesValue: fl.Value != "",
+			repeatable: flag == clidocs.ServeFlagModule.Flag() || flag == clidocs.ServeFlagApprovalPublicKey.Flag(),
+		})
+	}
+	return specs
+}
+
+func parseServeArgs(args []string, defaults serveOptions) (serveOptions, bool, error) {
+	parsed, err := parseStrictSpecArgs("serve", args, serveFlagSpecs())
+	if err != nil {
+		return serveOptions{}, false, err
+	}
+	if parsed.bools["--help"] || slices.Contains(parsed.positional, "help") {
+		return serveOptions{}, true, nil
+	}
+	opts, err := applyParsedServeArgs(parsed, defaults)
+	if err != nil {
+		return serveOptions{}, false, err
+	}
+	return opts, false, nil
+}
+
+func applyParsedServeArgs(parsed parsedArgs, defaults serveOptions) (serveOptions, error) {
+	opts := defaults
+	if opts.posture == "" {
+		opts.posture = serve.PostureHost
+	}
+	if opts.idleExit == 0 {
+		opts.idleExit = defaultServeIdleExit
+	}
+
+	// Socket flags: validate duplicates, paths, mutual exclusion, and --attach compatibility.
+	if parsed.counts[clidocs.ServeFlagListen.Flag()] > 1 {
+		return serveOptions{}, fmt.Errorf("--listen must be supplied only once")
+	}
+	if raw, ok := parsed.values[clidocs.ServeFlagListen.Flag()]; ok {
+		if !filepath.IsAbs(raw) || strings.ContainsRune(raw, '\x00') {
+			return serveOptions{}, fmt.Errorf("--listen needs an absolute socket path")
+		}
+		opts.listenPath = filepath.Clean(raw)
+	}
+	if parsed.counts[clidocs.ServeFlagAttach.Flag()] > 1 {
+		return serveOptions{}, fmt.Errorf("--attach must be supplied only once")
+	}
+	if raw, ok := parsed.values[clidocs.ServeFlagAttach.Flag()]; ok {
+		if !filepath.IsAbs(raw) || strings.ContainsRune(raw, '\x00') {
+			return serveOptions{}, fmt.Errorf("--attach needs an absolute socket path")
+		}
+		opts.attachPath = filepath.Clean(raw)
+	}
+	if parsed.counts[clidocs.ServeFlagIdleExit.Flag()] > 1 {
+		return serveOptions{}, fmt.Errorf("--idle-exit must be supplied only once")
+	}
+	idleSet := false
+	if raw, ok := parsed.values[clidocs.ServeFlagIdleExit.Flag()]; ok {
+		d, parseErr := time.ParseDuration(raw)
+		if parseErr != nil || d <= 0 || d > serve.MaxIdleExit {
+			return serveOptions{}, fmt.Errorf("--idle-exit needs a duration between 1ns and %s such as 90s or 5m, not %q", serve.MaxIdleExit, raw)
+		}
+		opts.idleExit, idleSet = d, true
+	}
+	if opts.listenPath != "" && opts.attachPath != "" {
+		return serveOptions{}, fmt.Errorf("--listen and --attach cannot be used together")
+	}
+	if idleSet && opts.listenPath == "" {
+		return serveOptions{}, fmt.Errorf("--idle-exit applies to --listen: a stdio server ends when its host closes stdin")
+	}
+	if opts.attachPath != "" {
+		for _, fl := range clidocs.ServeFlags {
+			name := fl.Flag()
+			if name == clidocs.ServeFlagAttach.Flag() {
+				continue
+			}
+			if parsed.counts[name] > 0 {
+				return serveOptions{}, fmt.Errorf("--attach cannot be combined with %q", name)
+			}
+		}
+		if len(parsed.positional) > 0 {
+			return serveOptions{}, fmt.Errorf("--attach cannot be combined with %q", parsed.positional[0])
+		}
+		return opts, nil
+	}
+
+	if len(parsed.positional) > 0 {
+		return serveOptions{}, unexpectedArgError("serve", parsed.positional[0])
+	}
+
+	if raw, ok := parsed.values[clidocs.ServeFlagPosture.Flag()]; ok {
+		switch strings.ToLower(raw) {
+		case string(serve.PostureHost):
+			opts.posture = serve.PostureHost
+			opts.hostPostureNamed = true
+		case string(serve.PostureDevCouncil):
+			opts.posture = serve.PostureDevCouncil
+		default:
+			return serveOptions{}, fmt.Errorf("unknown posture %q (want host or devcouncil)", raw)
+		}
+	}
+	if parsed.bools[clidocs.ServeFlagSchedules.Flag()] {
+		opts.schedules = true
+	}
+	if parsed.bools[clidocs.ServeFlagAllowVerificationExec.Flag()] {
+		opts.allowVerificationExec = true
+	}
+	if parsed.counts[clidocs.ServeFlagWorkbenchDB.Flag()] > 1 {
+		return serveOptions{}, fmt.Errorf("--workbench-db must be supplied only once")
+	}
+	if raw, ok := parsed.values[clidocs.ServeFlagWorkbenchDB.Flag()]; ok {
+		if !filepath.IsAbs(raw) || strings.ContainsRune(raw, '\x00') {
+			return serveOptions{}, fmt.Errorf("--workbench-db needs an absolute profile database path")
+		}
+		opts.workbenchDB = filepath.Clean(raw)
+	}
+	if parsed.bools[clidocs.ServeFlagLegacyWorkbenchCRUD.Flag()] {
+		opts.legacyWorkbenchCRUD = true
+	}
+	if raw, ok := parsed.values[clidocs.ServeFlagMemguardSocket.Flag()]; ok {
+		if !filepath.IsAbs(raw) || strings.ContainsRune(raw, '\x00') {
+			return serveOptions{}, fmt.Errorf("--memguard-socket needs an absolute unix socket path")
+		}
+		opts.memguardSocket = filepath.Clean(raw)
+	}
+	for _, raw := range parsed.multiValues[clidocs.ServeFlagModule.Flag()] {
+		if !filepath.IsAbs(raw) || strings.ContainsRune(raw, '\x00') {
+			return serveOptions{}, fmt.Errorf("--module needs an absolute external module declaration path")
+		}
+		opts.moduleDeclPaths = append(opts.moduleDeclPaths, filepath.Clean(raw))
+	}
+	for _, raw := range parsed.multiValues[clidocs.ServeFlagApprovalPublicKey.Flag()] {
+		pub, err := parseApprovalPublicKey(raw)
+		if err != nil {
+			return serveOptions{}, fmt.Errorf("--approval-public-key: %w", err)
+		}
+		opts.approvalPubKeys = append(opts.approvalPubKeys, pub)
+	}
+	if raw, ok := parsed.values[clidocs.ServeFlagApprovalNonceLedger.Flag()]; ok {
+		if !filepath.IsAbs(raw) || strings.ContainsRune(raw, '\x00') {
+			return serveOptions{}, fmt.Errorf("--approval-nonce-ledger needs an absolute file path")
+		}
+		opts.approvalNonceLedger = filepath.Clean(raw)
+	}
+	for _, fl := range clidocs.ServeHostResourceFlags {
+		if raw, ok := parsed.values[fl.Flag()]; ok {
+			if _, err := applyHostResourceValue(fl.Flag(), raw, &opts.hostResourceCfg); err != nil {
+				return serveOptions{}, err
+			}
+		}
+	}
+
+	if opts.schedules && opts.listenPath == "" {
+		return serveOptions{}, fmt.Errorf("--schedules applies to --listen: a stdio server runs no scheduled sessions")
+	}
+	if opts.schedules && opts.hostPostureNamed {
+		return serveOptions{}, fmt.Errorf("--schedules cannot be used with --posture host: a hosted Manvi does not run scheduled sessions")
+	}
+	if err := serve.ValidateHostResourceConfig(opts.hostResourceCfg); err != nil {
+		return serveOptions{}, err
+	}
+	return opts, nil
+}
+
 // serveCommand runs the stdio server until stdin closes or the process is
 // signalled.
 func serveCommand(out io.Writer, reg *flags.Registry, args []string) error {
@@ -123,15 +324,13 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 }
 
 func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, error), args []string) error {
-	posture := serve.PostureHost
-	// hostPostureNamed tells a host that asked for --posture host from a run
-	// that only took the default.
-	hostPostureNamed := false
-	schedules := false
-	allowVerificationExec := false
-	workbenchDB := ""
-	legacyWorkbenchCRUD := false
-	var moduleDeclPaths []string
+	parsed, parseErr := parseStrictSpecArgs("serve", args, serveFlagSpecs())
+	if parseErr == nil && (parsed.bools["--help"] || slices.Contains(parsed.positional, "help")) {
+		_, _ = fmt.Fprint(out, serveUsage)
+		return nil
+	}
+
+	defaults := defaultServeOptions()
 	if rawModules := strings.TrimSpace(os.Getenv("MANVI_SERVE_MODULES")); rawModules != "" {
 		for _, p := range filepath.SplitList(rawModules) {
 			p = strings.TrimSpace(p)
@@ -141,11 +340,9 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 			if !filepath.IsAbs(p) || strings.ContainsRune(p, '\x00') {
 				return fmt.Errorf("MANVI_SERVE_MODULES needs absolute module declaration paths")
 			}
-			moduleDeclPaths = append(moduleDeclPaths, filepath.Clean(p))
+			defaults.moduleDeclPaths = append(defaults.moduleDeclPaths, filepath.Clean(p))
 		}
 	}
-	var approvalPubKeys []ed25519.PublicKey
-	approvalNonceLedger := ""
 	memguardSocket := strings.TrimSpace(os.Getenv("MANVI_MEMGUARD_SOCKET"))
 	if memguardSocket != "" {
 		// The variable gets the same check as --memguard-socket: a relative
@@ -153,130 +350,43 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 		if !filepath.IsAbs(memguardSocket) || strings.ContainsRune(memguardSocket, '\x00') {
 			return fmt.Errorf("MANVI_MEMGUARD_SOCKET needs an absolute unix socket path")
 		}
-		memguardSocket = filepath.Clean(memguardSocket)
+		defaults.memguardSocket = filepath.Clean(memguardSocket)
 	}
 	hostResourceCfg, err := parseHostResourceEnv()
 	if err != nil {
 		return err
 	}
-	// The socket flags are taken out first, so the loop below reads exactly the
-	// arguments it always has.
-	listenPath, attachPath, idleExit, args, err := takeSocketFlags(args)
+	defaults.hostResourceCfg = hostResourceCfg
+
+	if parseErr != nil {
+		return parseErr
+	}
+	opts, err := applyParsedServeArgs(parsed, defaults)
 	if err != nil {
 		return err
 	}
-	if attachPath != "" {
-		if len(args) > 0 {
-			for _, arg := range args {
-				if arg == "-h" || arg == "--help" || arg == "help" {
-					_, _ = fmt.Fprint(out, serveUsage)
-					return nil
-				}
-			}
-			return fmt.Errorf("--attach cannot be combined with %q", args[0])
-		}
+	if opts.attachPath != "" {
 		if _, err := loadReg(); err != nil {
 			return err
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM) //nolint:gocritic // CLI attach entry point originates the signal-bound root context
 		defer stop()
-		return attachToSocket(ctx, notes, attachPath, os.Stdin, out)
+		return attachToSocket(ctx, notes, opts.attachPath, os.Stdin, out)
 	}
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "-h", "--help", "help":
-			_, _ = fmt.Fprint(out, serveUsage)
-			return nil
-		case clidocs.ServeFlagPosture.Flag():
-			if i+1 >= len(args) {
-				return fmt.Errorf("--posture needs a value (host or devcouncil)")
-			}
-			i++
-			switch strings.ToLower(args[i]) {
-			case string(serve.PostureHost):
-				posture = serve.PostureHost
-				hostPostureNamed = true
-			case string(serve.PostureDevCouncil):
-				posture = serve.PostureDevCouncil
-			default:
-				return fmt.Errorf("unknown posture %q (want host or devcouncil)", args[i])
-			}
-		case clidocs.ServeFlagSchedules.Flag():
-			schedules = true
-		case clidocs.ServeFlagAllowVerificationExec.Flag():
-			allowVerificationExec = true
-		case clidocs.ServeFlagWorkbenchDB.Flag():
-			if workbenchDB != "" {
-				return fmt.Errorf("--workbench-db must be supplied only once")
-			}
-			if i+1 >= len(args) {
-				return fmt.Errorf("--workbench-db needs an absolute profile database path")
-			}
-			i++
-			if !filepath.IsAbs(args[i]) || strings.ContainsRune(args[i], '\x00') {
-				return fmt.Errorf("--workbench-db needs an absolute profile database path")
-			}
-			workbenchDB = filepath.Clean(args[i])
-		case clidocs.ServeFlagLegacyWorkbenchCRUD.Flag():
-			legacyWorkbenchCRUD = true
-		case clidocs.ServeFlagMemguardSocket.Flag():
-			if i+1 >= len(args) {
-				return fmt.Errorf("--memguard-socket needs an absolute unix socket path")
-			}
-			i++
-			if !filepath.IsAbs(args[i]) || strings.ContainsRune(args[i], '\x00') {
-				return fmt.Errorf("--memguard-socket needs an absolute unix socket path")
-			}
-			memguardSocket = filepath.Clean(args[i])
-		case clidocs.ServeFlagModule.Flag():
-			if i+1 >= len(args) {
-				return fmt.Errorf("--module needs an absolute external module declaration path")
-			}
-			i++
-			if !filepath.IsAbs(args[i]) || strings.ContainsRune(args[i], '\x00') {
-				return fmt.Errorf("--module needs an absolute external module declaration path")
-			}
-			moduleDeclPaths = append(moduleDeclPaths, filepath.Clean(args[i]))
-		case clidocs.ServeFlagApprovalPublicKey.Flag():
-			if i+1 >= len(args) {
-				return fmt.Errorf("--approval-public-key needs a base64 or hex Ed25519 public key")
-			}
-			i++
-			pub, err := parseApprovalPublicKey(args[i])
-			if err != nil {
-				return fmt.Errorf("--approval-public-key: %w", err)
-			}
-			approvalPubKeys = append(approvalPubKeys, pub)
-		case clidocs.ServeFlagApprovalNonceLedger.Flag():
-			if i+1 >= len(args) {
-				return fmt.Errorf("--approval-nonce-ledger needs a file path")
-			}
-			i++
-			if !filepath.IsAbs(args[i]) || strings.ContainsRune(args[i], '\x00') {
-				return fmt.Errorf("--approval-nonce-ledger needs an absolute file path")
-			}
-			approvalNonceLedger = filepath.Clean(args[i])
-		default:
-			nextIdx, handled, herr := applyHostResourceFlag(args, i, &hostResourceCfg)
-			if herr != nil {
-				return herr
-			}
-			if handled {
-				i = nextIdx
-				continue
-			}
-			return fmt.Errorf("unknown argument %q\n\n%s", args[i], serveUsage)
-		}
-	}
-	if schedules && listenPath == "" {
-		return fmt.Errorf("--schedules applies to --listen: a stdio server runs no scheduled sessions")
-	}
-	if schedules && hostPostureNamed {
-		return fmt.Errorf("--schedules cannot be used with --posture host: a hosted Manvi does not run scheduled sessions")
-	}
-	if err := serve.ValidateHostResourceConfig(hostResourceCfg); err != nil {
-		return err
-	}
+
+	posture := opts.posture
+	schedules := opts.schedules
+	allowVerificationExec := opts.allowVerificationExec
+	workbenchDB := opts.workbenchDB
+	legacyWorkbenchCRUD := opts.legacyWorkbenchCRUD
+	moduleDeclPaths := opts.moduleDeclPaths
+	approvalPubKeys := opts.approvalPubKeys
+	approvalNonceLedger := opts.approvalNonceLedger
+	memguardSocket = opts.memguardSocket
+	listenPath := opts.listenPath
+	idleExit := opts.idleExit
+	hostResourceCfg = opts.hostResourceCfg
+
 	reg, err := loadReg()
 	if err != nil {
 		return err
@@ -762,7 +872,8 @@ func openExternalModules(ctx context.Context, notes io.Writer, declPaths []strin
 }
 
 // takeSocketFlags removes --listen, --attach, and --idle-exit, with their
-// values, from args and returns them with the arguments that are left.
+// values (in either space-separated or --flag=value form), from args and
+// returns them with the arguments that are left.
 func takeSocketFlags(args []string) (listenPath, attachPath string, idle time.Duration, rest []string, err error) {
 	idle = defaultServeIdleExit
 	idleSet := false
@@ -773,18 +884,34 @@ func takeSocketFlags(args []string) (listenPath, attachPath string, idle time.Du
 			skip = false
 			continue
 		}
+		flagName := arg
 		var value string
-		switch arg {
-		case clidocs.ServeFlagListen.Flag(), clidocs.ServeFlagAttach.Flag(), clidocs.ServeFlagIdleExit.Flag():
-			if i+1 < len(args) {
-				value = args[i+1]
+		hasEq := false
+		if name, val, ok := strings.Cut(arg, "="); ok {
+			switch name {
+			case clidocs.ServeFlagListen.Flag(), clidocs.ServeFlagAttach.Flag(), clidocs.ServeFlagIdleExit.Flag():
+				flagName = name
+				value = val
+				hasEq = true
+				if value == "" {
+					return "", "", 0, nil, fmt.Errorf("option %q requires a value (see: manvi serve --help)", name)
+				}
 			}
-		default:
-			rest = append(rest, arg)
-			continue
 		}
-		skip = true
-		if arg == clidocs.ServeFlagListen.Flag() {
+		if !hasEq {
+			switch arg {
+			case clidocs.ServeFlagListen.Flag(), clidocs.ServeFlagAttach.Flag(), clidocs.ServeFlagIdleExit.Flag():
+				if i+1 >= len(args) || args[i+1] == "" {
+					return "", "", 0, nil, fmt.Errorf("option %q requires a value (see: manvi serve --help)", arg)
+				}
+				value = args[i+1]
+				skip = true
+			default:
+				rest = append(rest, arg)
+				continue
+			}
+		}
+		if flagName == clidocs.ServeFlagListen.Flag() {
 			if listenPath != "" {
 				return "", "", 0, nil, fmt.Errorf("--listen must be supplied only once")
 			}
@@ -794,7 +921,7 @@ func takeSocketFlags(args []string) (listenPath, attachPath string, idle time.Du
 			listenPath = filepath.Clean(value)
 			continue
 		}
-		if arg == clidocs.ServeFlagAttach.Flag() {
+		if flagName == clidocs.ServeFlagAttach.Flag() {
 			if attachPath != "" {
 				return "", "", 0, nil, fmt.Errorf("--attach must be supplied only once")
 			}

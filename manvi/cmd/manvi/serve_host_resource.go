@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
@@ -69,173 +70,144 @@ func parseHostResourceEnv() (serve.HostResourceConfig, error) {
 	return cfg, nil
 }
 
-// applyHostResourceFlag consumes one --host-resource-* flag at args[i] and
-// updates cfg. It returns (nextIndex, handled, err).
-func applyHostResourceFlag(args []string, i int, cfg *serve.HostResourceConfig) (int, bool, error) {
-	flagName := args[i]
-	nextVal := func() (string, error) {
-		if i+1 >= len(args) {
-			return "", fmt.Errorf("%s needs a value", flagName)
+func isHostResourceFlag(name string) bool {
+	for _, fl := range clidocs.ServeHostResourceFlags {
+		if fl.Flag() == name {
+			return true
 		}
-		i++
-		return args[i], nil
 	}
+	return false
+}
+
+// applyHostResourceValue parses and applies one --host-resource-* flag value to
+// cfg. It reports whether flagName is a known host-resource flag.
+func applyHostResourceValue(flagName, v string, cfg *serve.HostResourceConfig) (bool, error) {
 	switch flagName {
-	case "--host-resource-state-file":
-		v, err := nextVal()
-		if err != nil {
-			return i, true, err
-		}
+	case clidocs.ServeFlagHostResourceStateFile.Flag():
 		if !filepath.IsAbs(v) || strings.ContainsRune(v, '\x00') {
-			return i, true, fmt.Errorf("--host-resource-state-file needs an absolute file path")
+			return true, fmt.Errorf("--host-resource-state-file needs an absolute file path")
 		}
 		cfg.StateFile = filepath.Clean(v)
-		return i, true, nil
-	case "--host-resource-disk-path":
-		v, err := nextVal()
-		if err != nil {
-			return i, true, err
-		}
+		return true, nil
+	case clidocs.ServeFlagHostResourceDiskPath.Flag():
 		if strings.ContainsRune(v, '\x00') {
-			return i, true, fmt.Errorf("--host-resource-disk-path must not contain NUL bytes")
+			return true, fmt.Errorf("--host-resource-disk-path must not contain NUL bytes")
 		}
 		cfg.DiskPath = filepath.Clean(v)
-		return i, true, nil
-	case "--host-resource-poll-interval":
-		v, err := nextVal()
-		if err != nil {
-			return i, true, err
-		}
+		return true, nil
+	case clidocs.ServeFlagHostResourcePollInterval.Flag():
 		d, err := parsePosDuration(flagName, v)
 		if err != nil {
-			return i, true, err
+			return true, err
 		}
 		cfg.PollInterval = d
-		return i, true, nil
-	case "--host-resource-state-max-age":
-		v, err := nextVal()
-		if err != nil {
-			return i, true, err
-		}
+		return true, nil
+	case clidocs.ServeFlagHostResourceStateMaxAge.Flag():
 		d, err := parsePosDuration(flagName, v)
 		if err != nil {
-			return i, true, err
+			return true, err
 		}
 		cfg.StateMaxAge = d
-		return i, true, nil
-	case "--host-resource-enter-samples":
-		v, err := nextVal()
-		if err != nil {
-			return i, true, err
-		}
+		return true, nil
+	case clidocs.ServeFlagHostResourceEnterSamples.Flag():
 		n, err := parseSamples(flagName, v, serve.MinHostResourceEnterSamples)
 		if err != nil {
-			return i, true, err
+			return true, err
 		}
 		cfg.EnterSamples = n
-		return i, true, nil
-	case "--host-resource-exit-samples":
-		v, err := nextVal()
-		if err != nil {
-			return i, true, err
-		}
+		return true, nil
+	case clidocs.ServeFlagHostResourceExitSamples.Flag():
 		n, err := parseSamples(flagName, v, serve.MinHostResourceExitSamples)
 		if err != nil {
-			return i, true, err
+			return true, err
 		}
 		cfg.ExitSamples = n
-		return i, true, nil
-	case "--host-resource-pressure-elevated":
-		v, err := nextVal()
-		if err != nil {
-			return i, true, err
-		}
+		return true, nil
+	case clidocs.ServeFlagHostResourcePressureElevated.Flag():
 		n, err := parsePosInt(flagName, v)
 		if err != nil {
-			return i, true, err
+			return true, err
 		}
 		cfg.Thresholds.PressureLevelElevated = n
-		return i, true, nil
-	case "--host-resource-pressure-severe":
-		v, err := nextVal()
-		if err != nil {
-			return i, true, err
-		}
+		return true, nil
+	case clidocs.ServeFlagHostResourcePressureSevere.Flag():
 		n, err := parsePosInt(flagName, v)
 		if err != nil {
-			return i, true, err
+			return true, err
 		}
 		cfg.Thresholds.PressureLevelSevere = n
-		return i, true, nil
-	case "--host-resource-load1-per-cpu-elevated":
-		v, err := nextVal()
-		if err != nil {
-			return i, true, err
-		}
+		return true, nil
+	case clidocs.ServeFlagHostResourceLoad1PerCPUElevated.Flag():
 		f, err := parsePosFloat(flagName, v)
 		if err != nil {
-			return i, true, err
+			return true, err
 		}
 		cfg.Thresholds.Load1PerCPUElevated = f
-		return i, true, nil
-	case "--host-resource-mem-avail-elevated-mib":
-		v, err := nextVal()
-		if err != nil {
-			return i, true, err
-		}
+		return true, nil
+	case clidocs.ServeFlagHostResourceMemAvailElevatedMiB.Flag():
 		f, err := parsePosFloat(flagName, v)
 		if err != nil {
-			return i, true, err
+			return true, err
 		}
 		cfg.Thresholds.MemAvailElevatedMiB = f
-		return i, true, nil
-	case "--host-resource-mem-avail-severe-mib":
-		v, err := nextVal()
-		if err != nil {
-			return i, true, err
-		}
+		return true, nil
+	case clidocs.ServeFlagHostResourceMemAvailSevereMiB.Flag():
 		f, err := parsePosFloat(flagName, v)
 		if err != nil {
-			return i, true, err
+			return true, err
 		}
 		cfg.Thresholds.MemAvailSevereMiB = f
-		return i, true, nil
-	case "--host-resource-swap-used-elevated-mib":
-		v, err := nextVal()
-		if err != nil {
-			return i, true, err
-		}
+		return true, nil
+	case clidocs.ServeFlagHostResourceSwapUsedElevatedMiB.Flag():
 		f, err := parsePosFloat(flagName, v)
 		if err != nil {
-			return i, true, err
+			return true, err
 		}
 		cfg.Thresholds.SwapUsedElevatedMiB = f
-		return i, true, nil
-	case "--host-resource-disk-free-elevated-gib":
-		v, err := nextVal()
-		if err != nil {
-			return i, true, err
-		}
+		return true, nil
+	case clidocs.ServeFlagHostResourceDiskFreeElevatedGiB.Flag():
 		f, err := parsePosFloat(flagName, v)
 		if err != nil {
-			return i, true, err
+			return true, err
 		}
 		cfg.Thresholds.DiskFreeElevatedGiB = f
-		return i, true, nil
-	case "--host-resource-disk-free-severe-gib":
-		v, err := nextVal()
-		if err != nil {
-			return i, true, err
-		}
+		return true, nil
+	case clidocs.ServeFlagHostResourceDiskFreeSevereGiB.Flag():
 		f, err := parsePosFloat(flagName, v)
 		if err != nil {
-			return i, true, err
+			return true, err
 		}
 		cfg.Thresholds.DiskFreeSevereGiB = f
-		return i, true, nil
+		return true, nil
 	default:
+		return false, nil
+	}
+}
+
+// applyHostResourceFlag consumes one --host-resource-* flag at args[i] (in
+// either space-separated or --flag=value form) and updates cfg. It returns
+// (nextIndex, handled, err).
+func applyHostResourceFlag(args []string, i int, cfg *serve.HostResourceConfig) (int, bool, error) {
+	arg := args[i]
+	if name, val, hasEq := strings.Cut(arg, "="); hasEq {
+		if !isHostResourceFlag(name) {
+			return i, false, nil
+		}
+		if val == "" {
+			return i, true, fmt.Errorf("option %q requires a value (see: manvi serve --help)", name)
+		}
+		handled, err := applyHostResourceValue(name, val, cfg)
+		return i, handled, err
+	}
+	if !isHostResourceFlag(arg) {
 		return i, false, nil
 	}
+	if i+1 >= len(args) || args[i+1] == "" {
+		return i, true, fmt.Errorf("option %q requires a value (see: manvi serve --help)", arg)
+	}
+	i++
+	handled, err := applyHostResourceValue(arg, args[i], cfg)
+	return i, handled, err
 }
 
 func parseEnvDuration(name string, dst *time.Duration) error {

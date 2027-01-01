@@ -91,6 +91,21 @@ func TestParseReflectArgs(t *testing.T) {
 	if err != nil || opts.session != "abc" || opts.library != "gitpulse" || opts.timeout.Minutes() != 2 {
 		t.Errorf("%+v %v", opts, err)
 	}
+	inlineOpts, help, err := parseReflectArgs([]string{"--session=abc", "--library=manvi", "--timeout=5m"})
+	if err != nil || help || inlineOpts.session != "abc" || inlineOpts.library != "manvi" || inlineOpts.timeout.Minutes() != 5 {
+		t.Errorf("inline parseReflectArgs = (%+v, %v, %v), want session=abc library=manvi timeout=5m", inlineOpts, help, err)
+	}
+	for _, flag := range []string{"--session", "--library", "--timeout"} {
+		if _, _, err := parseReflectArgs([]string{flag + "="}); err == nil || !strings.Contains(err.Error(), "requires a value") || !strings.Contains(err.Error(), flag) {
+			t.Errorf("parseReflectArgs(%q) = %v, want missing-value error naming %s", flag+"=", err, flag)
+		}
+	}
+	if _, _, err := parseReflectArgs([]string{"--session=abc", "--timeout=0s"}); err == nil || !strings.Contains(err.Error(), "--timeout") {
+		t.Errorf("parseReflectArgs(--timeout=0s) = %v, want positive duration error", err)
+	}
+	if _, _, err := parseReflectArgs([]string{"--session=abc", "extra"}); err == nil || !strings.Contains(err.Error(), "extra") {
+		t.Errorf("parseReflectArgs(extra) = %v, want unexpected argument error", err)
+	}
 }
 
 func TestReflectCommandWithEnvRejectsInvalidArgsBeforePrep(t *testing.T) {
@@ -104,12 +119,15 @@ func TestReflectCommandWithEnvRejectsInvalidArgsBeforePrep(t *testing.T) {
 		ctx:      t.Context(),
 		out:      &out,
 		notes:    &notes,
-		fullArgs: []string{"reflect", "--session=abc"},
+		fullArgs: []string{"reflect", "--session="},
 		lazyBoot: true,
 	}
-	err := reflectCommandWithEnv(env, []string{"--session=abc"})
+	err := reflectCommandWithEnv(env, []string{"--session="})
 	if err == nil {
-		t.Fatal("reflectCommandWithEnv(--session=abc) returned nil, want error")
+		t.Fatal("reflectCommandWithEnv(--session=) returned nil, want error")
+	}
+	if !strings.Contains(err.Error(), "requires a value") {
+		t.Errorf("reflectCommandWithEnv(--session=) err = %q, want missing-value error", err.Error())
 	}
 	if out.Len() != 0 {
 		t.Errorf("unexpected stdout: %q", out.String())
