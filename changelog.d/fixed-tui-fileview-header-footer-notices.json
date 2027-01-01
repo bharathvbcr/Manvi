@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "The TUI file viewer now shows the file path only in its modal border instead of repeating it in the header bar, fits all normal-mode footer key hints within 80 columns, omits redundant search match notices already displayed in the footer, and draws transient notices above open overlays on short and multi-tab screens."
+}

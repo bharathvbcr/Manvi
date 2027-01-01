@@ -550,6 +550,91 @@ func TestFileViewBinaryTruncatedRefusalAndSanitization(t *testing.T) {
 	}
 }
 
+func TestFileViewPathRenderedOnceAndHeaderStartsWithMetadata(t *testing.T) {
+	src := makeNumberedGoSource(20)
+	const path = "manvi/ui/tui/unique_target_file.go"
+	h := &fileViewTestHost{
+		files: map[string]FileReadResult{
+			path: {
+				Path:    path,
+				Content: src,
+				Size:    int64(len(src)),
+			},
+		},
+	}
+	a := newFileViewTestApp(t, h)
+	a.Current().Prompt.SetValue("/view " + path)
+	a.Dispatch(ActionKey{Binding: "enter"})
+
+	_, frame := renderAppText(a, 100, 24)
+	if got := strings.Count(frame, path); got != 1 {
+		t.Fatalf("expected path %q to appear once (in modal border title), got %d occurrences:\n%s", path, got, frame)
+	}
+	lines := strings.Split(frame, "\n")
+	// Header row is immediately below the overlay's top border.
+	headerRow := lines[a.overlayRect.Y+1]
+	if strings.Contains(headerRow, path) {
+		t.Fatalf("expected header row not to repeat path %q, got %q", path, headerRow)
+	}
+	if !strings.Contains(headerRow, "L1-") || !strings.Contains(headerRow, "go") {
+		t.Fatalf("expected header row to show metadata directly, got %q", headerRow)
+	}
+}
+
+func TestFileViewNoticeVisibleOverOverlayOnShortAndMultiTabScreens(t *testing.T) {
+	src := makeNumberedGoSource(30)
+	h := &fileViewTestHost{
+		files: map[string]FileReadResult{
+			"demo.go": {Path: "demo.go", Content: src, Size: int64(len(src))},
+		},
+	}
+
+	t.Run("short single-tab screen", func(t *testing.T) {
+		a := newFileViewTestApp(t, h)
+		a.openFileView("demo.go", 1)
+		a.setNotice("copied line 1 (24 B)", StatusInfo)
+		_, frame := renderAppText(a, 80, 10)
+		if !strings.Contains(frame, "copied line 1 (24 B)") {
+			t.Fatalf("expected notice to remain visible over OverlayFileView at H=10:\n%s", frame)
+		}
+	})
+
+	t.Run("short multi-tab screen", func(t *testing.T) {
+		a := newFileViewTestApp(t, h)
+		if a.AddSession("S2", "session two") == nil {
+			t.Fatal("AddSession S2 returned nil")
+		}
+		a.openFileView("demo.go", 1)
+		a.setNotice("copied line 1 (24 B)", StatusInfo)
+		_, frame := renderAppText(a, 80, 14)
+		if !strings.Contains(frame, "copied line 1 (24 B)") {
+			t.Fatalf("expected notice to remain visible over OverlayFileView on multi-tab H=14:\n%s", frame)
+		}
+	})
+
+	t.Run("native image preview", func(t *testing.T) {
+		pngData := makeMultimodalTestPNG(t, 40, 20)
+		imgHost := &fileViewTestHost{
+			files: map[string]FileReadResult{
+				"s.png": {Path: "s.png", Size: int64(len(pngData)), Binary: true, Image: pngData},
+			},
+		}
+		a := newFileViewTestApp(t, imgHost)
+		a.Theme = colourTheme(render.GraphicsKitty)
+		a.openFileView("s.png", 1)
+		a.setNotice("copied path", StatusInfo)
+		buf, frame := renderAppText(a, 80, 10)
+		if !strings.Contains(frame, "copied path") {
+			t.Fatalf("expected notice visible over native image OverlayFileView:\n%s", frame)
+		}
+		for _, p := range buf.Images() {
+			if p.Rect().Y == 0 {
+				t.Fatalf("expected notice row 0 to clear overlapping native image placement %+v", p.Rect())
+			}
+		}
+	})
+}
+
 // Every character's style is what looking at all matches would give it, and each
 // match is asked for once however long the line.
 func TestSearchHighlightsWalkTheMatchesOnce(t *testing.T) {
