@@ -5083,6 +5083,16 @@
                     }
                   }
                 },
+                "endpoint_class": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true,
+                  "enum": [
+                    "aws_bedrock",
+                    "anthropic_api",
+                    "loopback"
+                  ]
+                },
                 "files_omitted": {
                   "type": "array",
                   "required": true,
@@ -5163,9 +5173,29 @@
                   "required": false,
                   "omitempty": true
                 },
+                "manvi_commit": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true
+                },
+                "manvi_version": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true
+                },
                 "merge_base_sha": {
                   "type": "string",
                   "required": true
+                },
+                "models_used": {
+                  "type": "array",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "string",
+                    "required": false
+                  }
                 },
                 "pr_gate_outcome": {
                   "type": "string",
@@ -5176,6 +5206,11 @@
                   "required": true
                 },
                 "prior_record_signature": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true
+                },
+                "provider_name": {
                   "type": "string",
                   "required": false,
                   "omitempty": true
@@ -5199,6 +5234,11 @@
                   ]
                 },
                 "repository": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true
+                },
+                "resolved_endpoint": {
                   "type": "string",
                   "required": false,
                   "omitempty": true
@@ -6853,6 +6893,16 @@
                 }
               }
             },
+            "endpoint_class": {
+              "type": "string",
+              "required": false,
+              "omitempty": true,
+              "enum": [
+                "aws_bedrock",
+                "anthropic_api",
+                "loopback"
+              ]
+            },
             "files_omitted": {
               "type": "array",
               "required": true,
@@ -6933,9 +6983,29 @@
               "required": false,
               "omitempty": true
             },
+            "manvi_commit": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "manvi_version": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
             "merge_base_sha": {
               "type": "string",
               "required": true
+            },
+            "models_used": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
             },
             "pr_gate_outcome": {
               "type": "string",
@@ -6946,6 +7016,11 @@
               "required": true
             },
             "prior_record_signature": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "provider_name": {
               "type": "string",
               "required": false,
               "omitempty": true
@@ -6969,6 +7044,11 @@
               ]
             },
             "repository": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "resolved_endpoint": {
               "type": "string",
               "required": false,
               "omitempty": true
@@ -8258,6 +8338,16 @@
           }
         },
         "lease_id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "manvi_commit": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "manvi_version": {
           "type": "string",
           "required": false,
           "omitempty": true
@@ -9556,9 +9646,24 @@
                 "loopback"
               ]
             },
+            "models_used": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            },
             "name": {
               "type": "string",
               "required": true
+            },
+            "resolved_endpoint": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
             }
           }
         },

@@ -428,9 +428,14 @@ type PRReviewResult struct {
 	Attestation *PRReviewAttestation  `json:"attestation,omitempty"`
 	Budget      PRReviewBudgetSummary `json:"budget"`
 	AutoFix     *PRAutoFixResult      `json:"auto_fix,omitempty"`
-	// Provider names where the reviewers' requests went: the provider and
-	// its endpoint class (aws_bedrock, anthropic_api or loopback).
+	// Provider names where the reviewers' requests went: the provider,
+	// its endpoint class (aws_bedrock, anthropic_api or loopback), resolved
+	// endpoint URL, and canonical model identifiers.
 	Provider *PRReviewProviderInfo `json:"provider,omitempty"`
+	// ManviVersion and ManviCommit record the build version and VCS revision of
+	// the Manvi binary that produced this review (also signed in Attestation).
+	ManviVersion string `json:"manvi_version,omitempty"`
+	ManviCommit  string `json:"manvi_commit,omitempty"`
 	// DurationMS is the total wall-clock duration of the review in milliseconds.
 	DurationMS *int64 `json:"duration_ms,omitempty"`
 	// PersonaLatenciesMS reports wall-clock latency in milliseconds per reviewer
@@ -529,6 +534,11 @@ type PRReviewDeps struct {
 	// If empty/nil, an ephemeral per-module Ed25519 keypair is generated on first use.
 	SigningKeyID string
 	SigningKey   ed25519.PrivateKey
+	// BuildVersion and BuildCommit optionally override the Manvi binary version
+	// and VCS commit recorded in PRReviewResult and signed into PRReviewAttestation.
+	// When empty, PRReviewModule falls back to runtime/debug.ReadBuildInfo.
+	BuildVersion string
+	BuildCommit  string
 	// Timeout bounds one work.review.pr execution. Zero uses
 	// defaultPRReviewTimeout, and a value past maxPRReviewTimeout is held to it.
 	Timeout time.Duration
@@ -1817,6 +1827,22 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		return zero, &Error{Code: ErrInternal, Message: err.Error()}
 	}
 	redactionLayer := prReviewRedactionLayer(dcScrubber)
+	manviVersion, manviCommit := currentManviBuildProvenance(m.Deps.BuildVersion, m.Deps.BuildCommit)
+	modelsUsed := prReviewModelsUsed(reviewerRuns)
+	providerInfo := &PRReviewProviderInfo{
+		Name:             "lappi-pr",
+		EndpointClass:    PRReviewEndpointLoopback,
+		ResolvedEndpoint: prReviewResolvedEndpoint(nil, PRReviewEndpointLoopback),
+		ModelsUsed:       modelsUsed,
+	}
+	if baseProvider != nil {
+		providerInfo = &PRReviewProviderInfo{
+			Name:             baseProvider.Name(),
+			EndpointClass:    endpointClass,
+			ResolvedEndpoint: prReviewResolvedEndpoint(baseProvider, endpointClass),
+			ModelsUsed:       modelsUsed,
+		}
+	}
 	attestation := PRReviewAttestation{
 		Schema:                PRReviewAttestationSchema,
 		RecordSignature:       record.Signature,
@@ -1841,6 +1867,12 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		Degraded:              degraded,
 		LappiFirstPassStatus:  lappiFP.Status,
 		LappiFirstPassSHA256:  lappiDigest,
+		ManviVersion:          manviVersion,
+		ManviCommit:           manviCommit,
+		ProviderName:          providerInfo.Name,
+		EndpointClass:         providerInfo.EndpointClass,
+		ResolvedEndpoint:      providerInfo.ResolvedEndpoint,
+		ModelsUsed:            modelsUsed,
 	}
 	if prContext.learnings != nil {
 		attestation.LearningsPath = prContext.learnings.Summary.Path
@@ -1941,10 +1973,6 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 	if len(personas) > 0 {
 		inferenceTier = personas[0].InferenceTier
 	}
-	providerInfo := &PRReviewProviderInfo{Name: "lappi-pr", EndpointClass: PRReviewEndpointLoopback}
-	if baseProvider != nil {
-		providerInfo = &PRReviewProviderInfo{Name: baseProvider.Name(), EndpointClass: endpointClass}
-	}
 
 	reviewOK := lappiFastPass || lappiLocalNeedsReview || (completedCount >= dc.MinIndependentReviewers && isoProbe == dc.IsolationPassed)
 	res := PRReviewResult{
@@ -1986,6 +2014,8 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 			DurationMS:       &budgetDurationMS,
 		},
 		Provider:           providerInfo,
+		ManviVersion:       manviVersion,
+		ManviCommit:        manviCommit,
 		AutoFix:            autoFixRes,
 		DurationMS:         &totalDurationMS,
 		PersonaLatenciesMS: personaLatenciesMS,

@@ -1,0 +1,9 @@
+{
+  "kind": "migration",
+  "consumers": ["serve", "cli"],
+  "summary": "Include signed build, endpoint, and model provenance (`manvi_version`, `manvi_commit`, `provider_name`, `endpoint_class`, `resolved_endpoint`, `models_used`) in `work.review.pr` (`PRReviewResult`, `PRReviewProviderInfo`, and `PRReviewAttestation`).",
+  "migration_steps": [
+    "No breaking wire change: all new provenance fields are additive with `omitempty` so older verifiers continue to parse and verify legacy attestations.",
+    "Benchmark harnesses and release reviewers should read provenance from `PRReviewAttestation` and verify the Ed25519 signature before trusting build, endpoint, or model metadata."
+  ]
+}
