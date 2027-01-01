@@ -450,6 +450,8 @@ jobs:
           MANVI_STEP_TIMES: ${{ runner.temp }}/step-times.tsv
           MANVI_GO_TEST_JSON_OUT: ${{ runner.temp }}/go-test.json
           MANVI_FOOTPRINT_SUMMARY: ${{ runner.temp }}/footprint-summary.md
+          MANVI_FAULT_REPORT_JSON: ${{ runner.temp }}/fault-harness-report.json
+          MANVI_FAULT_SUMMARY_MD: ${{ runner.temp }}/fault-harness-summary.md
         run: ./verify.sh --leg ${{ matrix.leg }} 2>&1 | tee verify.log; exit "${PIPESTATUS[0]}"
 
       # Saved only when verify.sh itself succeeded — which is not the same as the
@@ -541,6 +543,9 @@ jobs:
           if [ -s "$RUNNER_TEMP/footprint-summary.md" ]; then
             cat "$RUNNER_TEMP/footprint-summary.md" >> "$GITHUB_STEP_SUMMARY"
           fi
+          if [ -s "$RUNNER_TEMP/fault-harness-summary.md" ]; then
+            cat "$RUNNER_TEMP/fault-harness-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -560,6 +565,17 @@ jobs:
             ${{ runner.temp }}/step-times.tsv
             ${{ runner.temp }}/go-test.json
             ${{ runner.temp }}/footprint-summary.md
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload host-plane fault harness report
+        if: always() && matrix.leg == 'go-test'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fault-harness-report-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/fault-harness-report.json
+            ${{ runner.temp }}/fault-harness-summary.md
           if-no-files-found: ignore
           retention-days: 14
 

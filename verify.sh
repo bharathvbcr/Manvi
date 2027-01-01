@@ -305,6 +305,11 @@ if leg_runs checks; then
 step "Release — notes, assets and workflow"
 if have node; then
   node --test scripts/check-release.test.mjs scripts/release-scripts.test.mjs scripts/generate-sidecar-manifest.test.mjs scripts/check-verify-gaps.test.mjs scripts/verify-lib.test.mjs scripts/verify-gates-cannot-run.test.mjs scripts/zadv-w24-verify-onexit.test.mjs scripts/go-test-report.test.mjs scripts/bench-gpu-workflow.test.mjs scripts/action-review-scrub.test.mjs scripts/ci-route.test.mjs || fail "release checks"
+  if have python3; then
+    python3 -m unittest scripts/test_host_plane_fault_harness.py || fail "host-plane fault harness unit tests"
+  else
+    notcovered "python3 is not installed — host-plane fault harness unit tests did not run"
+  fi
   # No array: macOS /bin/bash is 3.2, and an empty "${arr[@]}" under set -u
   # is an unbound variable that fails the gate before it checks anything.
   if [[ -n "${GITHUB_ACTIONS:-}${MANVI_REQUIRE_MODULE_PINS:-}" ]]; then
@@ -520,6 +525,30 @@ printf '    covered: %s%% of statements across the tree (floor %s%%); weakest pa
 # encoding/json once the parser was made to refuse everything the struct decoder
 # refused. The first measurement was not wrong, it was measuring the wrong
 # condition.
+step "Go — host-plane black-box fault harness"
+if ! have python3; then
+  notcovered "python3 is not installed — host-plane black-box fault harness did not run"
+else
+  fault_dir="$(mktemp -d)"
+  fault_bin="$fault_dir/manvi"
+  if ! (cd manvi && CGO_ENABLED=0 go build -ldflags "-X main.stampedVersion=verify-fault-harness" -o "$fault_bin" ./cmd/manvi); then
+    rm -rf "$fault_dir"
+    fail "building manvi binary for host-plane black-box fault harness"
+  fi
+  fault_json="${MANVI_FAULT_REPORT_JSON:-$fault_dir/fault-report.json}"
+  fault_md="${MANVI_FAULT_SUMMARY_MD:-$fault_dir/fault-summary.md}"
+  fault_status=0
+  python3 scripts/host_plane_fault_harness.py "$fault_bin" \
+    --mode pr \
+    --budgets scripts/fault-harness-budgets.env \
+    --json-out "$fault_json" \
+    --summary-out "$fault_md" || fault_status=$?
+  rm -rf "$fault_dir"
+  if (( fault_status != 0 )); then
+    fail "host-plane black-box fault harness failed (exit $fault_status)"
+  fi
+  printf '    covered: host-plane black-box fault harness (stdio + 7 Unix socket fault classes + sustained load)\n'
+fi
 fi # end leg go-test
 
 if leg_runs checks; then
