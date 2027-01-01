@@ -1,0 +1,5 @@
+{
+  "kind": "changed",
+  "consumers": ["waylode", "serve"],
+  "summary": "Extend release consumer gate and release workflow to verify and dispatch both Linux and macOS candidate Manvi binaries (URL, artifact name, and SHA-256 digest) to Waylode's cross-platform host-plane fault suite."
+}
