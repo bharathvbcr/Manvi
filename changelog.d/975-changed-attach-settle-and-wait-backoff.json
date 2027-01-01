@@ -1,0 +1,9 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "The desktop broker calls a window ready after three equal accessibility walks 200 ms apart, and after raising it only once it is in the foreground. A workflow `wait` retries after 250 ms, 500 ms, 1 s and then 2 s, and `State.Retry` says which step, target and predicate it is waiting for, without sensitive values.",
+  "pr": 975
+}

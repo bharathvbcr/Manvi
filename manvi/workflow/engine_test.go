@@ -493,3 +493,43 @@ func TestApprovalChangedDedicatedBudgetResumeAndActionLimit(t *testing.T) {
 		t.Fatalf("expected Failed(FailureActionLimit), got state=%+v cmds=%+v", s, cmds)
 	}
 }
+
+// At the deadline, an act that the host says it did not dispatch is a failure
+// and not an open question. Only its own word closes the question.
+func TestDeadlineBelievesOnlyItsOwnNotSent(t *testing.T) {
+	p := fixture(t, false)
+	acting, _, err := Reduce(p, start(t, p), observed(start(t, p)), nil)
+	if err != nil || acting.Phase != Acting {
+		t.Fatalf("%+v %v", acting, err)
+	}
+	late := int64(p.Capability().Limits.ActiveSeconds)*1000 + 1
+	for _, tc := range []struct {
+		kind, delivery string
+		foreign        bool
+		want           Phase
+	}{
+		{"receipt", "not_sent", false, Failed},
+		{"cancel", "not_sent", false, Failed},
+		{"pause", "not_sent", false, Failed},
+		{"error", "not_sent", false, Failed},
+		{"receipt", "not_sent", true, Unknown},
+		{"receipt", "sent", false, Unknown},
+		{"receipt", "unknown", false, Unknown},
+		{"cancel", "", false, Unknown},
+		{"cancel", "unknown", false, Unknown},
+		{"error", "", false, Unknown},
+	} {
+		e := inputEvent(acting, tc.kind)
+		e.ElapsedMillis, e.Delivery = late, tc.delivery
+		if tc.kind != "receipt" {
+			e.ActionID = ""
+		}
+		if tc.foreign {
+			e.ActionID = "run:other"
+		}
+		s, _, err := Reduce(p, acting, e, nil)
+		if err != nil || s.Phase != tc.want || s.Cause != FailureDeadline {
+			t.Errorf("%s %q (foreign %v): phase = %s, cause = %s, err = %v, want %s", tc.kind, tc.delivery, tc.foreign, s.Phase, s.Cause, err, tc.want)
+		}
+	}
+}

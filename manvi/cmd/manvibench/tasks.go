@@ -43,6 +43,14 @@ type TaskMeta struct {
 	// mh.bench verify runs each regression command after the hidden test.
 	Language           string   `json:"language,omitempty"`
 	RegressionCommands []string `json:"regression_commands,omitempty"`
+	// Tier classifies tasks in a tiered manifest (e.g. "local-calibration" or "public-fixed").
+	Tier string `json:"tier,omitempty"`
+	// LocalTask references an existing canonical task under bench/tasks/<name>
+	// without duplicating or modifying the canonical task directory.
+	LocalTask string `json:"local_task,omitempty"`
+	// SetupDir points to a local task directory relative to the manifest file
+	// for self-contained local calibration tasks (no network clone required).
+	SetupDir string `json:"setup_dir,omitempty"`
 }
 
 // ExternalSuiteProvenance identifies the external benchmark suite, version,
@@ -53,13 +61,14 @@ type ExternalSuiteProvenance struct {
 	SplitID      string
 }
 
-// TaskManifest is the JSON schema for a standalone public-repo task manifest
-// passed via --manifest.
+// TaskManifest is the JSON schema for a standalone public-repo or tiered local
+// task manifest passed via --manifest.
 type TaskManifest struct {
-	ExternalSuite        string     `json:"external_suite,omitempty"`
-	ExternalSuiteVersion string     `json:"external_suite_version,omitempty"`
-	ExternalSplitID      string     `json:"external_split_id,omitempty"`
-	Tasks                []TaskMeta `json:"tasks"`
+	ExternalSuite        string            `json:"external_suite,omitempty"`
+	ExternalSuiteVersion string            `json:"external_suite_version,omitempty"`
+	ExternalSplitID      string            `json:"external_split_id,omitempty"`
+	Tiers                map[string]string `json:"tiers,omitempty"`
+	Tasks                []TaskMeta        `json:"tasks"`
 }
 
 // Task is one coding benchmark task loaded from bench/tasks/<name>/ or a
@@ -87,6 +96,12 @@ func LoadTasksFromManifest(manifestPath string, names []string) ([]Task, error) 
 // LoadManifest loads tasks and external suite provenance from a JSON manifest
 // file, optionally filtered by task name.
 func LoadManifest(manifestPath string, names []string) ([]Task, ExternalSuiteProvenance, error) {
+	return LoadManifestTier(manifestPath, names, "")
+}
+
+// LoadManifestTier loads tasks and suite provenance from a JSON manifest file,
+// optionally filtered by task name and/or tier.
+func LoadManifestTier(manifestPath string, names []string, tier string) ([]Task, ExternalSuiteProvenance, error) {
 	absManifest, err := filepath.Abs(manifestPath)
 	if err != nil {
 		return nil, ExternalSuiteProvenance{}, fmt.Errorf("resolve manifest %q: %w", manifestPath, err)
@@ -126,6 +141,7 @@ func LoadManifest(manifestPath string, names []string) ([]Task, ExternalSuitePro
 			want[trimmed] = true
 		}
 	}
+	wantTier := strings.TrimSpace(tier)
 
 	manifestDir := filepath.Dir(absManifest)
 	var tasks []Task
@@ -134,31 +150,71 @@ func LoadManifest(manifestPath string, names []string) ([]Task, ExternalSuitePro
 		if strings.TrimSpace(meta.Name) == "" {
 			return nil, ExternalSuiteProvenance{}, fmt.Errorf("manifest %s: task[%d] missing name", absManifest, i)
 		}
+		if wantTier != "" && !strings.EqualFold(strings.TrimSpace(meta.Tier), wantTier) {
+			continue
+		}
 		if len(want) > 0 && !want[meta.Name] {
 			continue
 		}
 		if meta.Timeout <= 0 {
 			meta.Timeout = 120
 		}
-		if meta.Repo != nil {
+		switch {
+		case meta.Repo != nil:
 			if err := validateRepoSpec(meta.Name, meta.Repo); err != nil {
 				return nil, ExternalSuiteProvenance{}, err
 			}
-		} else {
+			instruction := strings.TrimSpace(meta.Prompt)
+			if instruction == "" {
+				return nil, ExternalSuiteProvenance{}, fmt.Errorf("manifest %s: task %q missing prompt", absManifest, meta.Name)
+			}
+			if len(meta.VerifyCommand) == 0 {
+				return nil, ExternalSuiteProvenance{}, fmt.Errorf("manifest %s: task %q missing verify_command", absManifest, meta.Name)
+			}
+			tasks = append(tasks, Task{
+				Meta:        meta,
+				Dir:         manifestDir,
+				Instruction: instruction,
+			})
+		case strings.TrimSpace(meta.LocalTask) != "":
+			ref := filepath.Clean(strings.TrimSpace(meta.LocalTask))
+			if filepath.IsAbs(ref) || ref == "." || ref == ".." || strings.Contains(ref, "..") || strings.ContainsRune(ref, filepath.Separator) {
+				return nil, ExternalSuiteProvenance{}, fmt.Errorf("manifest %s: task %q has invalid local_task %q", absManifest, meta.Name, meta.LocalTask)
+			}
+			taskDir := filepath.Join(filepath.Dir(manifestDir), "tasks", ref)
+			loaded, err := loadOneTask(taskDir)
+			if err != nil {
+				return nil, ExternalSuiteProvenance{}, fmt.Errorf("manifest %s: task %q: %w", absManifest, meta.Name, err)
+			}
+			if loaded.Meta.Name != meta.Name {
+				return nil, ExternalSuiteProvenance{}, fmt.Errorf("manifest %s: task %q loads a task named %q", absManifest, meta.Name, loaded.Meta.Name)
+			}
+			loaded.Meta.Tier = strings.TrimSpace(meta.Tier)
+			if meta.Timeout > 0 {
+				loaded.Meta.Timeout = meta.Timeout
+			}
+			tasks = append(tasks, loaded)
+		case strings.TrimSpace(meta.SetupDir) != "":
+			rel := filepath.Clean(strings.TrimSpace(meta.SetupDir))
+			if filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return nil, ExternalSuiteProvenance{}, fmt.Errorf("manifest %s: task %q setup_dir %q escapes manifest directory", absManifest, meta.Name, meta.SetupDir)
+			}
+			taskDir := filepath.Join(manifestDir, rel)
+			loaded, err := loadOneTask(taskDir)
+			if err != nil {
+				return nil, ExternalSuiteProvenance{}, fmt.Errorf("manifest %s: task %q: %w", absManifest, meta.Name, err)
+			}
+			if loaded.Meta.Name != meta.Name {
+				return nil, ExternalSuiteProvenance{}, fmt.Errorf("manifest %s: task %q loads a task named %q", absManifest, meta.Name, loaded.Meta.Name)
+			}
+			loaded.Meta.Tier = strings.TrimSpace(meta.Tier)
+			if meta.Timeout > 0 {
+				loaded.Meta.Timeout = meta.Timeout
+			}
+			tasks = append(tasks, loaded)
+		default:
 			return nil, ExternalSuiteProvenance{}, fmt.Errorf("manifest %s: task %q missing repo specification", absManifest, meta.Name)
 		}
-		instruction := strings.TrimSpace(meta.Prompt)
-		if instruction == "" {
-			return nil, ExternalSuiteProvenance{}, fmt.Errorf("manifest %s: task %q missing prompt", absManifest, meta.Name)
-		}
-		if len(meta.VerifyCommand) == 0 {
-			return nil, ExternalSuiteProvenance{}, fmt.Errorf("manifest %s: task %q missing verify_command", absManifest, meta.Name)
-		}
-		tasks = append(tasks, Task{
-			Meta:        meta,
-			Dir:         manifestDir,
-			Instruction: instruction,
-		})
 		found[meta.Name] = true
 	}
 

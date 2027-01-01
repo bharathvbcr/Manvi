@@ -1,6 +1,6 @@
 # DevCouncil Native Tool Suite Reference
 
-MANVI implements the DevCouncil development tool suite natively in Go and Rust â€” **58 core tools**, as reported by `manvi tools` in a repository with no skills: 48 `devcouncil_*` tools, 4 `mcp_*` tools and 6 `work_*` board tools, plus `devcouncil_load_skill` when the repository has skills (59 with it). That is the parity core, a native git integration, one optional inspect pin (`MANVI_DEVCOUNCIL_BINARY`; the Python `dev` CLI is deleted), PR orchestration (`devcouncil_pr_*` delegating to `waylode-worktree pr --json`), and the dynamically activated surface (search/activation, MCP, artifacts, questions, sub-agent management). Unlike harnesses that shell out through ad-hoc shell strings, structured tool dispatch eliminates shell injection vectors and enforces typed parameter validation (companion Rust components `dcstore`, `dcverify`, `devmap`, and `dcgrep` run over stdio process boundaries; see [`TRADE_OFFS.md`](TRADE_OFFS.md)).
+MANVI implements the DevCouncil development tool suite natively in Go and Rust â€” **59 core tools**, as reported by `manvi tools` in a repository with no skills: 49 `devcouncil_*` tools, 4 `mcp_*` tools and 6 `work_*` board tools, plus `devcouncil_load_skill` when the repository has skills (60 with it). That is the parity core, a native git integration, one optional inspect pin (`MANVI_DEVCOUNCIL_BINARY`; the Python `dev` CLI is deleted), PR orchestration (`devcouncil_pr_*` delegating to `waylode-worktree pr --json`), and the dynamically activated surface (search/activation, MCP, artifacts, questions, sub-agent management). Unlike harnesses that shell out through ad-hoc shell strings, structured tool dispatch eliminates shell injection vectors and enforces typed parameter validation (companion Rust components `dcstore`, `dcverify`, `devmap`, and `dcgrep` run over stdio process boundaries; see [`TRADE_OFFS.md`](TRADE_OFFS.md)).
 
 ---
 
@@ -12,7 +12,7 @@ MANVI implements the DevCouncil development tool suite natively in Go and Rust â
 | **Guarded Mutation & Workspace** | 12 | Read/write files, apply exact-match patches, run audited commands, query directories, and batch independent lookups into one step. |
 | **Multi-Agent Coordination** | 1 | Dispatch and coordinate concurrent sub-agent execution pools. |
 | **Override Seam** | 1 | Request audited Human or Agent overrides for soft policy denials. |
-| **Verification & Evidence** | 4 | Inspect git diffs, run verification rigor gates, and obtain typed repair actions. |
+| **Verification & Evidence** | 5 | Inspect unified runtime state, git diffs, run verification rigor gates, and obtain typed repair actions. |
 | **Code Graph & Navigation** | 5 | Explore definitions, impact, traces and affected tests; run specialized CLI code-graph queries; query AST symbol definitions, detect dead code, and analyze blast radii. |
 | **Git Integration** | 6 | Structured version-control reads (status, log, branches, show) plus gate-arbitrated staging and committing. |
 | **External CLI Bridge & PR Orchestration** | 5 | Optional pin (`MANVI_DEVCOUNCIL_BINARY`) for a status/gaps/check inspect binary plus local-first PR orchestration (`devcouncil_pr_sync`, `devcouncil_pr_cluster`, `devcouncil_pr_plan`, `devcouncil_pr_execute`) delegating to `waylode-worktree pr --json`. |
@@ -25,7 +25,7 @@ MANVI implements the DevCouncil development tool suite natively in Go and Rust â
 
 One further tool is **conditional and not counted above**: `devcouncil_fetch_url` is registered only when an operator sets `MANVI_FETCH_HOSTS`, so an unconfigured harness offers the counted set and a configured one offers one more. See [Documentation lookup](#documentation-lookup).
 
-The fourteen rows above sum to the 59 tools `manvi tools` reports when the repository has skills: the 58 core tools, plus `devcouncil_load_skill`.
+The fourteen rows above sum to the 60 tools `manvi tools` reports when the repository has skills: the 59 core tools, plus `devcouncil_load_skill`.
 
 `devcouncil_load_skill` is the one tool counted above that is **registered only
 when the repository has skills**. It is decided once, when a session opens: the
@@ -101,6 +101,7 @@ schema means.
 
 | Native Tool | Access | Parameters | Description |
 |---|---|---|---|
+| `devcouncil_runtime_state` | Read-only | *None* | Inspects unified runtime state: host resource pressure, cached Forge slot and queue occupancy, lease contention, active run queues, and blocking prompts without performing network or SSH I/O. A CLI session answers from memguard's host state file and `forge-route`'s status cache, and says that leases, managed runs and prompts are not observed. Fails closed when unconfigured. |
 | `devcouncil_get_diff` | Read-only | `task_id` (string, optional) | Inspects the current working-tree git unified diff for the active task. |
 | `devcouncil_verify_task` | Read-only | `task_id` (string) | Runs the Rust `dc-verify` engine: checks scope conformance, anti-stub rigor gates, and diff coverage. |
 | `devcouncil_get_gaps` | Read-only | `task_id` (string) | Enumerates outstanding verification gaps blocking task acceptance. |

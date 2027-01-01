@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 )
 
 // SchemaVersion is the current canonical version for state.json, status.json,
@@ -19,6 +20,13 @@ const SchemaVersion = 1
 // status.json envelopes carrying elastic headroom floor/cooldown, rebalancing
 // state, per-run live CPU weight/I/O ease, and priority-tiered class ETAs.
 const ForgeStatusSchemaVersionV2 = 2
+
+// MaxCrossHostClockSkew is the maximum forward clock skew tolerated for a
+// timestamp produced on another host (for example Forge's status.updated
+// compared against a Mac reader's local clock). Local-host timestamps
+// (state.json sampled_at_unix_ms and probe cache fetched_at) remain strict at
+// zero skew.
+const MaxCrossHostClockSkew = 5 * time.Second
 
 // Canonical envelope kinds for cross-repository JSON contracts.
 const (
@@ -173,6 +181,28 @@ func isUnknownMemberErr(err error) bool {
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "unknown object member name") || strings.Contains(msg, "unknown field")
+}
+
+// CheckRemoteTimestamp validates a timestamp produced on another host against
+// the local reader's clock now. It returns a wrapped ErrFutureTimestamp when ts
+// exceeds now by more than MaxCrossHostClockSkew. If now is zero, time.Now() is
+// used; a zero ts is ignored so callers can report missing timestamps directly.
+func CheckRemoteTimestamp(ts, now time.Time) error {
+	return checkTimestampSkew(ts, now, MaxCrossHostClockSkew)
+}
+
+// checkTimestampSkew is CheckRemoteTimestamp with the caller's own allowance.
+func checkTimestampSkew(ts, now time.Time, maxSkew time.Duration) error {
+	if ts.IsZero() {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if ts.After(now.Add(maxSkew)) {
+		return fmt.Errorf("%w: remote timestamp %s is after now %s (max skew %s)", ErrFutureTimestamp, ts.UTC().Format(time.RFC3339Nano), now.UTC().Format(time.RFC3339Nano), maxSkew)
+	}
+	return nil
 }
 
 // ReadTrustedFile opens path without following a final symlink, verifies via

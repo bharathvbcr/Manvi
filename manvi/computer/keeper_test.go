@@ -51,3 +51,21 @@ func TestCaptureKeeperKeepsOnlyAFrameThatFollowsAnotherSinceTheLastScreenChange(
 		})
 	}
 }
+
+// A semantic capture is a single tree walk with no pause, so right after an
+// action it can still show the old screen like any other first frame.
+func TestCaptureKeeperTreatsSemanticFramesLikeAnyOther(t *testing.T) {
+	for _, mode := range []ObservationMode{ObservationModeSemantic, ObservationModeBracketed} {
+		var k captureKeeper
+		k.screenChanged()
+		k.captured(&retainedObservation{safe: Observation{ID: "after", Mode: mode}})
+		if k.kept != nil {
+			t.Fatalf("%s: the first frame after a screen change was kept", mode)
+		}
+		next := &retainedObservation{safe: Observation{ID: "next", Mode: mode}}
+		k.captured(next)
+		if k.kept != next {
+			t.Fatalf("%s: the second frame was not kept", mode)
+		}
+	}
+}

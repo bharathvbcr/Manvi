@@ -208,6 +208,7 @@ func TestEveryContentReaderAppliesTheReadGate(t *testing.T) {
 		// The decision's target is the command line the caller sent; no file
 		// bytes are read to answer it.
 		"devcouncil_policy_check_command": "a decision on the caller's own command line, no bytes",
+		"devcouncil_runtime_state":        "host resource pressure, cached Forge occupancy, leases, and active run/prompt summaries; no file bytes",
 		"devcouncil_search_tools":         "tool catalogue",
 		"devcouncil_verify_task":          "verifier report; evidence is redacted by the verifier",
 		"devcouncil_fetch_url":            "the network, not the tree",

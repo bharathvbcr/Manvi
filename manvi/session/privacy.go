@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
 // Public returns an owned event suitable for UI and export. Adapter-private
@@ -133,7 +134,7 @@ func jsonStringExtraBytes(s string) int {
 // exact-sized buffer, producing bytes identical to encoding/json.Marshal
 // without any buffer growth copies.
 func encodeToolResultData(data ToolResultData) (json.RawMessage, error) {
-	if len(data.Content) > 0 {
+	if len(data.Content) > 0 || data.ExecPlacement != nil {
 		return json.Marshal(data)
 	}
 	callID := string(data.ToolCallID)
@@ -165,6 +166,9 @@ func scrubToolResultData(data ToolResultData, scrub func(string) string) (ToolRe
 		if len(data.Content) > 0 {
 			data.Content = cloneContentShallow(data.Content)
 		}
+		if data.ExecPlacement != nil {
+			data.ExecPlacement = data.ExecPlacement.Clone()
+		}
 		return data, false, true
 	}
 	if len(data.Content) > 0 {
@@ -189,6 +193,13 @@ func scrubToolResultData(data ToolResultData, scrub func(string) string) (ToolRe
 	}
 	data.ToolCallID = llm.CallID(watch(string(data.ToolCallID)))
 	data.Text = watch(data.Text)
+	if data.ExecPlacement != nil {
+		cleaned, changed := data.ExecPlacement.Scrub(scrub)
+		data.ExecPlacement = cleaned
+		if changed {
+			rewrote = true
+		}
+	}
 	if len(data.Content) > 0 {
 		cloned := make(llm.Content, len(data.Content))
 		for i, block := range data.Content {
@@ -1177,6 +1188,7 @@ var schemaKeys = collectSchemaKeys(
 	SystemPromptData{}, NullResponseData{}, StreamRetryData{}, VerifyReportData{}, PromptAssembledData{}, StepEndData{}, TurnEndData{},
 	ToolActivationData{}, ToolDeactivationData{}, LeaseChangedData{},
 	MessageData{}, ToolCallData{}, ToolResultData{}, DenialData{}, QualificationData{}, GrantData{},
+	tools.ExecPlacement{}, tools.ExecPhasePlacement{},
 	DropData{}, CompactionData{}, EvictionData{}, StepStartData{}, MalformedCallData{}, MalformedRecoveryData{}, DecodingData{}, ContextWindowData{}, OverflowData{},
 	FrameData{}, NoticeData{}, llm.ToolSchema{},
 	llm.TextBlock{}, llm.ReasoningBlock{}, llm.ImageBlock{}, llm.ToolCallBlock{}, llm.ToolResultBlock{},

@@ -123,3 +123,34 @@ func TestProviderAuthorityPrefersAuthorizerOverLedger(t *testing.T) {
 		t.Fatal("Authority did not prefer the Authorizer")
 	}
 }
+
+// pricedAuthorizer is an authority that also sets the prices it charges.
+type pricedAuthorizer struct {
+	Authorizer
+	prices map[string]Prices
+}
+
+func (p pricedAuthorizer) PricePolicy() PricePolicy {
+	return PricePolicyFunc(func(model string) (Prices, bool) {
+		v, ok := p.prices[model]
+		return v, ok
+	})
+}
+
+func TestStackKeepsTheOuterPrices(t *testing.T) {
+	outer := pricedAuthorizer{openStackLedger(t, 100), map[string]Prices{"m": {SearchRequest: 1}, "n": {SearchRequest: 1}}}
+	inner := pricedAuthorizer{openStackLedger(t, 100), map[string]Prices{"m": {SearchRequest: 2}}}
+	ledger := openStackLedger(t, 100)
+	priceOf := func(model string, layers ...Authorizer) (Prices, bool) {
+		return (&Provider{Authorizer: Stack(layers...)}).PriceOf(model)
+	}
+	if got, ok := priceOf("m", outer, ledger, inner); !ok || got.SearchRequest != 1 {
+		t.Fatalf("outer price lost: %+v %v", got, ok)
+	}
+	if _, ok := priceOf("n", outer, inner); ok {
+		t.Fatal("a model one layer declines was priced")
+	}
+	if _, ok := priceOf("other", outer, ledger); ok {
+		t.Fatal("a model the authority declines was priced")
+	}
+}

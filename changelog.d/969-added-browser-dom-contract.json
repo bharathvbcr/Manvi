@@ -1,0 +1,9 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "The host and the native core share one contract for reading, writing and checking a web page's DOM through an extension, CDP or WebDriver BiDi, with bounded traversal and loopback-only debug endpoints. No transport ships yet; the desktop broker refuses `dom_*` actions.",
+  "pr": 969
+}

@@ -45,6 +45,9 @@ func TestDroppedHandleKeepsNothingFromAGivenUpCall(t *testing.T) {
 	cancel()
 	client, done := old.lease(gone)
 	done()
+	if client == nil {
+		t.Fatal("given up: no client")
+	}
 	if !hostprogram.IsNoProgram(client.Binary) {
 		t.Errorf("given up: runs %q", client.Binary)
 	}

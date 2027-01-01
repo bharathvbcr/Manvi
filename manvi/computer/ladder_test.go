@@ -48,7 +48,7 @@ func TestLadderWalkRecordsStrategyIndex(t *testing.T) {
 	var records []Record
 	var mu sync.Mutex
 	opts := RunOptions{
-		Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window},
+		Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Surface: o.Surface},
 		OnRecord: func(r Record) error {
 			mu.Lock()
 			records = append(records, r)
@@ -131,7 +131,7 @@ func TestDeclaredRecoveryExecutesAndRecordsRecoveryID(t *testing.T) {
 	}}
 	var records []Record
 	opts := RunOptions{
-		Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window},
+		Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Surface: o.Surface},
 		OnRecord: func(r Record) error { records = append(records, r); return nil },
 	}
 	ctx := safetyContext(t)
@@ -211,7 +211,7 @@ func TestRepeatedDeclaredRecoveriesProduceUniqueActionIDs(t *testing.T) {
 		}
 	}}
 	opts := RunOptions{
-		Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window},
+		Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Surface: o.Surface},
 	}
 	ctx := safetyContext(t)
 	run, err := StartRun(ctx, opts)
@@ -324,7 +324,7 @@ func TestRepeatedRecoveryPopulatesDistinctRecoveryScopes(t *testing.T) {
 		},
 	}
 	opts := RunOptions{
-		Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window},
+		Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Surface: o.Surface},
 		OnRecord: func(Record) error { return nil },
 	}
 	ctx := safetyContext(t)
@@ -492,7 +492,7 @@ func TestApprovedChangeStepSemanticFallbackRevalidatesViaLadder(t *testing.T) {
 	var records []Record
 	var mu sync.Mutex
 	opts := RunOptions{
-		Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window},
+		Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Surface: o.Surface},
 		OnRecord: func(r Record) error {
 			mu.Lock()
 			records = append(records, r)

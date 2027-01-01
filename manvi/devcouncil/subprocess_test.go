@@ -648,3 +648,89 @@ func TestRunProcGracefulStopSIGTERMAndEscalation(t *testing.T) {
 		}
 	})
 }
+
+func TestRunProcKeepTailRetainsHeadMarkerAndTailWithoutSIGPIPE(t *testing.T) {
+	t.Run("over 1 MiB keeps head, truncation marker, and final tail without SIGPIPE", func(t *testing.T) {
+		dir := t.TempDir()
+		doneFile := filepath.Join(dir, "done")
+		script := writeScript(t, dir, "emit-large.sh",
+			"printf 'HEAD_MARKER_0123456789\\n'\n"+
+				"head -c 1500000 /dev/zero | tr '\\0' 'x'\n"+
+				"printf '\\nTAIL_MARKER_FINAL_SUMMARY\\n'\n"+
+				"touch "+doneFile+"\n"+
+				"exit 0\n")
+
+		res := runProc(context.Background(), procSpec{
+			argv:        []string{script},
+			dir:         dir,
+			env:         childenv.Inherit(),
+			timeout:     30 * time.Second,
+			stdoutLimit: 1024 * 1024,
+			combined:    true,
+			keepTail:    true,
+		})
+		if res.err != nil || res.exitCode != 0 || res.timedOut {
+			t.Fatalf("runProc failed: exitCode=%d timedOut=%v err=%v", res.exitCode, res.timedOut, res.err)
+		}
+		if _, err := os.Stat(doneFile); err != nil {
+			t.Fatalf("script did not complete (possible SIGPIPE): %v", err)
+		}
+		if res.stdoutDropped <= 0 || res.stdoutNote == "" {
+			t.Fatalf("expected dropped bytes and truncation note, got dropped=%d note=%q", res.stdoutDropped, res.stdoutNote)
+		}
+		out := string(res.stdout)
+		headIdx := strings.Index(out, "HEAD_MARKER_0123456789")
+		noteIdx := strings.Index(out, res.stdoutNote)
+		tailIdx := strings.Index(out, "TAIL_MARKER_FINAL_SUMMARY")
+		if headIdx < 0 || noteIdx < 0 || tailIdx < 0 {
+			t.Fatalf("missing expected segments: headIdx=%d noteIdx=%d tailIdx=%d note=%q", headIdx, noteIdx, tailIdx, res.stdoutNote)
+		}
+		if headIdx >= noteIdx || noteIdx >= tailIdx {
+			t.Fatalf("segments out of order: headIdx=%d noteIdx=%d tailIdx=%d", headIdx, noteIdx, tailIdx)
+		}
+		if strings.Count(out, res.stdoutNote) != 1 {
+			t.Fatalf("truncation note appeared %d times, want 1", strings.Count(out, res.stdoutNote))
+		}
+	})
+
+	t.Run("small limit splits proportionally between head and tail", func(t *testing.T) {
+		c := newCapture(64, true, nil)
+		payload := "HEAD_START_" + strings.Repeat("m", 200) + "_TAIL_END"
+		n, err := c.Write([]byte(payload[:20]))
+		if err != nil || n != 20 {
+			t.Fatalf("first write = (%d, %v)", n, err)
+		}
+		n, err = c.Write([]byte(payload[20:]))
+		if err != nil || n != len(payload)-20 {
+			t.Fatalf("second write = (%d, %v)", n, err)
+		}
+		got, note, dropped := c.snapshot()
+		if dropped != len(payload)-64 {
+			t.Fatalf("dropped = %d, want %d", dropped, len(payload)-64)
+		}
+		if note == "" || !strings.Contains(string(got), note) {
+			t.Fatalf("snapshot missing truncation note %q: %q", note, string(got))
+		}
+		if !strings.HasPrefix(string(got), "HEAD_START_") {
+			t.Fatalf("snapshot did not preserve proportional head: %q", string(got))
+		}
+		if !strings.HasSuffix(string(got), "_TAIL_END") {
+			t.Fatalf("snapshot did not preserve proportional tail: %q", string(got))
+		}
+	})
+
+	t.Run("under limit keeps full output without truncation marker", func(t *testing.T) {
+		c := newCapture(128, true, nil)
+		const msg = "short head\nshort tail\n"
+		if _, err := c.Write([]byte(msg)); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		got, note, dropped := c.snapshot()
+		if dropped != 0 || note != "" {
+			t.Fatalf("unexpected truncation: dropped=%d note=%q", dropped, note)
+		}
+		if string(got) != msg {
+			t.Fatalf("got %q, want %q", string(got), msg)
+		}
+	})
+}

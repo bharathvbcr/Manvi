@@ -624,16 +624,19 @@ func (a prAnchors) locate(path string, line int, quote string) (int, bool) {
 // A leading "-" is never forgiven. It marks removed code, and the same words on
 // a new line are other code.
 func (a prAnchors) locateLoose(path string, line int, q []string) (int, bool) {
-	if len(q) == 1 && utf8.RuneCountInString(q[0]) >= minCitedPRQuoteRunes {
-		on, cited := 0, false
-		for n, text := range a[path] {
-			if strings.Contains(text, q[0]) {
-				on++
-				cited = cited || n == line
+	if len(q) == 1 {
+		shortQ := stripPRQuoteBackticks(q[0])
+		if utf8.RuneCountInString(shortQ) >= minCitedPRQuoteRunes {
+			on, cited := 0, false
+			for n, text := range a[path] {
+				if strings.Contains(text, shortQ) {
+					on++
+					cited = cited || n == line
+				}
 			}
-		}
-		if cited && on == 1 {
-			return line, true
+			if cited && on == 1 {
+				return line, true
+			}
 		}
 	}
 
@@ -689,10 +692,24 @@ func collapsePRWhitespace(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
-// stripPRQuotePrefix takes off a line number a reviewer wrote in front of a
-// quoted line ("L42:", "42:", "42 |") and then one added-line marker.
-func stripPRQuotePrefix(line string) string {
+// stripPRQuoteBackticks removes a single balanced pair of inline markdown
+// backticks around a quoted code snippet (e.g. "`return err`" -> "return err").
+func stripPRQuoteBackticks(line string) string {
 	s := strings.TrimSpace(line)
+	if len(s) >= 2 && s[0] == '`' && s[len(s)-1] == '`' {
+		inner := strings.TrimSpace(s[1 : len(s)-1])
+		if inner != "" && !strings.Contains(inner, "`") {
+			return inner
+		}
+	}
+	return s
+}
+
+// stripPRQuotePrefix takes off inline markdown backticks, a line number a
+// reviewer wrote in front of a quoted line ("L42:", "42:", "42 |") and then
+// one added-line marker.
+func stripPRQuotePrefix(line string) string {
+	s := stripPRQuoteBackticks(line)
 	rest := strings.TrimLeft(s, "Ll")
 	hasL := len(s)-len(rest) == 1
 	digits := len(rest) - len(strings.TrimLeft(rest, "0123456789"))
@@ -707,7 +724,7 @@ func stripPRQuotePrefix(line string) string {
 			}
 		}
 	}
-	return strings.TrimSpace(strings.TrimPrefix(s, "+"))
+	return stripPRQuoteBackticks(strings.TrimSpace(strings.TrimPrefix(s, "+")))
 }
 
 // maxPRQuoteLines bounds the block a quote may be; past it a quote is a paste

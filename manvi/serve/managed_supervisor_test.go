@@ -429,3 +429,51 @@ func TestHelloAdvertisesManagedCapabilities(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckMidTurnAdvisorySuppressesPartialRecoveryAndEmitsNewCauses(t *testing.T) {
+	var tier ResourceTier
+	var reasons []string
+	steward := NewHostResourceSteward(HostResourceConfig{
+		SkipInitialSample: true,
+	})
+	steward.memguardTier = func() MemguardTierSnapshot {
+		return MemguardTierSnapshot{
+			Connected: true,
+			HasTier:   true,
+			Tier:      tier,
+			RawTier:   tier,
+			Reasons:   slices.Clone(reasons),
+		}
+	}
+
+	sup := newSupervisedSession(newScriptedSupervisorSession(9002), SupervisorConfig{
+		RunID:   "run-midturn-partial-recovery",
+		Steward: steward,
+	})
+
+	// 1. Escalate to elevated with two active causes -> emits advisory.
+	tier = ResourceTierElevated
+	reasons = []string{"load1_per_cpu=4.0 (elevated)", "mem_avail_mib=1800.0 (elevated)"}
+	if _, ok := sup.checkMidTurnAdvisory(); !ok {
+		t.Fatal("expected advisory on initial escalation to elevated")
+	}
+
+	// 2. Partial recovery: load clears while memory stays elevated -> must NOT emit duplicate advisory.
+	reasons = []string{"mem_avail_mib=1750.0 (elevated)"}
+	if ev, ok := sup.checkMidTurnAdvisory(); ok {
+		t.Fatalf("expected no advisory on partial recovery at same tier, got %+v", ev)
+	}
+
+	// 3. New cause appears at the same tier -> must emit advisory.
+	reasons = []string{"mem_avail_mib=1750.0 (elevated)", "swap_used_mib=2500.0 (elevated)"}
+	if _, ok := sup.checkMidTurnAdvisory(); !ok {
+		t.Fatal("expected advisory when a new cause is added at the same tier")
+	}
+
+	// 4. Tier escalation to severe -> must emit advisory.
+	tier = ResourceTierSevere
+	reasons = []string{"mem_avail_mib=512.0 (severe)"}
+	if _, ok := sup.checkMidTurnAdvisory(); !ok {
+		t.Fatal("expected advisory on tier escalation to severe")
+	}
+}

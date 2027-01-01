@@ -1,0 +1,9 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Guide sessions draw `highlight`, `pointer` and `callout` marks that can end by themselves, through one `overlay` command that answers with a receipt, and the broker answers nothing else in them that could act. A host journal can carry six-clock timings of whole actions (`ActionTiming`, record schema 2). A mark takes a `color`, its box always stays exactly on the target, and its label moves below or inside the box where the screen ends.",
+  "pr": 970
+}

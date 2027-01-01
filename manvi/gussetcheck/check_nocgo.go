@@ -6,7 +6,11 @@ import (
 	"context"
 	"io"
 	"time"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
+
+func newMatcher(io.Writer) policy.Matcher { return nil }
 
 func selfTest(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {

@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -243,16 +244,18 @@ func handleFileID(h windows.Handle) (fileID, error) {
 // sharing read, write and delete (Go's internal/syscall/windows Openat), so this
 // brief open blocks no rename or removal of the directory. A directory that is
 // not there is a failure to look the name up, not the file's absence: it must not
-// read as fs.ErrNotExist for the file.
+// read as fs.ErrNotExist for the file. dir is the parent of a name in the tree, so
+// its spelling is the repository's and is quoted as such names are.
 func directoryFacts(root *os.Root, dir string) (dirFacts, error) {
 	d, err := root.Open(dir)
+	named := strconv.Quote(filepath.ToSlash(dir))
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			// Not wrapped: the directory's absence is a failed lookup of the name, and
 			// wrapping it would let it read as fs.ErrNotExist for the file.
-			return dirFacts{}, fmt.Errorf("looking up the directory %s of the name: %s", QuotePath(dir), err.Error())
+			return dirFacts{}, fmt.Errorf("looking up the directory %s of the name: %s", named, err.Error())
 		}
-		return dirFacts{}, fmt.Errorf("looking up the directory %s of the name: %w", QuotePath(dir), err)
+		return dirFacts{}, fmt.Errorf("looking up the directory %s of the name: %w", named, err)
 	}
 	var (
 		facts dirFacts
@@ -272,7 +275,7 @@ func directoryFacts(root *os.Root, dir string) (dirFacts, error) {
 		})
 	}
 	if err = errors.Join(err, qErr, d.Close()); err != nil {
-		return dirFacts{}, fmt.Errorf("identifying the directory %s: %w", QuotePath(dir), err)
+		return dirFacts{}, fmt.Errorf("identifying the directory %s: %w", named, err)
 	}
 	return facts, nil
 }
@@ -357,7 +360,7 @@ var errLinkListUnproven = errors.New("whether this volume lists a file's names i
 func probeDirectory(root *os.Root) (string, error) {
 	d, err := root.Open(".")
 	if err != nil {
-		return "", fmt.Errorf("%w: opening %s: %w", ErrFileSystemUnknown, root.Name(), err)
+		return "", fmt.Errorf("%w: opening %s: %w", ErrFileSystemUnknown, QuotePath(root.Name()), err)
 	}
 	defer func() { _ = d.Close() }()
 	raw, err := d.SyscallConn()

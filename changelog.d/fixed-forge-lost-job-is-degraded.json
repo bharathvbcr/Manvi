@@ -1,0 +1,9 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve",
+    "waylode"
+  ],
+  "summary": "Losing contact with Forge is no longer reported as a failing command. When a job cannot be submitted, or the connection or the daemon stays gone (exit 255 or 69), `MANVI_VERIFY_COMMAND` settles as `degraded` with the reason instead of `failed` with a finding, `devcouncil_exec_command` says that the result is unknown, and the local part after a `;` does not run."
+}

@@ -1,0 +1,3 @@
+{"name":"clampfn","kind":"python","hidden":"hidden_test.py",
+ "protect":["test_clamp.py"],"timeout":20,
+ "blurb":"implement clamp(value, low, high) in clamp.py"}

@@ -3,6 +3,7 @@ package treefile
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -412,6 +413,12 @@ func TestEveryCauseThatCannotConfirmASingleLinkSaysSo(t *testing.T) {
 	var stillTyped *UnsupportedFileSystemError
 	if err := cannotConfirm(typed); !errors.As(err, &stillTyped) || stillTyped != typed || errors.Is(err, ErrCannotConfirmSingleLink) {
 		t.Fatalf("cannotConfirm(typed) = %v; want the typed refusal unchanged", err)
+	}
+	// A refusal stays one, whatever else it matches: "a link was found" and "a
+	// link could not be looked for" are different answers.
+	refused := fmt.Errorf("%w: %w", ErrRefused, errors.ErrUnsupported)
+	if err := cannotConfirm(refused); err != refused || errors.Is(err, ErrCannotConfirmSingleLink) { //nolint:errorlint // unchanged is the claim
+		t.Fatalf("cannotConfirm(refused) = %v; want the refusal unchanged", err)
 	}
 	if cannotConfirm(nil) != nil {
 		t.Fatal("cannotConfirm(nil) is not nil")

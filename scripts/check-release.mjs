@@ -397,6 +397,7 @@ function parseToolVersions(text) {
  * @param {{
  *   releaseYaml: string,
  *   verifyYaml: string,
+ *   nightlyVerifyYaml?: string,
  *   rollbackYaml?: string,
  *   publishScript: string,
  *   buildScript: string,
@@ -407,7 +408,7 @@ function parseToolVersions(text) {
 export function workflowProblems(sources) {
   /** @type {string[]} */
   const errors = [];
-  const { releaseYaml, verifyYaml, rollbackYaml, publishScript, buildScript, toolVersionsEnv } = sources;
+  const { releaseYaml, verifyYaml, nightlyVerifyYaml, rollbackYaml, publishScript, buildScript, toolVersionsEnv } = sources;
   if (!publishScript.includes("--notes-file") || !publishScript.includes("docs/releases/")) {
     errors.push("release publish does not read docs/releases/ via --notes-file");
   }
@@ -497,6 +498,26 @@ export function workflowProblems(sources) {
   if (!releaseYaml.includes("scripts/release-sign-macos.sh") || !releaseYaml.includes("scripts/release-sbom.sh")) {
     errors.push("release.yml does not sign (scripts/release-sign-macos.sh) and write an SBOM (scripts/release-sbom.sh) for each artifact");
   }
+  const releaseClean = releaseYaml.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+  const jobsIdx = releaseClean.indexOf("\njobs:");
+  const topSection = jobsIdx >= 0 ? releaseClean.slice(0, jobsIdx) : releaseClean;
+  if (/^\s*id-token:\s*write\b/m.test(topSection)) {
+    errors.push("release.yml grants id-token: write at the top level; scope it strictly to the publish job");
+  }
+  const publishIdx = releaseClean.search(/^  publish:\s*$/m);
+  const publishSection = publishIdx >= 0 ? releaseClean.slice(publishIdx) : "";
+  if (!/^\s*id-token:\s*write\b/m.test(publishSection)) {
+    errors.push("release.yml publish job does not grant id-token: write for keyless Cosign signing");
+  }
+  if (!/uses:\s*sigstore\/cosign-installer@[0-9a-f]{40}\b/.test(publishSection)) {
+    errors.push("release.yml publish job does not install Cosign with a SHA-pinned sigstore/cosign-installer action");
+  }
+  if (
+    !publishScript.includes("cosign sign-blob --yes --bundle dist/SHA256SUMS.bundle dist/SHA256SUMS") ||
+    !publishScript.includes("cosign sign-blob --yes --bundle dist/PROVENANCE.json.bundle dist/PROVENANCE.json")
+  ) {
+    errors.push("release publish does not sign dist/SHA256SUMS and dist/PROVENANCE.json with cosign sign-blob --yes --bundle");
+  }
   if (/^\s*-\s*["']?manvi\/v/m.test(releaseYaml)) {
     errors.push("release.yml triggers on manvi/v* tags; only root v* tags may trigger releases to avoid duplicate builds");
   }
@@ -505,7 +526,7 @@ export function workflowProblems(sources) {
   }
   const dispatchWorkflows = [
     ["release.yml", releaseYaml],
-    ["verify.yml", verifyYaml],
+    ...(nightlyVerifyYaml !== undefined ? [["nightly-verify.yml", nightlyVerifyYaml]] : []),
     ...(rollbackYaml !== undefined ? [["rollback-release.yml", rollbackYaml]] : []),
   ];
   for (const [name, yaml] of dispatchWorkflows) {
@@ -514,6 +535,22 @@ export function workflowProblems(sources) {
     }
     if (!yaml.includes("secrets.CONSUMER_DISPATCH_TOKEN")) {
       errors.push(`${name} does not use secrets.CONSUMER_DISPATCH_TOKEN for consumer dispatch`);
+    }
+  }
+  if (verifyYaml.includes("secrets.MANVI_CONSUMER_DISPATCH_TOKEN")) {
+    errors.push("verify.yml references deprecated secrets.MANVI_CONSUMER_DISPATCH_TOKEN; use secrets.CONSUMER_DISPATCH_TOKEN");
+  }
+  if (nightlyVerifyYaml !== undefined) {
+    const nightlyCheckouts = (nightlyVerifyYaml.match(/uses:\s*actions\/checkout@/g) ?? []).length;
+    const nightlyKeptCredentials = (nightlyVerifyYaml.match(/persist-credentials:\s*false/g) ?? []).length;
+    if (nightlyCheckouts === 0 || nightlyKeptCredentials < nightlyCheckouts) {
+      errors.push("nightly-verify.yml has a checkout that keeps its credentials; set persist-credentials: false on every one");
+    }
+    const nightlyVerifyParts = nightlyVerifyYaml.split("./verify.sh");
+    if (nightlyVerifyParts.length < 2) {
+      errors.push("nightly-verify.yml does not run verify.sh");
+    } else if (!nightlyVerifyParts.slice(0, -1).every((part) => part.includes("scripts/fetch-modules.sh"))) {
+      errors.push("nightly-verify.yml runs verify.sh without fetching module replacements first");
     }
   }
   if (!/release\/v\*/.test(verifyYaml)) {
@@ -1452,6 +1489,7 @@ export function main(argv = process.argv.slice(2)) {
       ...workflowProblems({
         releaseYaml: readFileSync(path.join(root, ".github", "workflows", "release.yml"), "utf8"),
         verifyYaml: readFileSync(path.join(root, ".github", "workflows", "verify.yml"), "utf8"),
+        nightlyVerifyYaml: readFileSync(path.join(root, ".github", "workflows", "nightly-verify.yml"), "utf8"),
         rollbackYaml: readFileSync(path.join(root, ".github", "workflows", "rollback-release.yml"), "utf8"),
         publishScript: readFileSync(path.join(root, "scripts", "release-publish.sh"), "utf8"),
         buildScript: readFileSync(path.join(root, "scripts", "release-build.sh"), "utf8"),

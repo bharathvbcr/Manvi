@@ -1,0 +1,15 @@
+{
+  "kind": "breaking",
+  "consumers": [
+    "jarvis",
+    "cli",
+    "serve"
+  ],
+  "summary": "Desktop observations carry a tagged `surface` (`os_window`, `dom_frame` or `script_context`), nodes carry a tagged `handle` instead of `native_path`, and `screenshot` is absent when nothing was captured. In Go, `computer.Observation.Window` is now `Surface`, `computer.Node.NativePath` is now `Handle`, and `Observation.Screenshot` is a pointer. Desktop windows still need a screenshot for every bracketed observation. A client accepts a broker from before the change, and the broker still sends `window` for older clients.",
+  "migration_steps": [
+    "Replace `Window: w` in a `computer.Observation` with `Surface: computer.OSWindowSurface(w)`, and read a window back with `Surface.OSWindow()`.",
+    "Replace `NativePath: []uint32{0, 1}` in a `computer.Node` with `Handle: computer.OSPathHandle(0, 1)`, and read `Handle.Path` when `Handle.Kind` is `os_path`.",
+    "Check `Observation.Screenshot` for nil, and set it to a pointer."
+  ],
+  "pr": 991
+}

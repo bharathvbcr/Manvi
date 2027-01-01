@@ -56,6 +56,11 @@ import (
 // has a lane of its own so it does not queue behind a prepare's handshake.
 const opManagedContinue = "work.runs.managed.continue"
 
+// OpManagedQueue is work.runs.managed.queue. It mutates pending queued
+// follow-ups (edit, delete, reorder, clear) in memory without touching the
+// provider, so it is answered inline.
+const OpManagedQueue = "work.runs.managed.queue"
+
 // Error codes of work.runs.managed.continue. A host may meet a code it does not
 // know and handles it as a generic failure.
 const (
@@ -125,6 +130,22 @@ type ManagedContinueParams struct {
 	// absent: "resume" clears a pause and wakes delivery, and "clear" cancels all
 	// queued follow-ups.
 	QueueAction string `json:"queue_action,omitempty"`
+}
+
+// ManagedQueueParams is work.runs.managed.queue's request.
+type ManagedQueueParams struct {
+	// ID is the managed run.
+	ID string `json:"id"`
+	// Action is one of "edit", "delete", "reorder", or "clear".
+	Action string `json:"action"`
+	// RequestID identifies the queued follow-up for "edit" or "delete".
+	RequestID string `json:"request_id,omitempty"`
+	// Message is the replacement follow-up text for "edit": nonblank, at most
+	// codingagent.MaxContinueMessageBytes.
+	Message *string `json:"message,omitempty"`
+	// RequestIDs is the exact desired FIFO order of all currently queued
+	// request_ids for "reorder".
+	RequestIDs []string `json:"request_ids,omitempty"`
 }
 
 // ContinueRefusal summarizes a refused queued follow-up that paused queue delivery.
@@ -557,6 +578,214 @@ func (j *managedJob) applyQueueAction(action string) (ManagedContinueResult, err
 	return j.continueStatus()
 }
 
+// Queue is work.runs.managed.queue. It edits, deletes, reorders, or clears
+// queued follow-ups for a live managed run without overloading
+// work.runs.managed.continue.
+func (r *ManagedRunner) Queue(raw json.RawMessage) (ManagedContinueResult, error) {
+	if len(raw) > maxContinueBody || !utf8.Valid(raw) {
+		return ManagedContinueResult{}, badRequest("managed queue params exceed their byte limit or contain invalid Unicode")
+	}
+	var in ManagedQueueParams
+	if e := decodeParams(raw, OpManagedQueue, &in); e != nil {
+		return ManagedContinueResult{}, e
+	}
+	if !managedID(in.ID) {
+		return ManagedContinueResult{}, badRequest("managed queue requires a managed run identity")
+	}
+	switch in.Action {
+	case "edit":
+		if !managedID(in.RequestID) {
+			return ManagedContinueResult{}, badRequest("queue edit requires a valid request_id")
+		}
+		if in.Message == nil {
+			return ManagedContinueResult{}, badRequest("queue edit requires a replacement message")
+		}
+		if len(in.RequestIDs) > 0 {
+			return ManagedContinueResult{}, badRequest("request_ids is only valid for reorder")
+		}
+		msg := *in.Message
+		if strings.TrimSpace(msg) == "" || len(msg) > codingagent.MaxContinueMessageBytes || strings.ContainsRune(msg, 0) {
+			return ManagedContinueResult{}, badRequest("a follow-up is one nonblank message of at most %d bytes", codingagent.MaxContinueMessageBytes)
+		}
+	case "delete":
+		if !managedID(in.RequestID) {
+			return ManagedContinueResult{}, badRequest("queue delete requires a valid request_id")
+		}
+		if in.Message != nil {
+			return ManagedContinueResult{}, badRequest("message is only valid for edit")
+		}
+		if len(in.RequestIDs) > 0 {
+			return ManagedContinueResult{}, badRequest("request_ids is only valid for reorder")
+		}
+	case "reorder":
+		if in.RequestID != "" || in.Message != nil {
+			return ManagedContinueResult{}, badRequest("queue reorder only accepts request_ids")
+		}
+		seen := make(map[string]struct{}, len(in.RequestIDs))
+		for _, id := range in.RequestIDs {
+			if !managedID(id) {
+				return ManagedContinueResult{}, badRequest("reorder request_ids contains an invalid request_id")
+			}
+			if _, dup := seen[id]; dup {
+				return ManagedContinueResult{}, badRequest("reorder request_ids contains duplicate request_id %q", id)
+			}
+			seen[id] = struct{}{}
+		}
+	case "clear":
+		if in.RequestID != "" || in.Message != nil || len(in.RequestIDs) > 0 {
+			return ManagedContinueResult{}, badRequest("queue clear does not accept request_id, message, or request_ids")
+		}
+	default:
+		return ManagedContinueResult{}, badRequest("action must be \"edit\", \"delete\", \"reorder\", or \"clear\"")
+	}
+	now := r.nowTime()
+	r.mu.Lock()
+	closed := r.closed
+	job := r.jobs[in.ID]
+	var hist *runHistoryEntry
+	if !closed && job == nil {
+		hist = r.lookupHistoryLocked(in.ID, now)
+	}
+	r.mu.Unlock()
+	if closed {
+		return ManagedContinueResult{}, runEnded("the managed runner is closed")
+	}
+	if job == nil && hist == nil {
+		return ManagedContinueResult{}, runEnded("this host does not own that managed run")
+	}
+	if job == nil {
+		return hist.applyQueueAction()
+	}
+	return job.mutateQueue(in)
+}
+
+func (j *managedJob) mutateQueue(in ManagedQueueParams) (ManagedContinueResult, error) {
+	j.mu.Lock()
+	c := j.cont
+	if c == nil {
+		j.mu.Unlock()
+		return ManagedContinueResult{}, continueUnsupported("this run was prepared without max_continuations")
+	}
+	select {
+	case <-j.done:
+		c.ended = true
+	default:
+	}
+	if c.unresolved {
+		j.mu.Unlock()
+		return ManagedContinueResult{}, &Error{Code: ErrContinueUnresolved, Message: "an earlier follow-up's delivery is unresolved, so no further follow-up is sent"}
+	}
+	if c.ended {
+		j.mu.Unlock()
+		return ManagedContinueResult{}, runEnded("the managed run no longer takes follow-ups")
+	}
+	effectiveTurns := c.turns
+	if effectiveTurns < 1 {
+		effectiveTurns = 1
+	}
+	recomputePlannedTurns := func() {
+		for i, req := range c.queued {
+			req.receipt.turn = effectiveTurns + i + 1
+		}
+	}
+	switch in.Action {
+	case "edit":
+		var target *continueRequest
+		for _, req := range c.queued {
+			if req.id == in.RequestID {
+				target = req
+				break
+			}
+		}
+		if target == nil {
+			_, existed := c.receipts[in.RequestID]
+			j.mu.Unlock()
+			if existed {
+				return ManagedContinueResult{}, &Error{Code: ErrRequestConflict, Message: fmt.Sprintf("request_id %q is no longer queued", in.RequestID)}
+			}
+			return ManagedContinueResult{}, &Error{Code: ErrNotFound, Message: fmt.Sprintf("queued request_id %q not found", in.RequestID)}
+		}
+		msg := *in.Message
+		digest := sha256.Sum256([]byte(msg))
+		target.message = msg
+		target.receipt.digest = hex.EncodeToString(digest[:])
+	case "delete":
+		idx := -1
+		for i, req := range c.queued {
+			if req.id == in.RequestID {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			_, existed := c.receipts[in.RequestID]
+			j.mu.Unlock()
+			if existed {
+				return ManagedContinueResult{}, &Error{Code: ErrRequestConflict, Message: fmt.Sprintf("request_id %q is no longer queued", in.RequestID)}
+			}
+			return ManagedContinueResult{}, &Error{Code: ErrNotFound, Message: fmt.Sprintf("queued request_id %q not found", in.RequestID)}
+		}
+		removed := c.queued[idx]
+		c.queued = append(c.queued[:idx], c.queued[idx+1:]...)
+		removed.receipt.queued = false
+		removed.receipt.finish(&Error{Code: ErrCancelled, Message: "the queued follow-up was deleted before it was sent; nothing was sent"})
+		recomputePlannedTurns()
+		if len(c.queued) == 0 {
+			// Emptied one item at a time, the queue ends as "clear" leaves it:
+			// a pause with nothing behind it would only refuse the next follow-up.
+			c.queuePaused = false
+			c.lastRefusal = nil
+			c.lastRefusalRequestID = ""
+			c.clearPressureHold()
+			select {
+			case c.queueWake <- struct{}{}:
+			default:
+			}
+		}
+	case "reorder":
+		if len(in.RequestIDs) != len(c.queued) {
+			n := len(c.queued)
+			j.mu.Unlock()
+			return ManagedContinueResult{}, badRequest("reorder request_ids must contain every currently queued request_id exactly once (got %d, want %d)", len(in.RequestIDs), n)
+		}
+		byID := make(map[string]*continueRequest, len(c.queued))
+		for _, req := range c.queued {
+			byID[req.id] = req
+		}
+		reordered := make([]*continueRequest, 0, len(c.queued))
+		for _, id := range in.RequestIDs {
+			req, ok := byID[id]
+			if !ok {
+				_, existed := c.receipts[id]
+				j.mu.Unlock()
+				if existed {
+					return ManagedContinueResult{}, &Error{Code: ErrRequestConflict, Message: fmt.Sprintf("request_id %q is no longer queued", id)}
+				}
+				return ManagedContinueResult{}, &Error{Code: ErrNotFound, Message: fmt.Sprintf("queued request_id %q not found", id)}
+			}
+			reordered = append(reordered, req)
+		}
+		c.queued = reordered
+		recomputePlannedTurns()
+	case "clear":
+		c.queuePaused = false
+		c.lastRefusal = nil
+		c.lastRefusalRequestID = ""
+		c.clearPressureHold()
+		for _, req := range c.queued {
+			req.receipt.queued = false
+			req.receipt.finish(&Error{Code: ErrCancelled, Message: "the queued follow-up was cleared before it was sent; nothing was sent"})
+		}
+		c.queued = nil
+		select {
+		case c.queueWake <- struct{}{}:
+		default:
+		}
+	}
+	j.mu.Unlock()
+	return j.continueStatus()
+}
+
 // claimContinuation admits one request and hands it to the parked drive loop,
 // or queues it when queueIfBusy is true and a turn is in flight.
 // Everything that can refuse a follow-up without sending anything is decided
@@ -922,10 +1151,10 @@ func (r *ManagedRunner) awaitContinuation(job *managedJob, thread string, turn *
 	}
 }
 
-// expirePressureHold terminates queued continuations with an explicit E_BUSY
-// expiration reason once managedPressureHoldBudget is exhausted, and ends the
-// parked run so the provider process is not kept alive indefinitely under
-// sustained host memory pressure.
+// expirePressureHold terminates queued continuations with a non-retryable
+// E_CLOSED expiration reason once managedPressureHoldBudget is exhausted, and
+// ends the parked run so the provider process is not kept alive indefinitely
+// under sustained host memory pressure.
 func (r *ManagedRunner) expirePressureHold(job *managedJob, c *continuation, holdReason string) bool {
 	job.mu.Lock()
 	c.clearPressureHold()
@@ -938,9 +1167,10 @@ func (r *ManagedRunner) expirePressureHold(job *managedJob, c *continuation, hol
 		msg += ": " + trimmed
 	}
 	expErr := &Error{
-		Code:      ErrBusy,
+		Code:      ErrClosed,
 		Message:   msg,
-		Retryable: true,
+		Retryable: false,
+		Reason:    ReasonPressureHoldExpired,
 	}
 	c.lastRefusal = expErr
 	c.lastRefusalRequestID = c.queued[0].id
@@ -1160,8 +1390,14 @@ func appendNote(job *managedJob, note string) {
 // was written to the provider is recorded as delivered, any other as cancelled
 // for the given reason. The map is emptied so a parked run holds none.
 func (r *ManagedRunner) settleCallbacks(ctx context.Context, job *managedJob, cancelled string) error {
-	var err error
+	job.mu.Lock()
+	snapshot := make(map[string]*managedCallback, len(job.callbacks))
 	for id, callback := range job.callbacks {
+		snapshot[id] = callback
+	}
+	job.mu.Unlock()
+	var err error
+	for id, callback := range snapshot {
 		state, reason := "cancelled", cancelled
 		if callback.delivered {
 			// Retries the receipt written at delivery, which is a no-op once the
@@ -1172,7 +1408,9 @@ func (r *ManagedRunner) settleCallbacks(ctx context.Context, job *managedJob, ca
 			err = errors.Join(err, resolveErr)
 			continue
 		}
+		job.mu.Lock()
 		delete(job.callbacks, id)
+		job.mu.Unlock()
 	}
 	return err
 }

@@ -313,6 +313,13 @@ func buildEnv(cfg ServerConfig, workdir string) []string {
 	return buildEnvKeyed(cfg, workdir, childenv.Key)
 }
 
+// ChildEnv is the environment a declared server is started with, for a caller
+// that starts one itself: the base allowlist, what cfg sets, and the names it
+// asks to be passed through. Nothing else of this process's environment is in it.
+func ChildEnv(cfg ServerConfig, workdir string) []string {
+	return sandbox.SanitizedSandboxEnv(buildEnv(cfg, workdir))
+}
+
 // buildEnvKeyed is buildEnv with the name comparison supplied. On Windows a
 // declared `Path` and an inherited `PATH` are one variable, and exec's
 // last-wins rule would let the inherited one override the declared one if both

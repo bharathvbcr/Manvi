@@ -154,9 +154,42 @@ retain their original action ID, and post-delivery capture never repeats input.
 `workflow.Compile` owns artifact bytes and rejects duplicate keys, cycles,
 unreachable steps, duplicate output definitions and references not available on
 every incoming branch. Final steps must be observed checkpoints. `wait` uses the
-same typed predicate as `assert`, reobserves with a 200 ms command delay, and <!-- claim-lint-ignore: operational-timer -->
+same typed predicate as `assert`, reobserves after 250 ms, 500 ms, 1 s and then 2 s, and <!-- claim-lint-ignore: operational-timer -->
 pauses after the configured observation-attempt bound. The pure reducer contains
 no provider, driver, network or clock imports; offline replay cannot send input.
+
+### Steps that need no window
+
+`schema_version: 2` adds five step kinds that run on the host. Version 1 refuses
+them and their fields.
+
+| Kind | What it says | Who allows it |
+| --- | --- | --- |
+| `http_request` | `http`: method, URL, headers and body from references, `extract_path` | `OffDesktopPolicy.AllowedHosts`, checked again on every redirect |
+| `exec_script` | `script`: binary, arguments from references, optional `sha256`, `extract_path` | `OffDesktopPolicy.AllowedBinaries` (absolute paths; `PATH` is not searched) and `AllowedScriptDigests` |
+| `run_command` | `argv` or `command` without shell syntax, `root`, `env_keys` | `ScriptPolicyConfig`, `policy.check.command`, `SafetyGate` |
+| `run_applescript` | `script_text`, `language`, `root` | the same, without the command gate |
+| `run_browser_script` | `script_text`, `origin`, `root`; needs a host-supplied executor | the same, plus `AllowedBrowserOrigins` |
+
+A `change` always waits for a person's approval. A `read` HTTP request can only
+be `GET` or `HEAD`. A change that fails after it started ends the run as
+`outcome_unknown`. What each session mode does with these steps, and which ones
+ask although they say `read`, is below. An artifact has no way to say that the
+host built its command: the words are the artifact's, and are judged as such.
+These programs are not in the native sandbox: that is the broker's
+`run_command`, `run_script` and `eval_browser_script` actions.
+
+Version 2 also adds the parameter types `object` and `array` (JSON, at most
+256 KiB) and `file` (a PDF of at most 512 KiB, with its size and SHA-256). A
+declaration can narrow them with `max_bytes`, and a file with `mime_type`. Only
+an `http_request` body can carry one, a file as its bytes. When one is
+sensitive, each text in it is masked, not only the whole.
+
+A version 2 capability can also name `tiers` (`off_desktop`, `ui`, `hybrid`),
+each a full list of steps for the same outcome. `Program.SelectTier` returns the
+program for one, with the digest of the whole artifact. A program needs no
+`Desktop` if its only steps are `http_request`, `exec_script`, `run_command` and
+`conclude`. An AppleScript or browser script counts as an interface step.
 
 `computer.StartRun` owns input/privacy snapshots and serializes state transitions.
 A sent receipt requires a fresh post-action capture. Pausing at this stage saves
@@ -166,6 +199,59 @@ observation bound; uncertain input never retries. Failed, cancelled and unknown
 runs fence the broker and record its newer epoch, including the terminal `fence`
 event. Clean completion keeps its last capture epoch. Recorder failures remain
 errors and any unresolved delivery remains `outcome_unknown`.
+
+A run and the session it drives share one `computer.SessionMode`, and the broker
+and the runner both hold to it. A `schema_version` 2 step that no broker serves
+follows the same mode:
+
+| Mode | Desktop steps | `http_request`, `exec_script`, `run_command` | `run_applescript`, `run_browser_script` |
+| --- | --- | --- | --- |
+| `drive` | dispatched | run | run |
+| `background` | accessibility actions only, never focus | run | refused: a script can take the foreground |
+| `dry_run` | resolved and validated, no input | judged by the host's policy, not run | judged, not run |
+| `guide` | marked by a click-through overlay | judged, not run | judged, not run |
+
+A step that was only judged leaves a `planned_action` record and a `dry_run`
+receipt, and the plan goes on. If the step declares an output, the run ends there
+as not sent, because nothing produced the value. A change effect asks for its
+approval in every mode. Pausing or cancelling a run in `dry_run` or `guide` never
+leaves an unknown outcome, because nothing was sent.
+
+`StartRun` refuses `background`, `dry_run` and `guide` on an attached session whose
+`Session.Mode` is empty: such a session is a `drive` session, and its broker would
+post what the run only means to rehearse. A run that names no mode takes the
+session's.
+
+The effect of a step is the artifact's own claim, so a host step is asked about
+unless its kind bears the claim out. `http_request` is held to it by the method.
+`run_command` runs unasked only if the program can write nothing under any option
+(`cat`, `grep`, `ls` and the like, by bare name) or the command matches
+`ScriptPolicyConfig.ReadOnlyCommands`, the host's own list. `exec_script`,
+`run_applescript` and `run_browser_script` always ask. A change, or an
+`exec_script` whatever it says, that ran and failed ends as `outcome_unknown`.
+`osascript` is refused outside `run_applescript`, and AppleScript raw codes
+(`«event …»`) are refused in it, approved or not.
+
+A redirect of a change is refused: the person approved its URL and no other. A
+read follows redirects between allowlisted hosts, and one to another origin
+carries neither the step's headers nor a `Referer`, and is refused if it would
+carry a body.
+
+All tiers of an artifact share its digest and bytes. `State.tier` says which one a
+run is on; `Reduce` accepts no other, and `Replay` selects it from the whole
+artifact.
+
+Learned hints (`RunOptions.Hints`) can reorder a target's ladder and add
+fallbacks to it. `Observation.strategy_index` is the position that was tried;
+`ladder_rung`, set when the two differ, is the compiled rung, or the ladder's
+length plus the fallback's index. A visual fallback serves an approved click only
+and is bound to its pixels as a compiled anchor is. A learned recovery that the
+broker refuses leaves the step as it was; one that is in flight or whose outcome is
+lost makes the run's outcome unknown.
+
+`Run.Wait` returns after the last record. Work that was cancelled gets a few
+seconds to end and to be journaled; a record that comes later is refused with
+`ErrRunEnded`.
 
 Approval binds epoch, action and reviewed observation. After explicit approval,
 the runner focuses the attached window, captures it again and compares private
@@ -208,6 +294,18 @@ observation. Its actor is
 resume and canonical workflow checkpoints. Read-only means no business/account
 change: reviewed form entry stays read-only under the broker's trusted target
 allowlist. No model is available to deterministic replay or to the native broker.
+`RunOptions.ReadOnlyAllowlist` replaces Back and Dismiss with the host's own
+selectors. Each needs a name or an identifier, as the broker's
+`read_only_targets` do: a tree position does not say what a control does.
+
+`RunOptions.Hints` carries what a host learned from earlier runs. It can change
+the order of a target's compiled rungs, add `native_path` rungs (or, for an
+approved click, a visual one) after them, wait at most 5 seconds or a quarter of <!-- claim-lint-ignore: operational-timer -->
+`active_seconds` before the first step, and press a button of the same read-only
+allowlist when a target is missing: at most 5 times for a rule and 10 in a run.
+It drops no rung and permits nothing the allowlist does not. `ladder_order` on the
+record numbers the rungs in the order they were tried, as `ladder_rung` above
+does, and an added rung is in the event as `fallback`, so a replay needs no hints.
 
 The client bounds request size and pending calls. A cancelled or short blocked
 pipe write retires the broker process; a partial send remains uncertain. Closing

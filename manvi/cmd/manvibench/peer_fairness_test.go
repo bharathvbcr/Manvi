@@ -174,9 +174,9 @@ func TestManviCLIGetsTheSameRequestLimitAsPeers(t *testing.T) {
 	if !strings.Contains(string(raw), "MANVI_LLM_LOCAL_BASE_URL=http://127.0.0.1:") || strings.Contains(string(raw), "127.0.0.1:1/v1") {
 		t.Error("manvi was not pointed at the proxy")
 	}
-	// Exit 11 says its changes were not verified, not that the turn failed.
-	if !out.Finished || out.StopReason != "end_turn" {
-		t.Errorf("finished = %v, stop reason = %q, want a finished turn", out.Finished, out.StopReason)
+	// Exit 11 (errVerifyNotRun) must be preserved distinctly rather than masked as end_turn.
+	if out.ExitCode != 11 || out.Finished || out.StopReason != "verify_not_run" {
+		t.Errorf("exit=%d finished=%v stop_reason=%q, want (11, false, verify_not_run)", out.ExitCode, out.Finished, out.StopReason)
 	}
 }
 

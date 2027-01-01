@@ -1,0 +1,9 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "serve",
+    "cli"
+  ],
+  "summary": "A companion program (`devmap`, `dcverify`, `dcgrep`, `dcstore`) that this machine's program policy refuses is now reported as refused, with the reason, by `manvi doctor`, `manvi serve` navigation and PR review, instead of as missing or not installed. A refusal is judged again on the next request rather than remembered.",
+  "pr": 957
+}

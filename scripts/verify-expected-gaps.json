@@ -25,6 +25,57 @@
   ],
   "skips": [
     {
+      "test": "github.com/bharathvbcr/Manvi/manvi/mcp.TestJarvisMCPRuntimeSmoke",
+      "os": [
+        "ubuntu-latest",
+        "macos-latest"
+      ],
+      "legs": [
+        "go-test"
+      ],
+      "why": "Needs a built Jarvis and its checkout (MANVI_SMOKE_JARVIS_ROOT). The checks leg runs it live through scripts/check-consumers.sh, which fails if it does not pass."
+    },
+    {
+      "test": "github.com/bharathvbcr/Manvi/manvi/serve.TestAffectedTestsThatRanNothingAreNotRun/private_copy",
+      "os": [
+        "macos-latest"
+      ],
+      "legs": [
+        "go-test"
+      ],
+      "why": "Runs the checks in bubblewrap's private copy, which is Linux only; macOS contains them with sandbox-exec. The ubuntu job runs it."
+    },
+    {
+      "test": "github.com/bharathvbcr/Manvi/manvi/serve.TestRequiredChecksSeeIgnoredBuildOutputs",
+      "os": [
+        "macos-latest"
+      ],
+      "legs": [
+        "go-test"
+      ],
+      "why": "Runs the checks in bubblewrap's private copy, which is Linux only; macOS contains them with sandbox-exec. The ubuntu job runs it."
+    },
+    {
+      "test": "github.com/bharathvbcr/Manvi/manvi/serve.TestRequiredCargoCheckBuildsBesideAReadOnlyTarget",
+      "os": [
+        "macos-latest"
+      ],
+      "legs": [
+        "go-test"
+      ],
+      "why": "Runs the checks in bubblewrap's private copy, which is Linux only; macOS contains them with sandbox-exec. The ubuntu job runs it."
+    },
+    {
+      "test": "github.com/bharathvbcr/Manvi/manvi/serve.TestBaselineComparesWholeRunsOfRealTools",
+      "os": [
+        "macos-latest"
+      ],
+      "legs": [
+        "go-test"
+      ],
+      "why": "Runs the checks in bubblewrap's private copy, which is Linux only; macOS contains them with sandbox-exec. The ubuntu job runs it."
+    },
+    {
       "test": "github.com/bharathvbcr/Manvi/manvi/llm/redact.TestScrubTextLooksBehindJSONEscapesWithDcredact",
       "os": [
         "ubuntu-latest",
@@ -689,6 +740,34 @@
         "fuzz"
       ],
       "why": "Measured 33,667, 31,578, 25,471 inputs in three CI runs (spread 1.3x); the floor is a quarter of the lowest. Drives git per input, three orders of magnitude behind the pure targets."
+    },
+    {
+      "target": "./ui/tui:FuzzMath",
+      "floor": 24000,
+      "os": [
+        "ubuntu-latest"
+      ],
+      "legs": [
+        "checks"
+      ],
+      "modes": [
+        "fuzz"
+      ],
+      "why": "Measured 96,128 inputs in 120s on ubuntu-latest (run 52546412019); the floor is a quarter of the measured count, matching the calibration factor used for the other slow fuzz targets."
+    },
+    {
+      "target": "./ui/tui:FuzzFormats",
+      "floor": 25000,
+      "os": [
+        "ubuntu-latest"
+      ],
+      "legs": [
+        "checks"
+      ],
+      "modes": [
+        "fuzz"
+      ],
+      "why": "Measured 101,359 inputs in 120s on ubuntu-latest (run 52546412019); the floor is a quarter of the measured count, matching the calibration factor used for the other slow fuzz targets."
     },
     {
       "target": "./serve:FuzzServeAnswersEveryRequestItReads",

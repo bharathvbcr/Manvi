@@ -1,0 +1,13 @@
+{
+  "kind": "added",
+  "consumers": [
+    "jarvis",
+    "cli",
+    "serve"
+  ],
+  "summary": "Desktop sessions and runs share a mode: `drive`, `dry_run` (checks every action and dispatches none), `background` (never takes the focus, pointer or keyboard) and `guide` (highlights what a person should do next). The broker enforces the mode of the session and the runner that of the run, and a broker that does not confirm the requested mode is refused at attach, so a rehearsal can never dispatch. In `dry_run` and `guide` a workflow step that needs no broker is judged by the host's policy and recorded as planned: no request is sent and no program or script is started. `background` runs requests and commands and refuses AppleScript and browser scripts, which can take the foreground. A run refuses to start in another mode than `drive` on an attached session that names none, because its broker would post real input. A positive scroll amount scrolls down on macOS and Linux, in `background` as in `drive`. A `background` scroll passes over a scroll bar that cannot be stepped and uses the next one, or the page action of its container on macOS.",
+  "pr": 985,
+  "migration_steps": [
+    "Set `computer.Session.Mode` on a session the host attached itself before starting a `dry_run`, `guide` or `background` run on it."
+  ]
+}

@@ -11,11 +11,10 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
-func taskRouterDevMapBin(_ EpisodeRequest) string {
-	return ""
-}
+// taskRouterActive reports whether this run routes sub-agents by tier.
+func taskRouterActive() bool { return false }
 
-func taskRouterTierProfile(_ llm.Provider, _ string) agents.TierProfile {
+func taskRouterTierProfile(_ llm.Provider, _, _, _ string) agents.TierProfile {
 	return nil
 }
 

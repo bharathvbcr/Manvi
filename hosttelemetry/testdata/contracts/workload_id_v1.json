@@ -1,0 +1,122 @@
+{
+  "schema_version": 1,
+  "kind": "workload_id_vectors",
+  "vectors": [
+    {
+      "name": "basic_shell",
+      "spec": {
+        "repo": "Manvi",
+        "sha": "dea33f8f4f30927c87c59035604ed32a8da9bf98",
+        "shell": "go test ./..."
+      },
+      "digest": "53b8adc3ae59e54b7b1bf5d03d2f2598784e1908331ef3742658b80fb3e73e50",
+      "workload_digest": "53b8adc3ae59e54b7b1bf5d03d2f2598784e1908331ef3742658b80fb3e73e50"
+    },
+    {
+      "name": "subdir_and_uppercase_sha_normalization",
+      "spec": {
+        "repo": "Manvi",
+        "sha": "  DEA33F8F4F30927C87C59035604ED32A8DA9BF98 \n",
+        "subdir": "manvi/devcouncil/",
+        "shell": "go test ./..."
+      },
+      "digest": "e999c1448d54362dd3971513f0875e651cf331354db9a89ae7c67e7a77b9133f",
+      "workload_digest": "5b4cf3b4ec436a9df0ea913c3c6f093e96c50ab30277a033959f8f2dc2f06257"
+    },
+    {
+      "name": "subdir_clean",
+      "spec": {
+        "repo": "Manvi",
+        "sha": "dea33f8f4f30927c87c59035604ed32a8da9bf98",
+        "subdir": "manvi/devcouncil",
+        "shell": "go test ./..."
+      },
+      "digest": "5b4cf3b4ec436a9df0ea913c3c6f093e96c50ab30277a033959f8f2dc2f06257",
+      "workload_digest": "5b4cf3b4ec436a9df0ea913c3c6f093e96c50ab30277a033959f8f2dc2f06257"
+    },
+    {
+      "name": "siblings_postgres_env_argv_artifacts",
+      "spec": {
+        "repo": "DevCouncil",
+        "sha": "12998dd6c3dde47a6adba10dbcb3243797879583",
+        "subdir": "backend/go_orchestrator",
+        "siblings": {
+          "Manvi": "AABBCC",
+          "gusset": "112233"
+        },
+        "postgres": true,
+        "argv": [
+          "go",
+          "test",
+          "-race",
+          "./..."
+        ],
+        "env": {
+          "A_VAR": "1",
+          "Z_VAR": "2"
+        },
+        "artifacts": [
+          "dist/app",
+          "coverage.out",
+          "dist/app"
+        ]
+      },
+      "digest": "6843aca5006ab6d8aad70856cb6659aac64aa13cecf4efcd621553819d8bbd0f",
+      "workload_digest": "0b4205767d9a42ed153df2aa16b22dd3349b82b160bcdc1ce97fbaa2b0b6da70"
+    },
+    {
+      "name": "siblings_postgres_env_argv_no_artifacts",
+      "spec": {
+        "repo": "DevCouncil",
+        "sha": "12998dd6c3dde47a6adba10dbcb3243797879583",
+        "subdir": "backend/go_orchestrator",
+        "siblings": {
+          "Manvi": "aabbcc",
+          "gusset": "112233"
+        },
+        "argv": [
+          "go",
+          "test",
+          "-race",
+          "./..."
+        ],
+        "env": {
+          "A_VAR": "1",
+          "Z_VAR": "2"
+        }
+      },
+      "digest": "e1b654f261796cd886a36bc35a5e61a6e06cbaf5c4257b777558d394e911530e",
+      "workload_digest": "e1b654f261796cd886a36bc35a5e61a6e06cbaf5c4257b777558d394e911530e"
+    },
+    {
+      "name": "sandbox_runas_workdir",
+      "spec": {
+        "repo": "Manvi",
+        "sha": "dea33f8f4f30927c87c59035604ed32a8da9bf98",
+        "run_as": "sandbox-user",
+        "workdir": "/var/tmp/work",
+        "shell": "cargo test --workspace"
+      },
+      "digest": "f09ee34b0152d00d6f1f005a3cd181b1ded46156ecc03e940179342fd36efbca",
+      "workload_digest": "f09ee34b0152d00d6f1f005a3cd181b1ded46156ecc03e940179342fd36efbca"
+    },
+    {
+      "name": "missing_sha_incomplete",
+      "spec": {
+        "repo": "Manvi",
+        "shell": "go test ./..."
+      },
+      "digest": "0d9f7a4778ed89101363d6b00383b64d15a23ea78e61b675946a06d7777835fa",
+      "workload_digest": ""
+    },
+    {
+      "name": "missing_command_incomplete",
+      "spec": {
+        "repo": "Manvi",
+        "sha": "dea33f8f4f30927c87c59035604ed32a8da9bf98"
+      },
+      "digest": "60441531c93d8fb86de08251b24542fa74e752b654ca281621cc29e017c6fcbb",
+      "workload_digest": ""
+    }
+  ]
+}

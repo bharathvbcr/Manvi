@@ -1,0 +1,9 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve",
+    "waylode"
+  ],
+  "summary": "The git that reads the repository name and commit for a Mac build lease is found outside the repository and gets git's allowlisted environment, as Manvi's other git calls do. It ran the first `git` on `PATH`, even one inside the checkout, and a clean filter configured in the repository could read provider keys. An inherited `GIT_DIR` no longer makes the lease describe another repository."
+}

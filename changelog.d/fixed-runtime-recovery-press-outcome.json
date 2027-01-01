@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "A computer-use run whose learned recovery (`RunOptions.Hints.AutoRecoveries`) pressed a button with an unknown outcome (a helper timeout, a cancel, a pause or the active deadline during the press) now ends as `outcome_unknown` instead of failed, cancelled or paused, and the press is listed in `RunResult.Receipts`. The first frame after such a press no longer decides the step that follows the one it unblocked."
+}

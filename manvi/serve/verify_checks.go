@@ -238,9 +238,9 @@ func (r *VerifyRunner) execute(ctx context.Context, rec VerifyRecord, item verif
 // the changed paths. It reports whether they found a defect.
 func (r *VerifyRunner) runRigor(ctx context.Context, rec *VerifyRecord, paths []string, scope verifyScope, degrade func(string, ...any)) (failed bool) {
 	binary := r.deps.VerifierBinary
-	if binary != "" {
+	if binary != "" || r.deps.VerifierRefused != "" {
 		var err error
-		if binary, err = (hostprogram.Component{Path: binary, Chosen: r.deps.VerifierChosen}).For(ctx, rec.Worktree); err == nil {
+		if binary, err = (hostprogram.Component{Path: binary, Chosen: r.deps.VerifierChosen, Refused: r.deps.VerifierRefused}).For(ctx, rec.Worktree); err == nil {
 			_, err = exec.LookPath(binary)
 		}
 		if err != nil {

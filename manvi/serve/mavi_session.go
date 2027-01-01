@@ -25,6 +25,7 @@ const (
 	OpMaviAnswer      = "work.mavi.answer"
 	OpMaviInterrupt   = "work.mavi.interrupt"
 	OpMaviStop        = "work.mavi.stop"
+	OpMaviSetModel    = "work.mavi.set_model"
 	OpMaviFingerprint = "work.mavi.fingerprint"
 )
 
@@ -187,6 +188,18 @@ type MaviAnswerParams struct {
 // MaviControlParams addresses a supervised Mavi session for interrupt or stop.
 type MaviControlParams struct {
 	SessionID string `json:"session_id"`
+}
+
+// MaviSetModelParams switches the active local model on a running "manvi" Mavi session.
+type MaviSetModelParams struct {
+	SessionID string `json:"session_id"`
+	Model     string `json:"model"`
+}
+
+// MaviSetModelResult is work.mavi.set_model's answer.
+type MaviSetModelResult struct {
+	SessionID string `json:"session_id"`
+	Model     string `json:"model"`
 }
 
 type maviBufferedEvent struct {
@@ -934,6 +947,42 @@ func (r *ManagedRunner) MaviInterrupt(raw json.RawMessage) (struct {
 	}{OK: true}, nil
 }
 
+// MaviSetModel switches the active local model on a running "manvi" Mavi session.
+func (r *ManagedRunner) MaviSetModel(ctx context.Context, raw json.RawMessage) (MaviSetModelResult, *Error) {
+	var in MaviSetModelParams
+	if e := decodeParams(raw, OpMaviSetModel, &in); e != nil {
+		return MaviSetModelResult{}, e
+	}
+	model := strings.TrimSpace(in.Model)
+	if model == "" {
+		return MaviSetModelResult{}, badRequest("work.mavi.set_model requires a non-empty model")
+	}
+	if err := validateMaviModel(model); err != nil {
+		return MaviSetModelResult{}, err
+	}
+	entry, e := r.getMaviSession(in.SessionID)
+	if e != nil {
+		return MaviSetModelResult{}, e
+	}
+	if entry.providerName != maviModelProvider {
+		return MaviSetModelResult{}, badRequest("work.mavi.set_model is supported only by the %q provider, not %q", maviModelProvider, entry.providerName)
+	}
+	entry.mu.Lock()
+	ended := entry.ended
+	entry.mu.Unlock()
+	if ended {
+		return MaviSetModelResult{}, runEnded("mavi session %q has ended", entry.id)
+	}
+	applied, err := entry.provider.SetModel(ctx, model)
+	if err != nil {
+		return MaviSetModelResult{}, workbenchHostError("mavi set_model", err)
+	}
+	return MaviSetModelResult{
+		SessionID: entry.id,
+		Model:     applied,
+	}, nil
+}
+
 func (r *ManagedRunner) closeMaviSessions() []*maviSessionEntry {
 	r.mu.Lock()
 	entries := make([]*maviSessionEntry, 0, len(r.maviSessions))
@@ -1025,6 +1074,11 @@ func registerMaviOps(r *Router, managed *ManagedRunner) error {
 	if err := RegisterTypedRaw[MaviControlParams, okResult](r, OpMaviStop, func(_ context.Context, raw json.RawMessage) (any, *Error) {
 		return managed.MaviStop(raw)
 	}, WithResultName("OKResult")); err != nil {
+		return err
+	}
+	if err := RegisterTypedRaw[MaviSetModelParams, MaviSetModelResult](r, OpMaviSetModel, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+		return managed.MaviSetModel(ctx, raw)
+	}); err != nil {
 		return err
 	}
 	return RegisterTypedRaw[MaviFingerprintParams, MaviFingerprintResult](r, OpMaviFingerprint, func(ctx context.Context, raw json.RawMessage) (any, *Error) {

@@ -304,18 +304,20 @@ func (r *ScheduleRunner) StatusSnapshot(ctx context.Context) ([]SessionSchedule,
 	if r == nil {
 		return nil, nil
 	}
-	items, err := r.store.ListSchedules(ctx, sessstore.ScheduleFilter{
-		Statuses: []sessstore.ScheduleStatus{
-			sessstore.SchedulePending,
-			sessstore.ScheduleRunning,
-			sessstore.ScheduleApprovalWaiting,
-		},
-	})
 	var scheds []SessionSchedule
-	if err == nil && len(items) > 0 {
-		scheds = make([]SessionSchedule, len(items))
-		for i, it := range items {
-			scheds[i] = wireSchedule(it)
+	if r.store != nil {
+		items, err := r.store.ListSchedules(ctx, sessstore.ScheduleFilter{
+			Statuses: []sessstore.ScheduleStatus{
+				sessstore.SchedulePending,
+				sessstore.ScheduleRunning,
+				sessstore.ScheduleApprovalWaiting,
+			},
+		})
+		if err == nil && len(items) > 0 {
+			scheds = make([]SessionSchedule, len(items))
+			for i, it := range items {
+				scheds[i] = wireSchedule(it)
+			}
 		}
 	}
 	approvals := r.ListApprovals("")

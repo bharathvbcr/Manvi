@@ -1,0 +1,9 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Affected tests for a Rust change now cover each changed crate and every workspace crate that depends on it, not only the tests DevMap named.",
+  "pr": 1000
+}

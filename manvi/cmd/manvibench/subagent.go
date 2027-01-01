@@ -111,6 +111,21 @@ func (r *meteredSubAgentRunner) RunSubAgent(ctx context.Context, req devcouncil.
 	if cfg.native != nil {
 		childCtx = devcouncil.WithSession(ctx, cfg.native.RootSession().NewChildSession(req.Leases))
 	}
+	if parentCV := cfg.tools.ClaimVerifier(); parentCV != nil {
+		childRoot := strings.TrimSpace(req.WorktreePath)
+		if childRoot == "" {
+			childRoot = parentCV.WorkspaceRoot()
+		}
+		if childRoot == "" {
+			childRoot = cfg.repoPath
+		}
+		childCV, err := tools.NewClaimVerifier(childRoot)
+		if err != nil {
+			return devcouncil.SubAgentResult{}, fmt.Errorf("manvibench: initialize sub-agent claim verifier: %w", err)
+		}
+		childTools.SetClaimVerifier(childCV)
+		childCtx = tools.WithClaimVerifier(childCtx, childCV)
+	}
 
 	if res, err, handled := r.runWithTaskRouter(childCtx, cfg, req, childTools, meter); handled {
 		return res, err
