@@ -686,6 +686,44 @@ func DrawFooter(b *render.Buffer, r render.Rect, th Theme, st Status, ctx Contex
 	hints.Draw(b, r.Right()-hints.Width()-1, r.Y)
 }
 
+// drawModalFooter paints the session status bar while a modal owns keyboard
+// focus, keeping only urgent non-shortcut notices (such as pending approval
+// counts) and omitting all shortcut hints including F1 more.
+func drawModalFooter(b *render.Buffer, r render.Rect, th Theme, st Status, tick int, spark []float64, fxOn bool, notices ...string) {
+	if r.Empty() {
+		return
+	}
+	if len(notices) == 0 {
+		DrawStatusBar(b, r, th, st, tick, spark, fxOn)
+		return
+	}
+	posture := 1 + render.StringWidth(th.Glyphs().OrDash(st.Posture)) + 2
+	budget := max(r.W-posture, 0)
+	bg := th.Bg
+	fill := render.Style{Fg: th.FgSubtle, Bg: bg}
+	if th.monochrome() {
+		fill.Attrs |= render.Dim
+	}
+	line := render.Line{}
+	for _, s := range notices {
+		line = line.Append(" "+s, render.Style{Fg: th.FgMuted, Bg: bg, Attrs: render.Italic})
+	}
+	if line.Width() > budget {
+		line = line.Truncate(budget)
+	}
+	if line.Width() == 0 {
+		DrawStatusBar(b, r, th, st, tick, spark, fxOn)
+		return
+	}
+	b.Fill(r, ' ', fill)
+	if r.W < sparkFrom {
+		spark = nil
+	}
+	room := max(r.W-line.Width()-1, 0)
+	DrawStatusBar(b, render.Rect{X: r.X, Y: r.Y, W: room, H: 1}, th, st, tick, spark, fxOn)
+	line.Draw(b, r.Right()-line.Width()-1, r.Y)
+}
+
 // sparkFrom is the narrowest footer that draws the throughput sparkline.
 const sparkFrom = 110
 

@@ -35,6 +35,9 @@ type Dashboard struct {
 	preview dashboardPreviewCache
 	// now is the app's clock, lent before each draw; nil is the wall clock.
 	now func() time.Time
+	// modalOpen suppresses the bottom CtxDashboard shortcut bar while a modal
+	// overlay owns keyboard focus.
+	modalOpen bool
 }
 
 type dashboardPreviewCache struct {
@@ -186,7 +189,9 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 		body := area.Pad(1, 2, 1, 2)
 		render.Styled("no sessions "+g.Dash+" ctrl+n to start one", th.Subtle()).
 			DrawIn(b, render.Rect{X: body.X, Y: body.Y, W: body.W, H: 1})
-		DrawShortcutBar(b, hints, th, CtxDashboard)
+		if !d.modalOpen {
+			DrawShortcutBar(b, hints, th, CtxDashboard)
+		}
 		return
 	}
 
@@ -331,7 +336,9 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 		d.drawPreview(b, previewArea, th, views[d.sel], now)
 	}
 
-	DrawShortcutBar(b, hints, th, CtxDashboard)
+	if !d.modalOpen {
+		DrawShortcutBar(b, hints, th, CtxDashboard)
+	}
 }
 
 func (d *Dashboard) drawPreview(b *render.Buffer, r render.Rect, th Theme, v *AgentView, now time.Time) {
