@@ -77,6 +77,18 @@ func scrubPRReviewFindingsAndComments(
 				recordFindings[i].Location = loc
 			}
 		}
+
+		if recordFindings[i].SuggestedPatch != "" {
+			patch, err := scrubPRReviewText(ctx, scrubber, "review finding suggested_patch", recordFindings[i].SuggestedPatch)
+			if err != nil {
+				return nil, nil, err
+			}
+			if patch != recordFindings[i].SuggestedPatch || prReviewContainsRedactionMarker(patch) {
+				recordFindings[i].SuggestedPatch = ""
+			} else {
+				recordFindings[i].SuggestedPatch = sanitizeReviewSuggestedPatch(patch, maxPRSuggestedPatchBytes)
+			}
+		}
 	}
 
 	if len(inlineComments) == 0 {
@@ -113,7 +125,7 @@ func scrubPRReviewFindingsAndComments(
 			if err != nil {
 				return nil, nil, err
 			}
-			if prReviewContainsRedactionMarker(patch) {
+			if patch != ic.SuggestedPatch || prReviewContainsRedactionMarker(patch) {
 				ic.SuggestedPatch = ""
 			} else {
 				ic.SuggestedPatch = sanitizeReviewSuggestedPatch(patch, maxPRSuggestedPatchBytes)

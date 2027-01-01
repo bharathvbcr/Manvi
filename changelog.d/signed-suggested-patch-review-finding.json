@@ -1,0 +1,5 @@
+{
+  "kind": "added",
+  "consumers": ["serve"],
+  "summary": "Carry scrubbed `suggested_patch` values on signed `dc.ReviewFinding` records before Ed25519 signing and withhold patches that fail secret redaction."
+}

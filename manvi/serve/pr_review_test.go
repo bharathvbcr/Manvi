@@ -1742,6 +1742,33 @@ func TestPRReviewInlineCommentSuggestedPatchAndScrubbing(t *testing.T) {
 	}
 }
 
+func TestPRReviewRecordFindingSuggestedPatchAndScrubbing(t *testing.T) {
+	root, base, _, head2 := makeTestGitRepo(t)
+	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
+	mod := moduleAnswering(t, func(int) string { return "end_turn" }, func(idx int) string {
+		if idx == 0 {
+			return `{"summary":"Found bug","findings":[` +
+				`{"id":"f1","severity":"major","category":"correctness","confidence":"high","path":"a.go","line":3,"quote":"func A() int { return 10 }","summary":"Should return 42.","suggested_patch":"func A() int { return 42 }"}]}`
+		}
+		return `{"summary":"Found secret","findings":[` +
+			`{"id":"f2","severity":"blocker","category":"security","confidence":"high","path":"b.go","line":3,"quote":"func B() int { return 20 }","summary":"Check B.","suggested_patch":"const k = \"` + awsKey + `\""}]}`
+	})
+	res := reviewOutcome(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head2})
+	if len(res.ReviewRecord.Findings) != 2 {
+		t.Fatalf("ReviewRecord findings = %d, want 2: %+v", len(res.ReviewRecord.Findings), res.ReviewRecord.Findings)
+	}
+	byLocation := map[string]dc.ReviewFinding{}
+	for _, f := range res.ReviewRecord.Findings {
+		byLocation[f.Location] = f
+	}
+	if got := byLocation["a.go:3"].SuggestedPatch; got != "func A() int { return 42 }" {
+		t.Fatalf("ReviewRecord a.go:3 SuggestedPatch = %q, want %q", got, "func A() int { return 42 }")
+	}
+	if got := byLocation["b.go:3"].SuggestedPatch; got != "" {
+		t.Fatalf("ReviewRecord b.go:3 SuggestedPatch should be withheld after secret redaction, got %q", got)
+	}
+}
+
 func TestPRReviewAutoFixMultipleFindings(t *testing.T) {
 	repoDir, baseSHA, _, head2SHA := makeTestGitRepo(t)
 	checker := &fakeAutoFixChecker{verdict: devcouncil.VerdictPassed}

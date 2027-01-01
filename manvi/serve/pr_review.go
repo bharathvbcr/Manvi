@@ -1493,12 +1493,18 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 					if quote != "" {
 						rf.Quote = quote
 					}
+					if f.SuggestedPatch != "" {
+						rf.SuggestedPatch = f.SuggestedPatch
+					}
 				}
 				if confidenceRank[cleanConfidence] > confidenceRank[rf.Confidence] {
 					rf.Confidence = cleanConfidence
 				}
 				if rf.Quote == "" && quote != "" {
 					rf.Quote = quote
+				}
+				if rf.SuggestedPatch == "" && f.SuggestedPatch != "" {
+					rf.SuggestedPatch = f.SuggestedPatch
 				}
 				if e.inline >= 0 {
 					ic := &inlineComments[e.inline]
@@ -1536,15 +1542,16 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 				personasList = []string{cleanPersona}
 			}
 			recordFindings = append(recordFindings, dc.ReviewFinding{
-				ID:         fid,
-				Severity:   f.Severity,
-				Summary:    cleanSummary,
-				Location:   sanitizeReviewSingleLine(loc, 1024),
-				Quote:      quote,
-				Persona:    cleanPersona,
-				Category:   normCategory,
-				Confidence: cleanConfidence,
-				Resolution: dc.ResolutionOpen,
+				ID:             fid,
+				Severity:       f.Severity,
+				Summary:        cleanSummary,
+				Location:       sanitizeReviewSingleLine(loc, 1024),
+				Quote:          quote,
+				Persona:        cleanPersona,
+				Category:       normCategory,
+				Confidence:     cleanConfidence,
+				SuggestedPatch: f.SuggestedPatch,
+				Resolution:     dc.ResolutionOpen,
 			})
 			entry := recordedFinding{
 				record:   len(recordFindings) - 1,
