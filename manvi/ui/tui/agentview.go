@@ -1107,22 +1107,27 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 	if v.approval != nil {
 		ctx = CtxApproval
 	}
-	var extra []string
+	var urgent []string
 	if n := v.PendingApprovals(); n > 0 {
-		extra = append(extra, itoa(n)+" more approval(s) waiting")
+		urgent = append(urgent, itoa(n)+" more approval(s) waiting")
 	}
-	if !v.Scroll.Following() && !chrome.LatestPillVisible {
-		extra = append(extra, "scrolled back — G for latest")
-	}
-	if v.Scroll.SearchQuery() != "" {
-		chrome.SearchFooterVisible = !fallbackInFooter && !footer.Empty()
-		extra = append(extra, v.Scroll.SearchStatus()+" (n/N)")
-	}
-	// A modal owns the keyboard. Keep session status but omit
-	// shortcuts for the composer underneath it.
-	if v.modalOpen && v.approval == nil && len(extra) == 0 {
-		DrawStatusBar(b, footer, th, v.Status, tick, spark, fxOn)
+	// A modal owns the keyboard. Keep session status and urgent approval
+	// notices, but omit composer, scrollback, and search shortcuts.
+	if v.modalOpen && v.approval == nil {
+		if !fallbackInFooter {
+			drawModalFooter(b, footer, th, v.Status, tick, spark, fxOn, urgent...)
+		}
 		return caret
+	}
+	extra := urgent
+	if !v.modalOpen {
+		if !v.Scroll.Following() && !chrome.LatestPillVisible {
+			extra = append(extra, "scrolled back — G for latest")
+		}
+		if v.Scroll.SearchQuery() != "" {
+			chrome.SearchFooterVisible = !fallbackInFooter && !footer.Empty()
+			extra = append(extra, v.Scroll.SearchStatus()+" (n/N)")
+		}
 	}
 	if ctx == CtxPrompt && v.suggestedCount > 0 && v.Prompt.Empty() && len(extra) == 0 {
 		if v.suggestedCount == 1 {

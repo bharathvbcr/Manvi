@@ -1,0 +1,5 @@
+{
+  "kind": "fixed",
+  "consumers": ["cli"],
+  "summary": "Unify TUI modal footer suppression across session and dashboard views so inactive composer, scrollback, search, and dashboard shortcuts no longer appear while a modal overlay or narrow-pane inspector modal owns keyboard focus, while preserving safety posture and pending approval notices."
+}
