@@ -561,7 +561,11 @@ func (a *App) Dispatch(act Action) []Effect {
 			}
 		}
 		a.tick++
-		if v := a.Current(); v != nil && a.inspectorModalOpen() {
+		if fv := a.overlay.FileView(); fv != nil {
+			if fv.TickDrag() {
+				a.tickMoved = true
+			}
+		} else if v := a.Current(); v != nil && a.inspectorModalOpen() {
 			if v.Inspector.TickDrag() {
 				a.tickMoved = true
 			}
@@ -811,14 +815,19 @@ func (a *App) Dispatch(act Action) []Effect {
 	case ActionRelease:
 		// Whatever drag the press began ends here.
 		a.dragBar = false
-		if v := a.Current(); v != nil && t.Button == 1 {
-			if card := v.Approval(); card != nil && card.Dragging() {
-				return a.copySelectionEffect(card.EndDrag())
+		if t.Button == 1 {
+			if fv := a.overlay.FileView(); fv != nil && fv.Dragging() {
+				return a.copySelectionEffect(fv.EndDrag())
 			}
-			if v.Inspector != nil && v.Inspector.Dragging() {
-				return a.copySelectionEffect(v.Inspector.EndDrag())
+			if v := a.Current(); v != nil {
+				if card := v.Approval(); card != nil && card.Dragging() {
+					return a.copySelectionEffect(card.EndDrag())
+				}
+				if v.Inspector != nil && v.Inspector.Dragging() {
+					return a.copySelectionEffect(v.Inspector.EndDrag())
+				}
+				return a.copySelectionEffect(v.Scroll.EndDrag())
 			}
-			return a.copySelectionEffect(v.Scroll.EndDrag())
 		}
 		return nil
 	}
@@ -1559,6 +1568,9 @@ func (a *App) forceSubmit() []Effect {
 // relative times, a notice counting down, the empty screen's rain.
 func (a *App) animating() bool {
 	if a.mode == ModeDashboard || a.notice != "" {
+		return true
+	}
+	if fv := a.overlay.FileView(); fv != nil && fv.EdgeDragging() {
 		return true
 	}
 	if len(a.views) == 0 {

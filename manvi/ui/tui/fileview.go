@@ -58,6 +58,9 @@ type FileViewState struct {
 	lines []string
 	// rawLines holds sanitized lines before tab expansion for single-line copy.
 	rawLines []string
+	// lineLexStates holds the entry lexState for each line in lines so
+	// multiline constructs stay highlighted at any scroll offset.
+	lineLexStates []lexState
 
 	// cursor is the 0-based active line index; top is the first visible line;
 	// colOffset is the horizontal pan offset in display columns.
@@ -70,6 +73,13 @@ type FileViewState struct {
 	// the longest line.
 	codeW int
 	maxW  int
+	// textRect is the screen rectangle of the code cells (excluding gutter and
+	// scrollbar) from the last rendered frame.
+	textRect render.Rect
+
+	// sel tracks a cell-level mouse drag selection in document (line, col) space.
+	sel          TextSelection
+	dragX, dragY int
 
 	// mode and input drive the `/` search and `:` jump-to-line mini-prompts.
 	mode  fileViewMode
@@ -150,6 +160,14 @@ func FileViewOverlay(res FileReadResult, startLine int, secrets *credentials.Scr
 			for i, l := range parts {
 				fv.lines[i] = expandTabs(l)
 				fv.maxW = max(fv.maxW, render.StringWidth(fv.lines[i]))
+			}
+			if spec := langSpecs()[normalizeLang(fv.Lang)]; spec != nil && !spec.isMarkdown {
+				fv.lineLexStates = make([]lexState, len(fv.lines))
+				var st lexState
+				for i, line := range fv.lines {
+					fv.lineLexStates[i] = st
+					_, st = lexLine(line, fv.Lang, st)
+				}
 			}
 		}
 		if startLine > 1 && len(fv.lines) > 0 {
@@ -508,6 +526,155 @@ func (fv *FileViewState) FullText() string {
 	return fv.rawContent
 }
 
+// ClearSelection clears any active drag selection in the file viewer.
+func (fv *FileViewState) ClearSelection() { fv.sel.Clear() }
+
+// Dragging reports whether a pointer drag selection is currently in progress.
+func (fv *FileViewState) Dragging() bool { return fv.sel.Dragging }
+
+// EdgeDragging reports whether a drag selection is held past the top or bottom
+// edge of the code viewport.
+func (fv *FileViewState) EdgeDragging() bool {
+	return fv.sel.Dragging && !fv.Binary && !fv.textRect.Empty() &&
+		(fv.dragY < fv.textRect.Y || fv.dragY >= fv.textRect.Bottom())
+}
+
+// BeginDrag moves the cursor and starts a cell-level selection when (x, y)
+// lands inside the code viewport. Clicks on chrome (border, header, footer,
+// gutter, scrollbar) or binary files return false without altering selection.
+func (fv *FileViewState) BeginDrag(x, y int) bool {
+	if fv.Binary || fv.textRect.Empty() || !fv.textRect.Contains(x, y) {
+		return false
+	}
+	row := fv.top + (y - fv.textRect.Y)
+	if row < 0 || row >= len(fv.lines) {
+		return false
+	}
+	fv.cursor = row
+	col := fv.colOffset + (x - fv.textRect.X)
+	fv.dragX, fv.dragY = x, y
+	fv.sel.Begin(row, col)
+	return true
+}
+
+// UpdateDrag extends an active cell-level selection, autoscrolling vertically
+// when the pointer moves above or below the code viewport.
+func (fv *FileViewState) UpdateDrag(x, y int) bool {
+	if !fv.sel.Dragging || fv.Binary || fv.textRect.Empty() || len(fv.lines) == 0 {
+		return false
+	}
+	fv.dragX, fv.dragY = x, y
+	var row int
+	switch {
+	case y < fv.textRect.Y:
+		fv.ScrollBy(-1)
+		row = fv.top
+	case y >= fv.textRect.Bottom():
+		fv.ScrollBy(1)
+		row = min(fv.top+fv.textRect.H-1, len(fv.lines)-1)
+	default:
+		row = fv.top + (y - fv.textRect.Y)
+	}
+	if row < 0 {
+		row = 0
+	}
+	if row >= len(fv.lines) {
+		row = len(fv.lines) - 1
+	}
+	fv.cursor = row
+	relCol := x - fv.textRect.X
+	if relCol < 0 {
+		relCol = 0
+	}
+	if fv.textRect.W > 0 && relCol >= fv.textRect.W {
+		relCol = fv.textRect.W - 1
+	}
+	col := fv.colOffset + relCol
+	return fv.sel.Update(row, col)
+}
+
+// TickDrag advances edge autoscroll by one line per tick while dragging past
+// the top or bottom of the code viewport.
+func (fv *FileViewState) TickDrag() bool {
+	if !fv.EdgeDragging() || len(fv.lines) == 0 {
+		return false
+	}
+	prevTop := fv.top
+	prevEndRow, prevEndCol := fv.sel.EndRow, fv.sel.EndCol
+	fv.UpdateDrag(fv.dragX, fv.dragY)
+	return fv.top != prevTop || fv.sel.EndRow != prevEndRow || fv.sel.EndCol != prevEndCol
+}
+
+// SelectedText returns the scrubbed text covered by the active drag selection.
+func (fv *FileViewState) SelectedText() string {
+	if fv.Binary || !fv.sel.Active || len(fv.lines) == 0 {
+		return ""
+	}
+	r0, c0, r1, c1 := fv.sel.Bounds()
+	if r0 < 0 {
+		r0 = 0
+	}
+	if r1 >= len(fv.lines) {
+		r1 = len(fv.lines) - 1
+	}
+	if r0 > r1 {
+		return ""
+	}
+	var b strings.Builder
+	for r := r0; r <= r1; r++ {
+		if r > r0 {
+			b.WriteByte('\n')
+		}
+		line := fv.lines[r]
+		lineW := render.StringWidth(line)
+		sc := 0
+		if r == r0 {
+			sc = max(0, c0)
+		}
+		ec := lineW - 1
+		if r == r1 {
+			ec = min(ec, c1)
+		}
+		if sc <= ec {
+			b.WriteString(sliceColumns(line, sc, ec))
+		}
+	}
+	return b.String()
+}
+
+// EndDrag completes a drag selection and returns the extracted scrubbed text
+// if the press it ends produced a non-empty selection.
+func (fv *FileViewState) EndDrag() string {
+	if !fv.sel.End() {
+		return ""
+	}
+	return fv.SelectedText()
+}
+
+// selectionSpan maps the active selection on lineIdx into visible viewport
+// columns [visStart, visEnd] inclusive within contentW, accounting for colOffset.
+func (fv *FileViewState) selectionSpan(lineIdx, contentW int) (visStart, visEnd int, ok bool) {
+	if !fv.sel.Active || contentW <= 0 {
+		return 0, 0, false
+	}
+	r0, c0, r1, c1 := fv.sel.Bounds()
+	if lineIdx < r0 || lineIdx > r1 {
+		return 0, 0, false
+	}
+	visStart = 0
+	if lineIdx == r0 {
+		visStart = max(0, c0-fv.colOffset)
+	}
+	visEnd = contentW - 1
+	if lineIdx == r1 {
+		visEnd = min(contentW-1, c1-fv.colOffset)
+	}
+	if visStart > visEnd || visStart >= contentW || visEnd < 0 {
+		return 0, 0, false
+	}
+	return visStart, visEnd, true
+}
+
 // SearchStatus returns a concise match counter such as "2/5" or "0/0".
 func (fv *FileViewState) SearchStatus() string {
 	if fv.searchQuery == "" {
@@ -612,14 +779,19 @@ func (o *Overlay) drawFileView(b *render.Buffer, r render.Rect, th Theme) render
 	if !bodyRect.Empty() {
 		switch {
 		case fv.Binary:
+			fv.textRect = render.Rect{}
+			fv.sel.Clear()
 			if !fv.drawImage(b, bodyRect, th) {
 				fv.drawBinaryNotice(b, bodyRect, th)
 			}
 		case len(fv.lines) == 0:
+			fv.textRect = render.Rect{}
 			render.Styled("  (empty file)", quiet).Truncate(bodyRect.W).Draw(b, bodyRect.X, bodyRect.Y)
 		default:
 			fv.drawCodeViewport(b, bodyRect, th)
 		}
+	} else {
+		fv.textRect = render.Rect{}
 	}
 
 	// Draw footer bar: active mini-prompt (`/` or `:`) or navigation hints.
@@ -752,6 +924,7 @@ func (fv *FileViewState) drawCodeViewport(b *render.Buffer, r render.Rect, th Th
 		contentW = codeRect.W
 	}
 	fv.codeW = contentW
+	fv.textRect = render.Rect{X: codeRect.X + gutterW, Y: codeRect.Y, W: contentW, H: codeRect.H}
 
 	endIdx := min(fv.top+codeRect.H, len(fv.lines))
 	var activeMatch fileViewMatch
@@ -783,7 +956,11 @@ func (fv *FileViewState) drawCodeViewport(b *render.Buffer, r render.Rect, th Th
 		}
 
 		raw := fv.lines[lineIdx]
-		styled := highlightCodeLine(raw, th, fv.Lang)
+		var lexSt lexState
+		if lineIdx < len(fv.lineLexStates) {
+			lexSt = fv.lineLexStates[lineIdx]
+		}
+		styled := highlightCodeLineState(raw, th, fv.Lang, &lexSt)
 		styled = rebackgroundLine(styled, rowBg)
 
 		// Apply in-place search match highlights if any matches fall on this line.
@@ -795,6 +972,10 @@ func (fv *FileViewState) drawCodeViewport(b *render.Buffer, r render.Rect, th Th
 
 		visible := sliceLineColumns(joinClusters(styled), fv.colOffset, contentW)
 		visible.Draw(b, x, y)
+		if c0, c1, ok := fv.selectionSpan(lineIdx, contentW); ok {
+			band := render.Rect{X: x + c0, Y: y, W: c1 - c0 + 1, H: 1}
+			th.HighlightDragSpan(b, band)
+		}
 	}
 
 	if showBar {
@@ -1412,6 +1593,9 @@ func (a *App) fileViewKey(binding string) []Effect {
 			a.setNotice("no active search — press / to search", StatusInfo)
 		}
 	case "y":
+		if sel := fv.SelectedText(); sel != "" {
+			return a.copySelectionEffect(sel)
+		}
 		if text, lineNo := fv.CurrentLineText(); lineNo > 0 {
 			return []Effect{EffectCopy{Text: text, Label: fmt.Sprintf("line %d", lineNo)}}
 		}

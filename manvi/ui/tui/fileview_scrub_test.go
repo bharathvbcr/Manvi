@@ -94,3 +94,39 @@ func TestTheFileViewerIsScrubbed(t *testing.T) {
 		}
 	})
 }
+
+func TestFileViewDragSelectionIsScrubbed(t *testing.T) {
+	const secret, mark = "sk-ant-0123456789", credentials.Redacted
+	r := scrubbedRunner(t, secret)
+	content := "header\nAPI_KEY=" + secret + "\nfooter\n"
+	r.app.Host = &fileViewTestHost{
+		files: map[string]FileReadResult{
+			"env.txt": {Path: "env.txt", Content: content, Size: int64(len(content))},
+		},
+	}
+	r.apply(context.Background(), ActionResize{W: 100, H: 30})
+	r.app.openFileView("env.txt", 1)
+
+	buf := render.NewBuffer(100, 30)
+	r.app.Draw(buf)
+	x, y, ok := findTokenPosInBuffer(buf, "API_KEY=")
+	if !ok {
+		t.Fatal("API_KEY= not rendered in file viewer")
+	}
+	r.app.Dispatch(ActionClick{X: x, Y: y, Button: 1})
+	r.app.Dispatch(ActionMotion{X: x + len("API_KEY="+mark) - 1, Y: y, Button: 1})
+	fx := r.app.Dispatch(ActionRelease{X: x + len("API_KEY="+mark) - 1, Y: y, Button: 1})
+	if len(fx) != 1 {
+		t.Fatalf("expected 1 EffectCopy on drag release, got %v", fx)
+	}
+	cp, ok := fx[0].(EffectCopy)
+	if !ok {
+		t.Fatalf("expected EffectCopy, got %T", fx[0])
+	}
+	if strings.Contains(cp.Text, secret) {
+		t.Fatalf("drag selection leaked unscrubbed secret: %q", cp.Text)
+	}
+	if cp.Text != "API_KEY="+mark {
+		t.Fatalf("drag selection copied %q, want %q", cp.Text, "API_KEY="+mark)
+	}
+}
