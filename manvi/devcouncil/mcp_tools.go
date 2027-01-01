@@ -1659,24 +1659,57 @@ func fitJSONTextChunk(s string, maxEncodedBytes int) string {
 	return truncateUTF8Bytes(s, lo)
 }
 
+func jsonEncodedLen(v any) int {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return 0
+	}
+	return len(data)
+}
+
+func degradedNotesBytes(notes []string) int {
+	if len(notes) == 0 {
+		return 0
+	}
+	return len(`,"degraded":`) + jsonEncodedLen(notes)
+}
+
+func degradedNoteDelta(notes []string, note string) int {
+	noteLen := jsonEncodedLen(note)
+	if len(notes) == 0 {
+		return len(`,"degraded":[]`) + noteLen
+	}
+	return 1 + noteLen
+}
+
 func brokerMCPResourceRead(server, uri string, contents []mcp.ResourceContent, offset, limit int) tools.Result {
-	budget := maxMCPListBudget
-	if limit > 0 && limit < budget {
-		budget = limit
+	basePayload := map[string]any{
+		"server":   server,
+		"uri":      uri,
+		"contents": []mcpBrokeredResourceContent{},
 	}
-	overhead := len(server) + len(uri) + 256
-	remaining := budget - overhead
-	if remaining < 64 {
-		remaining = 64
-	}
-	if limit > 0 && limit < remaining {
-		remaining = limit
-	}
+	usedBytes := jsonEncodedLen(basePayload)
+	hasLimit := limit > 0
+	remainingTextBudget := limit
 
 	rendered := make([]mcpBrokeredResourceContent, 0, len(contents))
 	var notes []string
+	notesBytes := 0
+	addNote := func(note string) {
+		notes = append(notes, note)
+		notesBytes = degradedNotesBytes(notes)
+	}
+	displayURI := uri
+	if len(displayURI) > 256 {
+		displayURI = truncateUTF8Bytes(displayURI, 256) + "..."
+	}
 
-	for _, c := range contents {
+	for idx, c := range contents {
+		sepBytes := 0
+		if len(rendered) > 0 {
+			sepBytes = 1
+		}
+
 		item := mcpBrokeredResourceContent{
 			URI:      c.URI,
 			MIMEType: c.MIMEType,
@@ -1689,45 +1722,136 @@ func brokerMCPResourceRead(server, uri string, contents []mcp.ResourceContent, o
 			item.Summary = fmt.Sprintf("[blob: %d bytes]", blobBytes)
 			item.BlobBytes = blobBytes
 		}
-		if c.Text != "" {
-			escaped := hygiene.Escape(c.Text)
-			start := advanceUTF8Offset(escaped, offset)
-			if start >= len(escaped) {
-				if offset > 0 {
-					notes = append(notes, fmt.Sprintf("offset %d is at or past the end of resource %q (%d bytes)", offset, uri, len(escaped)))
+
+		if c.Text == "" {
+			itemBytes := jsonEncodedLen(item)
+			if len(rendered) > 0 && usedBytes+notesBytes+sepBytes+itemBytes > maxMCPListBudget {
+				addNote(fmt.Sprintf("resource %q omitted %d of %d content items to stay within the %d-byte budget",
+					displayURI, len(contents)-idx, len(contents), maxMCPResultBytes))
+				break
+			}
+			if len(rendered) == 0 && usedBytes+notesBytes+itemBytes > maxMCPListBudget && len(item.URI) > 1024 {
+				item.URI = truncateUTF8Bytes(item.URI, 1024)
+				itemBytes = jsonEncodedLen(item)
+				addNote(fmt.Sprintf("resource %q truncated an oversized item URI to stay within the %d-byte budget",
+					displayURI, maxMCPResultBytes))
+			}
+			rendered = append(rendered, item)
+			usedBytes += sepBytes + itemBytes
+			continue
+		}
+
+		escaped := hygiene.Escape(c.Text)
+		start := advanceUTF8Offset(escaped, offset)
+		if start >= len(escaped) {
+			var pendingNote string
+			noteDelta := 0
+			if offset > 0 {
+				pendingNote = fmt.Sprintf("offset %d is at or past the end of resource %q (%d bytes)", offset, uri, len(escaped))
+				noteDelta = degradedNoteDelta(notes, pendingNote)
+			}
+			itemBytes := jsonEncodedLen(item)
+			if len(rendered) > 0 && usedBytes+notesBytes+noteDelta+sepBytes+itemBytes > maxMCPListBudget {
+				addNote(fmt.Sprintf("resource %q omitted %d of %d content items to stay within the %d-byte budget",
+					displayURI, len(contents)-idx, len(contents), maxMCPResultBytes))
+				break
+			}
+			if pendingNote != "" {
+				addNote(pendingNote)
+			}
+			rendered = append(rendered, item)
+			usedBytes += sepBytes + itemBytes
+			continue
+		}
+
+		rem := escaped[start:]
+		if !hasLimit || (len(rem) <= remainingTextBudget && jsonEncodedLen(rem) <= remainingTextBudget+2) {
+			fullItem := item
+			fullItem.Text = rem
+			fullBytes := jsonEncodedLen(fullItem)
+			if usedBytes+notesBytes+sepBytes+fullBytes <= maxMCPListBudget {
+				rendered = append(rendered, fullItem)
+				usedBytes += sepBytes + fullBytes
+				if hasLimit {
+					remainingTextBudget -= len(rem)
+					if remainingTextBudget < 0 {
+						remainingTextBudget = 0
+					}
 				}
+				continue
+			}
+		}
+
+		minTruncItem := item
+		minTruncItem.Truncated = true
+		minTruncBytes := jsonEncodedLen(minTruncItem)
+		if len(rendered) > 0 && usedBytes+notesBytes+sepBytes+minTruncBytes > maxMCPListBudget {
+			addNote(fmt.Sprintf("resource %q omitted %d of %d content items to stay within the %d-byte budget",
+				displayURI, len(contents)-idx, len(contents), maxMCPResultBytes))
+			break
+		}
+		if len(rendered) == 0 && usedBytes+notesBytes+minTruncBytes > maxMCPListBudget && len(item.URI) > 1024 {
+			item.URI = truncateUTF8Bytes(item.URI, 1024)
+			minTruncItem.URI = item.URI
+			addNote(fmt.Sprintf("resource %q truncated an oversized item URI to stay within the %d-byte budget",
+				displayURI, maxMCPResultBytes))
+		}
+
+		worstNext := len(escaped)
+		metaItem := item
+		metaItem.Truncated = true
+		metaItem.NextOffset = &worstNext
+		metaBytes := jsonEncodedLen(metaItem)
+
+		worstNote := fmt.Sprintf("resource %q text could not fit any bytes at offset %d within the current budget; retry with a larger limit or read remaining items separately",
+			uri, start)
+		noteReserve := degradedNoteDelta(notes, worstNote)
+		if len(rendered) > 0 && usedBytes+notesBytes+noteReserve+sepBytes+minTruncBytes > maxMCPListBudget {
+			addNote(fmt.Sprintf("resource %q omitted %d of %d content items to stay within the %d-byte budget",
+				displayURI, len(contents)-idx, len(contents), maxMCPResultBytes))
+			break
+		}
+
+		wireMaxEncoded := maxMCPListBudget - usedBytes - notesBytes - noteReserve - sepBytes - metaBytes - len(`,"text":`)
+		if wireMaxEncoded < 0 {
+			wireMaxEncoded = 0
+		}
+		maxEncodedBytes := wireMaxEncoded
+		if hasLimit {
+			limitMaxEncoded := 0
+			if remainingTextBudget > 0 {
+				limitMaxEncoded = remainingTextBudget + 2
+			}
+			if limitMaxEncoded < maxEncodedBytes {
+				maxEncodedBytes = limitMaxEncoded
+			}
+		}
+
+		chunk := fitJSONTextChunk(rem, maxEncodedBytes)
+		if hasLimit && len(chunk) > remainingTextBudget {
+			chunk = truncateUTF8Bytes(chunk, remainingTextBudget)
+		}
+		item.Text = chunk
+		if hasLimit {
+			remainingTextBudget -= len(chunk)
+			if remainingTextBudget < 0 {
+				remainingTextBudget = 0
+			}
+		}
+		if len(chunk) < len(rem) {
+			item.Truncated = true
+			if len(chunk) == 0 {
+				addNote(fmt.Sprintf("resource %q text could not fit any bytes at offset %d within the current budget; retry with a larger limit or read remaining items separately",
+					uri, start))
 			} else {
-				rem := escaped[start:]
-				maxTextBytes := remaining
-				if limit > 0 && limit < maxTextBytes {
-					maxTextBytes = limit
-				}
-				chunk := fitJSONTextChunk(rem, maxTextBytes+2)
-				if limit > 0 && len(chunk) > limit {
-					chunk = truncateUTF8Bytes(chunk, limit)
-				}
-				item.Text = chunk
-				if enc, err := json.Marshal(chunk); err == nil {
-					remaining -= len(enc)
-					if remaining < 0 {
-						remaining = 0
-					}
-				}
-				if len(chunk) < len(rem) {
-					item.Truncated = true
-					if len(chunk) == 0 {
-						notes = append(notes, fmt.Sprintf("resource %q text could not fit any bytes at offset %d within the current budget; retry with a larger limit or read remaining items separately",
-							uri, start))
-					} else {
-						next := start + len(chunk)
-						item.NextOffset = &next
-						notes = append(notes, fmt.Sprintf("resource %q text was truncated at %d bytes; pass offset=%d to continue",
-							uri, len(chunk), next))
-					}
-				}
+				next := start + len(chunk)
+				item.NextOffset = &next
+				addNote(fmt.Sprintf("resource %q text was truncated at %d bytes; pass offset=%d to continue",
+					uri, len(chunk), next))
 			}
 		}
 		rendered = append(rendered, item)
+		usedBytes += sepBytes + jsonEncodedLen(item)
 	}
 
 	payload := map[string]any{

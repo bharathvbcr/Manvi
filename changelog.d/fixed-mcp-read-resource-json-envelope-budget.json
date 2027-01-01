@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Measured serialized JSON envelope and per-item metadata bytes in `mcp_read_resource` instead of subtracting a fixed heuristic overhead from the caller `limit`, fixing mid-range chunk clamping and keeping multi-item long-URI responses within the MCP wire cap."
+}

@@ -343,6 +343,9 @@ func TestMCPBrokerReadResourceBoundedTextOffsetAndBlobSummary(t *testing.T) {
 			t.Fatalf("chunk %d contents len = %d, want 1", chunks, len(resp.Contents))
 		}
 		c := resp.Contents[0]
+		if len(c.Text) != 256 {
+			t.Fatalf("chunk %d text len = %d, want 256", chunks, len(c.Text))
+		}
 		rebuilt.WriteString(c.Text)
 		if !c.Truncated {
 			break
@@ -352,8 +355,8 @@ func TestMCPBrokerReadResourceBoundedTextOffsetAndBlobSummary(t *testing.T) {
 		}
 		offset = *c.NextOffset
 	}
-	if chunks < 4 {
-		t.Fatalf("expected at least 4 chunks for 1024-byte text at limit=256, got %d", chunks)
+	if chunks != 4 {
+		t.Fatalf("expected exactly 4 chunks for 1024-byte text at limit=256, got %d", chunks)
 	}
 	if rebuilt.String() != longText {
 		t.Fatalf("rebuilt text mismatch: len=%d want=%d", rebuilt.Len(), len(longText))
@@ -394,6 +397,121 @@ func TestMCPBrokerReadResourceBoundedTextOffsetAndBlobSummary(t *testing.T) {
 	if blobResp.Contents[0].Summary != "[blob: 4096 bytes]" || blobResp.Contents[0].BlobBytes != 4096 {
 		t.Fatalf("unexpected blob summary: %+v", blobResp.Contents[0])
 	}
+}
+
+func TestMCPBrokerReadResourceMeasuredEnvelopeAndWireCap(t *testing.T) {
+	// 1. Mid-range limits (256..500) must not be clamped by heuristic overhead subtraction.
+	for _, limit := range []int{256, 300, 500} {
+		t.Run(fmt.Sprintf("mid_range_limit_%d", limit), func(t *testing.T) {
+			text := strings.Repeat("a", limit*2)
+			contents := []mcp.ResourceContent{{
+				URI:      "file:///repo/mid-range-check.txt",
+				MIMEType: "text/plain",
+				Text:     text,
+			}}
+			res := brokerMCPResourceRead("srv", "file:///repo/mid-range-check.txt", contents, 0, limit)
+			if res.IsError {
+				t.Fatalf("unexpected error: %s", res.Text)
+			}
+			if len(res.Text) > maxMCPResultBytes {
+				t.Fatalf("response len %d exceeded maxMCPResultBytes %d", len(res.Text), maxMCPResultBytes)
+			}
+			var resp struct {
+				Contents []struct {
+					Text       string `json:"text"`
+					NextOffset *int   `json:"next_offset"`
+					Truncated  bool   `json:"truncated"`
+				} `json:"contents"`
+			}
+			if err := json.Unmarshal([]byte(firstLine(res.Text)), &resp); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			if len(resp.Contents) != 1 {
+				t.Fatalf("contents len = %d, want 1", len(resp.Contents))
+			}
+			if len(resp.Contents[0].Text) != limit {
+				t.Fatalf("chunk len = %d, want %d", len(resp.Contents[0].Text), limit)
+			}
+			if !resp.Contents[0].Truncated || resp.Contents[0].NextOffset == nil || *resp.Contents[0].NextOffset != limit {
+				t.Fatalf("unexpected pagination state: %+v", resp.Contents[0])
+			}
+		})
+	}
+
+	// 2. Shared caller limit across multiple items allocates remaining caller text budget accurately.
+	t.Run("shared_caller_limit_across_items", func(t *testing.T) {
+		contents := []mcp.ResourceContent{
+			{URI: "file:///repo/a.txt", MIMEType: "text/plain", Text: strings.Repeat("a", 100)},
+			{URI: "file:///repo/b.txt", MIMEType: "text/plain", Text: strings.Repeat("b", 300)},
+		}
+		res := brokerMCPResourceRead("srv", "file:///repo/bundle", contents, 0, 256)
+		if res.IsError {
+			t.Fatalf("unexpected error: %s", res.Text)
+		}
+		var resp struct {
+			Contents []struct {
+				Text       string `json:"text"`
+				NextOffset *int   `json:"next_offset"`
+				Truncated  bool   `json:"truncated"`
+			} `json:"contents"`
+		}
+		if err := json.Unmarshal([]byte(firstLine(res.Text)), &resp); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if len(resp.Contents) != 2 {
+			t.Fatalf("contents len = %d, want 2", len(resp.Contents))
+		}
+		if len(resp.Contents[0].Text) != 100 || resp.Contents[0].Truncated {
+			t.Fatalf("first item = len %d truncated=%v, want len 100 truncated=false", len(resp.Contents[0].Text), resp.Contents[0].Truncated)
+		}
+		if len(resp.Contents[1].Text) != 156 || !resp.Contents[1].Truncated || resp.Contents[1].NextOffset == nil || *resp.Contents[1].NextOffset != 156 {
+			t.Fatalf("second item = len %d truncated=%v next=%v, want len 156 truncated=true next=156", len(resp.Contents[1].Text), resp.Contents[1].Truncated, resp.Contents[1].NextOffset)
+		}
+	})
+
+	// 3. Multi-item composite responses with long per-item URIs and mixed text/blob entries stay <= maxMCPResultBytes.
+	t.Run("multi_item_long_uris_and_blobs_stay_within_wire_cap", func(t *testing.T) {
+		longPath := strings.Repeat("segment/", 1024) // 8192 bytes per URI
+		blobEncoded := base64.StdEncoding.EncodeToString([]byte(strings.Repeat("B", 2048)))
+		contents := make([]mcp.ResourceContent, 0, 40)
+		for i := 0; i < 40; i++ {
+			itemURI := fmt.Sprintf("file:///%sitem-%02d", longPath, i)
+			if i%2 == 0 {
+				contents = append(contents, mcp.ResourceContent{
+					URI:      itemURI,
+					MIMEType: "text/plain",
+					Text:     strings.Repeat("x", 1024),
+				})
+			} else {
+				contents = append(contents, mcp.ResourceContent{
+					URI:      itemURI,
+					MIMEType: "application/octet-stream",
+					Blob:     blobEncoded,
+				})
+			}
+		}
+
+		res := brokerMCPResourceRead("srv", "file:///repo/composite", contents, 0, 0)
+		if res.IsError {
+			t.Fatalf("unexpected error: %s", res.Text)
+		}
+		if len(res.Text) > maxMCPResultBytes {
+			t.Fatalf("multi-item response len %d exceeded maxMCPResultBytes %d", len(res.Text), maxMCPResultBytes)
+		}
+		var resp struct {
+			Contents []map[string]any `json:"contents"`
+			Degraded []string         `json:"degraded"`
+		}
+		if err := json.Unmarshal([]byte(res.Text), &resp); err != nil {
+			t.Fatalf("decode composite response: %v", err)
+		}
+		if len(resp.Contents) == 0 || len(resp.Contents) >= len(contents) {
+			t.Fatalf("expected partial contents within wire cap, got %d of %d", len(resp.Contents), len(contents))
+		}
+		if len(resp.Degraded) == 0 {
+			t.Fatal("expected degraded notes when composite items exceed wire cap")
+		}
+	})
 }
 
 func TestFitJSONTextChunkUTF8Boundaries(t *testing.T) {
