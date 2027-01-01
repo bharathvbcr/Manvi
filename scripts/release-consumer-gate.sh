@@ -15,11 +15,17 @@
 #   GH_REPO                   Source Manvi repository (e.g. bharathvbcr/Manvi)
 #
 # Optional environment (for release candidate binary mode):
-#   MANVI_BINARY_URL          HTTPS URL to candidate manvi Linux amd64 binary
-#   MANVI_BINARY_SHA256       64-char hex SHA-256 of candidate binary
-#   MANVI_RUN_ID              Manvi workflow run ID carrying the candidate artifact
-#   MANVI_RUN_ATTEMPT         Manvi workflow run attempt (default: 1)
-#   MANVI_ARTIFACT_NAME       Artifact name carrying the candidate binary
+#   MANVI_BINARY_URL            HTTPS URL to candidate manvi Linux amd64 binary (legacy alias for MANVI_LINUX_BINARY_URL)
+#   MANVI_BINARY_SHA256         64-char hex SHA-256 of candidate Linux binary (legacy alias for MANVI_LINUX_BINARY_SHA256)
+#   MANVI_RUN_ID                Manvi workflow run ID carrying the candidate artifacts
+#   MANVI_RUN_ATTEMPT           Manvi workflow run attempt (default: 1)
+#   MANVI_ARTIFACT_NAME         Artifact name carrying the candidate Linux binary (legacy alias for MANVI_LINUX_ARTIFACT_NAME)
+#   MANVI_LINUX_BINARY_URL      HTTPS URL to candidate manvi Linux amd64 binary
+#   MANVI_LINUX_BINARY_SHA256   64-char hex SHA-256 of candidate Linux binary
+#   MANVI_LINUX_ARTIFACT_NAME   Artifact name carrying the candidate Linux binary
+#   MANVI_MACOS_BINARY_URL      HTTPS URL to candidate manvi macOS arm64 binary
+#   MANVI_MACOS_BINARY_SHA256   64-char hex SHA-256 of candidate macOS binary
+#   MANVI_MACOS_ARTIFACT_NAME   Artifact name carrying the candidate macOS binary
 #
 # Optional configuration / test seams:
 #   WAYLODE_REPO                    default: bharathvbcr/GitPulse
@@ -56,24 +62,44 @@ run_id="${MANVI_RUN_ID:-}"
 run_attempt="${MANVI_RUN_ATTEMPT:-1}"
 artifact_name="${MANVI_ARTIFACT_NAME:-}"
 
-if [[ -n "$binary_sha256" && ! "$binary_sha256" =~ ^[0-9a-f]{64}$ ]]; then
-  echo "consumer-gate: MANVI_BINARY_SHA256 must be a 64-char hex digest" >&2
-  exit 1
-fi
-if [[ -n "$binary_url" && ! "$binary_url" =~ ^https:// ]]; then
-  echo "consumer-gate: MANVI_BINARY_URL must start with https://" >&2
-  exit 1
-fi
-if [[ -n "$artifact_name" && -z "$binary_sha256" ]]; then
-  echo "consumer-gate: MANVI_BINARY_SHA256 is required when MANVI_ARTIFACT_NAME is set" >&2
-  exit 1
-fi
-if [[ -n "$binary_url" && -z "$binary_sha256" ]]; then
-  echo "consumer-gate: MANVI_BINARY_SHA256 is required when MANVI_BINARY_URL is set" >&2
-  exit 1
-fi
+linux_binary_url="${MANVI_LINUX_BINARY_URL:-$binary_url}"
+linux_binary_sha256="$(printf '%s' "${MANVI_LINUX_BINARY_SHA256:-$binary_sha256}" | tr '[:upper:]' '[:lower:]')"
+linux_artifact_name="${MANVI_LINUX_ARTIFACT_NAME:-$artifact_name}"
+
+macos_binary_url="${MANVI_MACOS_BINARY_URL:-}"
+macos_binary_sha256="$(printf '%s' "${MANVI_MACOS_BINARY_SHA256:-}" | tr '[:upper:]' '[:lower:]')"
+macos_artifact_name="${MANVI_MACOS_ARTIFACT_NAME:-}"
+
+validate_candidate_inputs() {
+  local prefix="$1" url="$2" sha="$3" art="$4"
+  if [[ -n "$sha" && ! "$sha" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "consumer-gate: ${prefix}_BINARY_SHA256 must be a 64-char hex digest" >&2
+    exit 1
+  fi
+  if [[ -n "$url" && ! "$url" =~ ^https:// ]]; then
+    echo "consumer-gate: ${prefix}_BINARY_URL must start with https://" >&2
+    exit 1
+  fi
+  if [[ -n "$art" && -z "$sha" ]]; then
+    echo "consumer-gate: ${prefix}_BINARY_SHA256 is required when ${prefix}_ARTIFACT_NAME is set" >&2
+    exit 1
+  fi
+  if [[ -n "$url" && -z "$sha" ]]; then
+    echo "consumer-gate: ${prefix}_BINARY_SHA256 is required when ${prefix}_BINARY_URL is set" >&2
+    exit 1
+  fi
+}
+
+validate_candidate_inputs "MANVI" "$binary_url" "$binary_sha256" "$artifact_name"
+validate_candidate_inputs "MANVI_LINUX" "$linux_binary_url" "$linux_binary_sha256" "$linux_artifact_name"
+validate_candidate_inputs "MANVI_MACOS" "$macos_binary_url" "$macos_binary_sha256" "$macos_artifact_name"
+
 if [[ -n "$run_id" && ! "$run_id" =~ ^[0-9]+$ ]]; then
   echo "consumer-gate: MANVI_RUN_ID must be numeric" >&2
+  exit 1
+fi
+if [[ ( -n "$linux_artifact_name" || -n "$macos_artifact_name" ) && -z "$run_id" ]]; then
+  echo "consumer-gate: MANVI_RUN_ID is required when an artifact name is set" >&2
   exit 1
 fi
 
@@ -104,29 +130,65 @@ command -v gh >/dev/null || { echo "consumer-gate: gh CLI is required" >&2; exit
 command -v jq >/dev/null || { echo "consumer-gate: jq is required" >&2; exit 1; }
 
 dispatch_workflow() {
-  local label="$1" repo="$2" workflow="$3" ref="$4" corr="$5"
+  local label="$1" repo="$2" workflow="$3" ref="$4" corr="$5" include_per_os="${6:-0}"
   local payload
-  payload="$(jq -n \
-    --arg ref "$ref" \
-    --arg manvi_sha "$RELEASE_COMMIT" \
-    --arg manvi_binary_url "$binary_url" \
-    --arg manvi_binary_sha256 "$binary_sha256" \
-    --arg manvi_repo "$GH_REPO" \
-    --arg manvi_run_id "$run_id" \
-    --arg manvi_artifact_name "$artifact_name" \
-    --arg correlation_id "$corr" \
-    '{
-      ref: $ref,
-      inputs: {
-        manvi_sha: $manvi_sha,
-        manvi_binary_url: $manvi_binary_url,
-        manvi_binary_sha256: $manvi_binary_sha256,
-        manvi_repo: $manvi_repo,
-        manvi_run_id: $manvi_run_id,
-        manvi_artifact_name: $manvi_artifact_name,
-        correlation_id: $correlation_id
-      }
-    }')"
+  if [[ "$include_per_os" == "1" ]]; then
+    payload="$(jq -n \
+      --arg ref "$ref" \
+      --arg manvi_sha "$RELEASE_COMMIT" \
+      --arg manvi_binary_url "$linux_binary_url" \
+      --arg manvi_binary_sha256 "$linux_binary_sha256" \
+      --arg manvi_repo "$GH_REPO" \
+      --arg manvi_run_id "$run_id" \
+      --arg manvi_artifact_name "$linux_artifact_name" \
+      --arg manvi_linux_binary_url "$linux_binary_url" \
+      --arg manvi_linux_binary_sha256 "$linux_binary_sha256" \
+      --arg manvi_linux_artifact_name "$linux_artifact_name" \
+      --arg manvi_macos_binary_url "$macos_binary_url" \
+      --arg manvi_macos_binary_sha256 "$macos_binary_sha256" \
+      --arg manvi_macos_artifact_name "$macos_artifact_name" \
+      --arg correlation_id "$corr" \
+      '{
+        ref: $ref,
+        inputs: {
+          manvi_sha: $manvi_sha,
+          manvi_binary_url: $manvi_binary_url,
+          manvi_binary_sha256: $manvi_binary_sha256,
+          manvi_repo: $manvi_repo,
+          manvi_run_id: $manvi_run_id,
+          manvi_artifact_name: $manvi_artifact_name,
+          manvi_linux_binary_url: $manvi_linux_binary_url,
+          manvi_linux_binary_sha256: $manvi_linux_binary_sha256,
+          manvi_linux_artifact_name: $manvi_linux_artifact_name,
+          manvi_macos_binary_url: $manvi_macos_binary_url,
+          manvi_macos_binary_sha256: $manvi_macos_binary_sha256,
+          manvi_macos_artifact_name: $manvi_macos_artifact_name,
+          correlation_id: $correlation_id
+        }
+      }')"
+  else
+    payload="$(jq -n \
+      --arg ref "$ref" \
+      --arg manvi_sha "$RELEASE_COMMIT" \
+      --arg manvi_binary_url "$linux_binary_url" \
+      --arg manvi_binary_sha256 "$linux_binary_sha256" \
+      --arg manvi_repo "$GH_REPO" \
+      --arg manvi_run_id "$run_id" \
+      --arg manvi_artifact_name "$linux_artifact_name" \
+      --arg correlation_id "$corr" \
+      '{
+        ref: $ref,
+        inputs: {
+          manvi_sha: $manvi_sha,
+          manvi_binary_url: $manvi_binary_url,
+          manvi_binary_sha256: $manvi_binary_sha256,
+          manvi_repo: $manvi_repo,
+          manvi_run_id: $manvi_run_id,
+          manvi_artifact_name: $manvi_artifact_name,
+          correlation_id: $correlation_id
+        }
+      }')"
+  fi
 
   echo "consumer-gate: dispatching $label ($repo/$workflow @ $ref, correlation=$corr)"
   if ! printf '%s\n' "$payload" | GH_TOKEN="$CONSUMER_DISPATCH_TOKEN" gh api \
@@ -173,8 +235,8 @@ write_summary() {
 }
 
 # Dispatch both downstream compatibility workflows before polling.
-dispatch_workflow "Waylode" "$waylode_repo" "$waylode_workflow" "$waylode_ref" "$waylode_corr"
-dispatch_workflow "Vani" "$vani_repo" "$vani_workflow" "$vani_ref" "$vani_corr"
+dispatch_workflow "Waylode" "$waylode_repo" "$waylode_workflow" "$waylode_ref" "$waylode_corr" "1"
+dispatch_workflow "Vani" "$vani_repo" "$vani_workflow" "$vani_ref" "$vani_corr" "0"
 
 start_ts="$(date +%s)"
 deadline_ts=$((start_ts + timeout_sec))

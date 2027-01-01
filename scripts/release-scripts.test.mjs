@@ -444,7 +444,9 @@ function fakeConsumerGh() {
   const bin = path.join(dir, "bin");
   mkdirSync(bin);
   const log = path.join(dir, "gh.log");
+  const payloads = path.join(dir, "payloads.jsonl");
   writeFileSync(log, "");
+  writeFileSync(payloads, "");
   const gh = path.join(bin, "gh");
   writeFileSync(
     gh,
@@ -452,7 +454,8 @@ function fakeConsumerGh() {
 set -euo pipefail
 echo "$*" >> "$GH_LOG"
 if [[ " $* " == *" --method POST "* ]]; then
-  cat >/dev/null
+  body="$(cat)"
+  printf '%s\\t%s\\n' "$*" "$(printf '%s' "$body" | tr -d '\\n')" >> "$GH_PAYLOADS"
   if [[ "\${GH_FAIL_DISPATCH:-0}" == "1" ]]; then
     echo "HTTP 403: Resource not accessible by integration" >&2
     exit 1
@@ -476,11 +479,11 @@ printf '%s\n' "\$empty"
 `,
   );
   chmodSync(gh, 0o755);
-  return { dir, bin, log };
+  return { dir, bin, log, payloads };
 }
 
 function runConsumerGate(extra = {}) {
-  const { dir, bin, log } = fakeConsumerGh();
+  const { dir, bin, log, payloads } = fakeConsumerGh();
   const out = path.join(dir, "github_output");
   const summary = path.join(dir, "github_summary");
   writeFileSync(out, "");
@@ -512,6 +515,7 @@ function runConsumerGate(extra = {}) {
     ...process.env,
     PATH: `${bin}:${process.env.PATH}`,
     GH_LOG: log,
+    GH_PAYLOADS: payloads,
     GH_WAYLODE_RUNS: defaultWaylode,
     GH_VANI_RUNS: defaultVani,
     CONSUMER_DISPATCH_TOKEN: "ghp_super_secret_token_never_logged",
@@ -536,6 +540,13 @@ function runConsumerGate(extra = {}) {
     output: readFileSync(out, "utf8"),
     summary: readFileSync(summary, "utf8"),
     calls: readFileSync(log, "utf8").split("\n").filter(Boolean),
+    payloads: readFileSync(payloads, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => {
+        const [args, json] = line.split("\t");
+        return { args, body: JSON.parse(json) };
+      }),
   };
 }
 
@@ -632,6 +643,42 @@ describe("release-consumer-gate.sh", () => {
     assert.equal(missingSha.result.status, 1);
     assert.match(missingSha.result.stderr, /MANVI_BINARY_SHA256 is required/);
     assert.deepEqual(missingSha.calls, []);
+  });
+
+  it("dispatches per-OS Linux and macOS candidate inputs to Waylode without leaking them to Vani", () => {
+    const macSha = "d".repeat(64);
+    const { result, payloads } = runConsumerGate({
+      MANVI_MACOS_ARTIFACT_NAME: "manvi-v0.1.0-darwin-arm64",
+      MANVI_MACOS_BINARY_SHA256: macSha.toUpperCase(),
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const waylode = payloads.find((p) => p.args.includes("bharathvbcr/GitPulse"));
+    const vani = payloads.find((p) => p.args.includes("bharathvbcr/Vani"));
+    assert.ok(waylode, "expected Waylode dispatch payload");
+    assert.ok(vani, "expected Vani dispatch payload");
+    assert.equal(waylode.body.inputs.manvi_linux_artifact_name, "manvi-v0.1.0-linux-amd64");
+    assert.equal(waylode.body.inputs.manvi_linux_binary_sha256, "b".repeat(64));
+    assert.equal(waylode.body.inputs.manvi_macos_artifact_name, "manvi-v0.1.0-darwin-arm64");
+    assert.equal(waylode.body.inputs.manvi_macos_binary_sha256, macSha);
+    assert.equal(vani.body.inputs.manvi_macos_artifact_name, undefined);
+  });
+
+  it("fails closed when macOS candidate SHA-256 is missing or malformed", () => {
+    const missingMacSha = runConsumerGate({
+      MANVI_MACOS_ARTIFACT_NAME: "manvi-v0.1.0-darwin-arm64",
+      MANVI_MACOS_BINARY_SHA256: "",
+    });
+    assert.equal(missingMacSha.result.status, 1);
+    assert.match(missingMacSha.result.stderr, /MANVI_MACOS_BINARY_SHA256 is required/);
+    assert.deepEqual(missingMacSha.calls, []);
+
+    const badMacUrl = runConsumerGate({
+      MANVI_MACOS_BINARY_URL: "http://insecure.example/manvi",
+      MANVI_MACOS_BINARY_SHA256: "e".repeat(64),
+    });
+    assert.equal(badMacUrl.result.status, 1);
+    assert.match(badMacUrl.result.stderr, /MANVI_MACOS_BINARY_URL must start with https:\/\//);
+    assert.deepEqual(badMacUrl.calls, []);
   });
 });
 
