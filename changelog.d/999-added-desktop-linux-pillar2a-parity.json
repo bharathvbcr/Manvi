@@ -1,0 +1,5 @@
+{
+  "kind": "added",
+  "consumers": ["jarvis", "cli"],
+  "summary": "Brought `desktop-linux` to Pillar 2a parity with `desktop-macos`: unified `CaptureSource` (`settle_attach` and `observe_bracketed`), added a counter-only `InputStamp::LinuxX11` XSync/XInput2 admission guard across `probe`/`observe`/`act`, added explicit session detection that refuses Wayland and reports which desktop portals are present, and extended the XTest keyboard fallback to bounded 4-level keymaps with AT-SPI `EditableText` first."
+}

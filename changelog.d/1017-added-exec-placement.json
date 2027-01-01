@@ -1,0 +1,9 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "The result of `devcouncil_exec_command` says where the command ran (Mac, Forge or split), why, and as which Forge job, in its text and as `exec_placement` in the session log. A split command's output is divided by phase, and a failure or timeout names the phase and host.",
+  "pr": 1017
+}

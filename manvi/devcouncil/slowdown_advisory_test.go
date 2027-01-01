@@ -13,7 +13,6 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
-	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -122,7 +121,7 @@ func TestExecCommandReportsClampingAndForgeFallbackInTextAndDegraded(t *testing.
 	t.Run("forge exit 78 fallback and local clamping both surface sanitized single-line advisories", func(t *testing.T) {
 		fakeBin := filepath.Join(t.TempDir(), "forge-route-fb")
 		script := "#!/bin/sh\necho 'forge-route: local (forge tier is severe token=dummy-secret-val)' >&2\necho 'second raw subprocess log line' >&2\nexit 78\n"
-		if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+		if err := writeForegroundForgeRoute(fakeBin, []byte(script)); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("MANVI_FORGE_OFFLOAD", "1")

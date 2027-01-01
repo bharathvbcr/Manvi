@@ -5,6 +5,7 @@ package treefile
 import (
 	"encoding/binary"
 	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -253,5 +254,15 @@ func TestAJunctionInTheTreeIsNeverADirectory(t *testing.T) {
 		t.Errorf("os.Root followed the junction out of the tree")
 	} else {
 		t.Logf("os.Root.Open(j\\entry): %v", err)
+	}
+}
+
+// The directory in a failed lookup is a name in the tree, whose spelling is the
+// repository's, so it is quoted as every such name is: slash-separated, with %q.
+func TestDirectoryFactsQuotesTheDirectoryAsANameInTheTree(t *testing.T) {
+	anchor, _ := tree(t)
+	_, err := directoryFacts(rootOf(t, anchor), "missing\\a\u202eb")
+	if err == nil || !strings.Contains(err.Error(), `"missing/a\u202eb"`) || errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("directoryFacts = %v; want the directory quoted as a name in the tree, and not an absence", err)
 	}
 }

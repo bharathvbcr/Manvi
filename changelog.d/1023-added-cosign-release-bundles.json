@@ -1,0 +1,6 @@
+{
+  "kind": "added",
+  "consumers": ["waylode", "jarvis", "vani", "cli"],
+  "summary": "Releases carry keyless Cosign bundles for `SHA256SUMS` and `PROVENANCE.json` (`SHA256SUMS.bundle`, `PROVENANCE.json.bundle`). docs/RELEASING.md has the `cosign verify-blob` commands.",
+  "pr": 1023
+}

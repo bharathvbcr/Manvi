@@ -1,0 +1,13 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "waylode",
+    "cli",
+    "serve"
+  ],
+  "summary": "Pull request reviews can carry a `suggested_patch` on an inline comment and a per-file `walkthrough`, auto-fix can address several findings in one patch, and `work.review.learnings.append` adds a dismissed-finding rule to `.devcouncil/review_learnings.yaml` without rewriting what a person wrote there.",
+  "migration_steps": [
+    "No action is needed to keep working: the new result fields are optional. Regenerate types from `contracts/serve.ops.schema.json` to show them or to call the new op."
+  ],
+  "pr": 944
+}

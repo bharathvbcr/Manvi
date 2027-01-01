@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "`MANVI_EXP_CLAIM_VERIFY=1` checks claims again in ordinary, core-only, dynamic and plan-mode turns and in the sub-agents they start. The registry built for each turn had lost the verifier, so the experiment reported nothing and said nothing."
+}

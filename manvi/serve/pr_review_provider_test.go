@@ -520,3 +520,40 @@ func TestPRReviewRefusesAProviderThatWasNotBuilt(t *testing.T) {
 		t.Fatalf("handleReviewPR = %+v, want an internal error naming the missing provider", rpcErr)
 	}
 }
+
+// TestPRReviewKeepsTheProvidersPrices: a provider the host priced itself stays
+// priced so once the review meters it inside its own envelope.
+func TestPRReviewKeepsTheProvidersPrices(t *testing.T) {
+	reply, _ := json.Marshal(`{"summary":"ok","findings":[]}`)
+	srv, _ := newAnthropicReviewServer(t, string(reply))
+	adapter := anthropic.New(srv.URL, func() (credentials.Secret, error) {
+		return credentials.NewSecret("sk-ant-test-key", "test"), nil
+	})
+	outer, err := budget.Open(t.Context(), filepath.Join(t.TempDir(), "outer.json"), 50_000_000_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const rate = 7
+	prices := budget.PricePolicyFunc(func(string) (budget.Prices, bool) {
+		return budget.Prices{Rates: budget.Rates{Input: rate, Output: rate, CacheWrite: rate, CacheWrite1h: rate, CacheRead: rate}}, true
+	})
+	mod := &PRReviewModule{Deps: PRReviewDeps{
+		NewProvider: func(context.Context) (llm.Provider, string, error) {
+			return &budget.Provider{Inner: adapter, Authorizer: outer, PricePolicy: prices}, "claude-sonnet-5-5", nil
+		},
+		AllowBuiltinRedaction: true,
+	}, noGateRigor: true}
+	out, rpcErr := mod.handleReviewPR(t.Context(), prReviewTestParams(t, 5_000_000_000))
+	if rpcErr != nil {
+		t.Fatalf("handleReviewPR: %+v", rpcErr)
+	}
+	res, ok := out.(PRReviewResult)
+	if !ok {
+		t.Fatalf("result is %T", out)
+	}
+	b := res.Budget
+	tokens := int64(b.InputTokens + b.OutputTokens + b.CacheReadTokens + b.CacheWriteTokens)
+	if tokens == 0 || b.SettledNanoUSD != rate*tokens {
+		t.Fatalf("%d tokens settled at %d nano-USD, want %d each", tokens, b.SettledNanoUSD, rate)
+	}
+}

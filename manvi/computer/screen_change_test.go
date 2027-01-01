@@ -26,7 +26,7 @@ func recoveryOptions(t *testing.T, d *brokerDesktop, mutate func(*RunOptions)) R
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts := RunOptions{Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window}}
+	opts := RunOptions{Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Surface: o.Surface}}
 	if mutate != nil {
 		mutate(&opts)
 	}
@@ -268,7 +268,7 @@ func TestFinishedStateAfterAJournalFailureCarriesNoReuseFields(t *testing.T) {
 	d := &brokerDesktop{testDesktop: &testDesktop{observation: o}}
 	var mu sync.Mutex
 	failing := false
-	opts := RunOptions{Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window},
+	opts := RunOptions{Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Surface: o.Surface},
 		Inputs: map[string]workflow.Value{"member_id": {Type: "string", Text: "M-1001"}},
 		OnRecord: func(r Record) error {
 			mu.Lock()

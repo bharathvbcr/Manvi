@@ -120,6 +120,11 @@ type Request struct {
 	// changes what is billed, never what the model reads. Excluded from neutral
 	// JSON.
 	OneShot bool `json:"-"`
+	// PromptCacheKey is an optional deterministic routing key that lets
+	// providers affiliate consecutive turns of a session with the same KV-cache
+	// partition. Excluded from neutral JSON so session logs remain
+	// provider-neutral and replayable across providers.
+	PromptCacheKey string `json:"-"`
 	// ResponseFormat optionally constrains the model's output format (such as
 	// JSON Schema structured outputs). Adapters that do not support it ignore
 	// it; callers must still parse and validate the returned text.

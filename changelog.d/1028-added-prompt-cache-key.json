@@ -1,0 +1,6 @@
+{
+  "kind": "added",
+  "consumers": ["jarvis", "vani"],
+  "summary": "Hosts can set `llm.Request.PromptCacheKey`. The Gemini adapter sends it, with the cache prefix length, only when `EnableCacheHints` is set or the model declares a cache point; both are off by default.",
+  "pr": 1028
+}

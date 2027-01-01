@@ -4,6 +4,7 @@ import (
 	"context"
 	"sort"
 	"time"
+	"unicode/utf8"
 )
 
 // What a server that outlives its host needs to know about its managed jobs.
@@ -217,6 +218,71 @@ func (j *managedJob) describe() ServeJob {
 		job.Continue = &status
 	}
 	return job
+}
+
+// maxServePromptPayloadBytes bounds each live interactive prompt payload in
+// serve.state so runtime snapshots remain compact.
+const maxServePromptPayloadBytes = 512
+
+func boundServePromptPayload(s string, limit int) (string, bool) {
+	if limit <= 0 || len(s) <= limit {
+		return s, false
+	}
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut], true
+}
+
+// LivePrompts snapshots all pending live interactive callbacks (approvals and
+// questions) held by running managed jobs. It acquires r.mu via liveJobs() and
+// then each job.mu in turn, never holding both locks at once or blocking on
+// provider or store I/O.
+func (r *ManagedRunner) LivePrompts() []ServePendingPrompt {
+	live := r.liveJobs()
+	if len(live) == 0 {
+		return nil
+	}
+	var out []ServePendingPrompt
+	for _, j := range live {
+		j.mu.Lock()
+		for _, cb := range j.callbacks {
+			if cb == nil || cb.delivered || cb.refused {
+				continue
+			}
+			payload, truncated := boundServePromptPayload(cb.request.Payload, maxServePromptPayloadBytes)
+			prompt := ServePendingPrompt{
+				Source:            "live",
+				RunID:             j.id,
+				SessionID:         j.session,
+				DecisionID:        cb.captured.ID,
+				ProtocolRequestID: cb.request.ID,
+				ThreadID:          cb.request.ThreadID,
+				TurnID:            cb.request.TurnID,
+				Kind:              cb.request.Kind,
+				Payload:           payload,
+				PayloadTruncated:  truncated,
+				Digest:            cb.request.Digest,
+				QuestionCount:     len(cb.request.Questions),
+			}
+			if !cb.request.ExpiresAt.IsZero() {
+				prompt.ExpiresAt = cb.request.ExpiresAt.Unix()
+			}
+			out = append(out, prompt)
+		}
+		j.mu.Unlock()
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Slice(out, func(a, b int) bool {
+		if out[a].RunID != out[b].RunID {
+			return out[a].RunID < out[b].RunID
+		}
+		return out[a].ProtocolRequestID < out[b].ProtocolRequestID
+	})
+	return out
 }
 
 // StopAll cancels every managed job that has not ended, the way work.runs.managed.stop

@@ -14,6 +14,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
+	"github.com/bharathvbcr/Manvi/manvi/internal/proctree"
 )
 
 // gitWaitDelay bounds how long a cancelled or finished git is waited for once
@@ -71,16 +72,15 @@ func runGit(ctx context.Context, dir string, limit int, args ...string) (out []b
 	if err != nil {
 		return nil, false, err
 	}
-	if err := cmd.Start(); err != nil {
+	tree, err := proctree.Start(cmd)
+	if err != nil {
 		return nil, false, err
 	}
+	defer tree.Close()
 	out, readErr := io.ReadAll(io.LimitReader(pipe, int64(limit)+1))
 	if len(out) > limit {
 		out, truncated = out[:limit], true
-		proc.KillGroup(cmd.Process.Pid)
-		// Where there are no process groups (Windows) KillGroup does nothing;
-		// git itself still has to go, or it blocks writing to a full pipe.
-		_ = cmd.Process.Kill()
+		tree.Kill() // or git blocks writing to a full pipe
 	}
 	waitErr := cmd.Wait()
 	// ErrWaitDelay means git exited 0 and something it started still held
@@ -90,7 +90,7 @@ func runGit(ctx context.Context, dir string, limit int, args ...string) (out []b
 		waitErr = nil
 		// Whatever is left holding the pipe is still in git's group, which
 		// keeps the id from being reused while it lives.
-		proc.KillGroup(cmd.Process.Pid)
+		tree.Kill()
 	}
 	switch {
 	case ctx.Err() != nil:

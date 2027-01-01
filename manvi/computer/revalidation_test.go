@@ -34,8 +34,8 @@ func (d *revalidationDesktop) Observe(ctx context.Context, s Session) (Observati
 func (d *revalidationDesktop) Focus(_ context.Context, s Session) (Session, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.observation.Window.Foreground = true
-	d.observation.Window.Bounds.X++
+	d.observation.Surface.Foreground = true
+	d.observation.Surface.Bounds.X++
 	if d.changeOnFocus {
 		changed := "new private value"
 		d.observation.Nodes[len(d.observation.Nodes)-1].Value = &changed
@@ -149,8 +149,8 @@ type driftingApprovalDesktop struct {
 func (d *driftingApprovalDesktop) Focus(ctx context.Context, s Session) (Session, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.observation.Window.Foreground = true
-	d.observation.Window.Bounds.X++
+	d.observation.Surface.Foreground = true
+	d.observation.Surface.Bounds.X++
 	if d.changeOnFocus {
 		d.driftCount++
 		changed := fmt.Sprintf("drifted-%d", d.driftCount)

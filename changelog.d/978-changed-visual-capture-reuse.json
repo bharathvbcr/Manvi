@@ -1,0 +1,9 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "A desktop step that looks for a picture reuses the capture the step before it left, when a coarse comparison of the last two frames shows no change where it searches, instead of always taking a new one.",
+  "pr": 978
+}

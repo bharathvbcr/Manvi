@@ -1,0 +1,9 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "serve",
+    "waylode",
+    "cli"
+  ],
+  "summary": "Scrub PR review attestation inputs (`PRGate`, `LappiFirstPass`, `Degraded`, `Verdict`, `UnanchoredFindings`, and `PRReviewAttestation`) fail-closed before computing digests and signing with Ed25519, and preserve `lappi_first_pass_sha256` during structured egress redaction so valid PR review attestations continue to verify when secrets are redacted."
+}

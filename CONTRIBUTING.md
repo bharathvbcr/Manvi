@@ -86,6 +86,30 @@ parallel jobs, so use `--leg` to reproduce one failing job locally. It
 combines with one mode flag, and refuses a mode its leg does not run:
 `--race` belongs to `go-test` and `--fuzz` to `checks`.
 
+### Pre-commit hooks (optional)
+
+[`.pre-commit-config.yaml`](.pre-commit-config.yaml) wires file-scoped local
+hooks (`repo: local`) for Go (`gofmt`, `golangci-lint`), Rust (`cargo fmt` in
+`crates/` and `native/`), Python (`ruff`), documentation/contract checks
+(`node scripts/gen-docs.mjs --check`, `npm run check:parity-matrix`,
+`npm run check:benchmark-docs`, `npm run check:contracts`), and repository
+hygiene (merge conflict markers, JSON/YAML syntax, trailing whitespace). All
+language hooks invoke the pinned toolchains from `scripts/tool-versions.env`,
+fail closed on non-zero exit codes, and exclude `bench/tasks/` and
+`bench/results/` fixtures.
+
+```bash
+# Install local git hooks once per clone
+pre-commit install
+
+# Run every hook across tracked files
+pre-commit run --all-files
+```
+
+`pre-commit` is optional for running `./verify.sh` — contributors without
+`pre-commit` installed can still run the full gate directly. See
+[`AGENTS.md`](AGENTS.md) for the complete local command reference.
+
 ### Reading the verdict
 
 The last line is one of two, and the difference matters more than the colour:
@@ -195,7 +219,8 @@ cached lease is a lease that has already expired somewhere else.
 
 **MANVI links no Rust DevCouncil component crate.** It imports DevCouncil's
 pure-Go `backend/go_orchestrator` module (and macOS/Linux release binaries link
-the Gusset umbrella archive for `manvi gusset-check`), while every Rust
+the Gusset umbrella archive for the `manvi serve` host policy gates and
+`manvi gusset-check`), while every Rust
 DevCouncil component is resolved as a binary
 (`MANVI_<NAME>_BINARY` → `PATH` → a local build) and spoken to in JSON over
 stdio. That rule is what keeps the harness a single static binary on Linux that
@@ -288,8 +313,10 @@ The body is where the reasoning goes, and this repository would rather have too
 much of it than too little — the comments in `verify.sh` and the
 [hardening ledger](docs/HARDENING_LEDGER.md) are what a commit body grows into.
 
-**Add a [changelog](CHANGELOG.md) entry** under **Unreleased**, in the same
-commit as the change. Entries written afterwards are reconstructions.
+**Add a changelog fragment** in [`changelog.d/`](changelog.d/README.md), in the
+same commit as the change, and run `node scripts/render-changelog.mjs`, which
+writes [`CHANGELOG.md`](CHANGELOG.md) from the fragments. Entries written
+afterwards are reconstructions.
 
 **A defect worth remembering goes in the
 [hardening ledger](docs/HARDENING_LEDGER.md)**, with its root cause and the
@@ -365,17 +392,44 @@ known to compile for Windows before it reaches CI. Whether the whole suite
 passes on a Windows runner is established by that job's results, not by this
 paragraph.
 
-The nightly `--race` and `--fuzz` jobs keep a `verify.log` and run the same log
-guards as the main jobs (`scripts/check-verify-log.sh`), so a gate that degraded
-to NOT COVERED there fails the run. Each runs only the leg its mode belongs to
-(`go-test` for `--race`, `checks` for `--fuzz`) and not the whole gate again.
+The nightly deep verification runs in its own workflow,
+[`.github/workflows/nightly-verify.yml`](.github/workflows/nightly-verify.yml),
+on a daily schedule (`schedule`) and on demand through **Run workflow**
+(`workflow_dispatch`), keeping nightly signals separate from PR and push runs of
+`verify.yml`:
+
+- **Sharded race detection (`race`)**: partitions every Go package in `manvi/`
+  into balanced, disjoint, exhaustive shards (`scripts/go-race-shard.sh`),
+  running `devcouncil` in two halves (`-run "^Test[A-G]"` and `-skip
+  "^Test[A-G]"`) under DevCouncil's cgo environment and streaming `go test
+  -json` through `scripts/go-test-report.mjs` into `$GITHUB_STEP_SUMMARY`.
+  A shard fails when a test it skipped is not listed in
+  `scripts/verify-expected-gaps.json`, or when it ran no test.
+  `scripts/verify-lib.test.mjs` enforces that every package in `manvi/` belongs
+  to exactly one shard and that the workflow matrix matches
+  `scripts/go-race-shard.sh --list-shards`. To run a single shard locally:
+
+  ```bash
+  scripts/go-race-shard.sh --list-shards
+  scripts/go-race-shard.sh --list-packages devcouncil
+  scripts/go-race-shard.sh devcouncil
+  ```
+
+- **Adaptive fuzzing (`fuzz`)**: runs `./verify.sh --leg checks --fuzz` with
+  `fetch-depth: 0` (so `hosttelemetry` commit ancestry resolves in
+  `scripts/check-release.mjs`), keeps `verify.log`, and runs
+  `scripts/check-verify-log.sh` so a gate that degraded to `NOT COVERED` or a
+  fuzz target below its calibrated floor in `scripts/verify-expected-gaps.json`
+  fails the run.
+- **Downstream compatibility (`consumer-compat`)**: dispatches and awaits
+  Waylode and Vani compatibility workflows via
+  `scripts/release-consumer-gate.sh` using `secrets.CONSUMER_DISPATCH_TOKEN`.
+
 Tool and toolchain versions are pinned in `scripts/tool-versions.env`.
 
-`--race` and `--fuzz` run nightly, and on demand through **Run workflow**.
-
-Every run uploads its full `verify.log` as an artifact and puts the
-gates-that-did-not-run list in the job summary, so the honest half of the
-verdict is visible without opening the log.
+Every run uploads its full `verify.log` (or `go test -json` event stream) as an
+artifact and puts the verdict or per-package timing report in the job summary,
+so the honest half of the verdict is visible without opening the log.
 
 ---
 

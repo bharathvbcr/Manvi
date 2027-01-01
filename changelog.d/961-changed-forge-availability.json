@@ -1,0 +1,8 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "serve"
+  ],
+  "summary": "`manvi serve` counts Forge as able to take heavy work only when it has a heavy slot, is not paused or draining, and its published wait for heavy work is within `MANVI_FORGE_MAX_WAIT_ETA`; caches without that wait keep the queue cap of 6, which also counts jobs waiting for a build lease.",
+  "pr": 961
+}

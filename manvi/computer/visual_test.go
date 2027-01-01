@@ -19,7 +19,9 @@ import (
 
 func paintedObservation(t *testing.T, o Observation) Observation {
 	t.Helper()
-	o.Window.Scale = 1
+	o = ownedObservation(o)
+	scale := 1.0
+	o.Surface.Scale = &scale
 	pixels, err := base64.StdEncoding.DecodeString(o.Screenshot.Base64)
 	if err != nil {
 		t.Fatal(err)
@@ -101,6 +103,7 @@ func TestVisualFingerprintIncludesPixelsOutsideTheAnchor(t *testing.T) {
 }
 func changePixel(t *testing.T, o Observation) Observation {
 	t.Helper()
+	o = ownedObservation(o)
 	b, err := base64.StdEncoding.DecodeString(o.Screenshot.Base64)
 	if err != nil {
 		t.Fatal(err)
@@ -150,7 +153,7 @@ func (d *visualDesktop) Approve(_ context.Context, _ Session, _ Action) (string,
 func TestVisualRunPublishesMatchAndReapprovesChangedPixels(t *testing.T) {
 	opts, base := runFixture(t, true)
 	base.observation = paintedObservation(t, base.observation)
-	opts.Session.Window = base.observation.Window
+	opts.Session.Surface = base.observation.Surface
 	a, err := CreateVisualAnchor(base.observation, PrivacyPolicy{PID: 1, WindowID: 2}, PixelRect{X: 60, Y: 40, Width: 8, Height: 8}, PixelRect{X: 60, Y: 40, Width: 8, Height: 8}, PixelPoint{X: 4, Y: 4})
 	if err != nil {
 		t.Fatal(err)
@@ -223,7 +226,7 @@ func TestVisualResponseRejectsSemanticMasqueradeAndInvalidFrameBinding(t *testin
 func TestImportedVisualAnchorCannotProbeProtectedPixels(t *testing.T) {
 	opts, base := runFixture(t, true)
 	base.observation = paintedObservation(t, base.observation)
-	opts.Session.Window = base.observation.Window
+	opts.Session.Surface = base.observation.Surface
 	a, err := CreateVisualAnchor(base.observation, PrivacyPolicy{PID: 1, WindowID: 2}, PixelRect{X: 60, Y: 40, Width: 8, Height: 8}, PixelRect{X: 60, Y: 40, Width: 8, Height: 8}, PixelPoint{})
 	if err != nil {
 		t.Fatal(err)
@@ -302,7 +305,7 @@ func TestResolveLadderValidatesVisualPrivacyOnEveryRung(t *testing.T) {
 	policy := PrivacyPolicy{PID: 1, WindowID: 2, SensitiveTargets: []Selector{{Name: "Member ID"}}}
 
 	d := &visualDesktop{testDesktop: &testDesktop{observation: raw}}
-	session := Session{ID: "session", RunID: "run", Epoch: 1, Window: raw.Window}
+	session := Session{ID: "session", RunID: "run", Epoch: 1, Surface: raw.Surface}
 
 	// Simulate an uncompiled mixed selector reaching resolveLadder directly:
 	// rung 0 is a missing semantic selector, rung 1 is a visual anchor overlapping protected pixels.
@@ -323,5 +326,67 @@ func TestResolveLadderValidatesVisualPrivacyOnEveryRung(t *testing.T) {
 	d.mu.Unlock()
 	if resolutions != 0 {
 		t.Fatalf("native visual resolver was called %d times despite protected pixel overlap", resolutions)
+	}
+}
+
+// A learned visual fallback is reviewed and bound like a compiled anchor.
+func TestALearnedVisualFallbackIsReviewedAndDispatched(t *testing.T) {
+	for _, changes := range []bool{false, true} {
+		opts, base := runFixture(t, true)
+		base.observation = paintedObservation(t, base.observation)
+		base.observation.Nodes = base.observation.Nodes[1:]
+		opts.Session.Surface = base.observation.Surface
+		crop := PixelRect{X: 60, Y: 40, Width: 8, Height: 8}
+		a, err := CreateVisualAnchor(base.observation, PrivacyPolicy{PID: 1, WindowID: 2}, crop, crop, PixelPoint{X: 4, Y: 4})
+		if err != nil {
+			t.Fatal(err)
+		}
+		spec := opts.Program.Capability()
+		spec.Steps[0].Kind = "click"
+		raw, err := json.Marshal(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if opts.Program, err = workflow.Compile(raw); err != nil {
+			t.Fatal(err)
+		}
+		opts.Hints = &RuntimeHints{FallbackSelectors: map[string][]workflow.Selector{"search": {{Visual: &a}}}}
+		d := &visualDesktop{testDesktop: base}
+		if changes {
+			mutation := changePixel(t, base.observation)
+			d.mutate = &mutation
+		}
+		opts.Desktop = d
+		revoked := make(chan struct{}, 1)
+		opts.OnRecord = func(r Record) error {
+			if r.Event != nil && r.Event.Kind == "approval_changed" {
+				revoked <- struct{}{}
+			}
+			return nil
+		}
+		run, err := StartRun(safetyContext(t), opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := awaitPhase(t, run, workflow.AwaitingApproval)
+		if s.Observation.Visual == nil || s.Observation.LadderRung == nil || *s.Observation.LadderRung != 1 {
+			t.Fatalf("the review does not name the fallback: %+v", s.Observation)
+		}
+		approve(t, run, opts.Program)
+		if changes {
+			<-revoked
+			s = awaitPhase(t, run, workflow.AwaitingApproval)
+			if err := run.Send(context.Background(), Control{Kind: "cancel", Epoch: s.Epoch}); err != nil {
+				t.Fatal(err)
+			}
+			finish(t, run)
+			if d.grants != 0 || d.acts != 0 {
+				t.Fatal("changed pixels were granted or dispatched")
+			}
+			continue
+		}
+		if res := finish(t, run); res.State.Phase != workflow.Completed || d.acts != 1 {
+			t.Fatalf("acts=%d %+v", d.acts, res.State)
+		}
 	}
 }

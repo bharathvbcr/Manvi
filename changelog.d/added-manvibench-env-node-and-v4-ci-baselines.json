@@ -1,0 +1,7 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`manvibench` adds an optional `--env-node` flag (`--provider local` only) to stamp a stable runner-class label into `protocol.env_node` while preserving `os.Hostname()` in `protocol.env_client_node`, alongside a harness-neutral `bench/ci/solvable-tasks-v2/` slice (4 tasks x 5 repeats) and append-only schema v4 baselines under `bench/baselines/ci-live/v4/` for `.github/workflows/bench-nightly.yml`."
+}

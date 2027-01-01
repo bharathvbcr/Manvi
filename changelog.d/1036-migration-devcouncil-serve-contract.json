@@ -1,0 +1,8 @@
+{
+  "kind": "migration",
+  "consumers": ["cli", "serve"],
+  "summary": "The DevCouncil pin moves to `fa5d6b728a7d`, which is `14a8fe710f90` with the current serve contract. Nothing else in DevCouncil changes. Its `devmap doctor --json` reports the same contract digest as `manvi serve` again.",
+  "migration_steps": [
+    "Reinstall `devmap` from the pinned commit."
+  ]
+}

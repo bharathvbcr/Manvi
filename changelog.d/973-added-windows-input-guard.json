@@ -1,0 +1,9 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "On Windows the desktop broker stops when a person used the keyboard or mouse since the last observation, refuses a window that another one covers or whose capture is blank, and waits for a window to settle before it captures.",
+  "pr": 973
+}

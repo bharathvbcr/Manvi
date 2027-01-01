@@ -1,0 +1,5 @@
+{
+  "kind": "fixed",
+  "consumers": ["cli", "serve", "jarvis"],
+  "summary": "Windows: a workflow script step may name a Windows directory such as `C:\\work` as its `root`; only paths beginning with `/` were accepted, so no script step could run there. A script or shell command that reaches its time limit now takes the processes it started with it, as on macOS and Linux, instead of ending only the first one; the same holds for the git that `serve` runs and for benchmark agents. What a workflow script leaves behind ends when the script does, on every platform. A pull request's Rust tests get the variables that rustc needs to find the Windows linker."
+}

@@ -245,8 +245,8 @@ func (s *stream) Next() (llm.Chunk, error) {
 				// and Response answers "called before the stream was exhausted"
 				// — which blames the caller for a server that went silent, and
 				// sends an operator looking for a bug in the harness.
-				s.failure = err
-				return llm.Chunk{}, err
+				s.failure = transport.StreamReadError(s.name, err)
+				return llm.Chunk{}, s.failure
 			}
 			s.done = true
 			if fl := s.filter.flush(); fl.text != "" || fl.reasoning != "" {

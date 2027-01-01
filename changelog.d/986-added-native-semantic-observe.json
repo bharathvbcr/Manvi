@@ -1,0 +1,9 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Read-only workflow steps with accessibility locators now observe with one tree walk and no screenshot, so they no longer wait for the 150 ms settle and an image. Steps that change something, use a visual anchor, retry, or are under human control still capture the window in full.",
+  "pr": 986
+}

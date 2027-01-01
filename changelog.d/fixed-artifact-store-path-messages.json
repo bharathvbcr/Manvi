@@ -1,0 +1,5 @@
+{
+  "kind": "fixed",
+  "consumers": ["cli", "serve"],
+  "summary": "`manvi doctor` and the artifact store quote every path they stop at, so a directory name holding a line break or an invisible character cannot change how the message reads. On Windows a refused path is shown with single backslashes. A link that was found is always reported as refused, never also as one that could not be checked."
+}

@@ -26,6 +26,11 @@ type Adapter struct {
 	// asks for reasoning. The request's Effort selects it; this is the fallback
 	// for a model that reasons but was given no explicit level.
 	DefaultThinkingLevel string
+	// EnableCacheHints opts into emitting explicit prompt_cache_key and
+	// cache_control fields on Interactions wire requests. Defaults to false so
+	// unverified wire fields are never sent to live endpoints unless explicitly
+	// enabled or declared by model capability (CachePointMinTokens > 0).
+	EnableCacheHints bool
 }
 
 // New builds an adapter.
@@ -83,6 +88,8 @@ type wireRequest struct {
 	SystemInstruction string       `json:"system_instruction,omitempty"`
 	Tools             []wireTool   `json:"tools,omitempty"`
 	GenerationConfig  *wireGenConf `json:"generation_config,omitempty"`
+	PromptCacheKey    string       `json:"prompt_cache_key,omitempty"`
+	CacheControl      *wireCache   `json:"cache_control,omitempty"`
 	// Store is always sent explicitly rather than left to the API's default.
 	// See StoreInteractions for why it says what it says, and note what is
 	// absent here: there is no previous_interaction_id field, so no request
@@ -90,6 +97,11 @@ type wireRequest struct {
 	// what keeps the session log the complete record of what the model saw.
 	Store  bool `json:"store"`
 	Stream bool `json:"stream"`
+}
+
+type wireCache struct {
+	Type         string `json:"type"`
+	PrefixBlocks int    `json:"prefix_blocks,omitempty"`
 }
 
 type wireGenConf struct {
@@ -192,6 +204,17 @@ func (a *Adapter) buildRequest(req llm.Request) (*wireRequest, error) {
 	if level != "" || req.MaxTokens > 0 {
 		out.GenerationConfig = &wireGenConf{ThinkingLevel: level, MaxOutputTokens: req.MaxTokens}
 	}
+	if !req.OneShot && a.cacheHintsEnabled(req.Model) {
+		if req.PromptCacheKey != "" {
+			out.PromptCacheKey = req.PromptCacheKey
+		}
+		if req.CachePrefixBlocks > 0 {
+			out.CacheControl = &wireCache{
+				Type:         "ephemeral",
+				PrefixBlocks: req.CachePrefixBlocks,
+			}
+		}
+	}
 	for _, tool := range req.Tools {
 		out.Tools = append(out.Tools, wireTool{
 			Type: TypeFunction, Name: tool.Name,
@@ -217,6 +240,14 @@ func (a *Adapter) buildRequest(req llm.Request) (*wireRequest, error) {
 		return nil, errors.New("gemini: every message was dropped; there is nothing to send")
 	}
 	return out, nil
+}
+
+func (a *Adapter) cacheHintsEnabled(model string) bool {
+	if a.EnableCacheHints {
+		return true
+	}
+	cap, ok := Capability(model)
+	return ok && cap.CachePointMinTokens > 0
 }
 
 // historyShape is what one pass over the conversation has to know before any of
@@ -758,7 +789,8 @@ func (s *stream) Next() (llm.Chunk, error) {
 				// A stream that died mid-flight settles as that failure, so
 				// Response reports the server's silence instead of blaming
 				// the caller for exhausting nothing.
-				s.failure = err
+				s.failure = transport.StreamReadError(Name, err)
+				return llm.Chunk{}, s.failure
 			}
 			return llm.Chunk{}, err
 		}
@@ -871,18 +903,10 @@ func (s *stream) apply(kind string, ev wireEvent) (llm.Chunk, bool, error) {
 	if ev.Error != nil {
 		// status first, code as the fallback, and the parenthesis omitted
 		// entirely when neither is set — the same order errorInFrame uses, so
-		// the preflight scan and the decoder describe one failure identically.
-		// An empty "()" is not a reason; it is a reader that looked in the
-		// wrong field and printed the hole.
-		reason := ev.Error.Status
-		if reason == "" {
-			reason = ev.Error.Code
-		}
-		if reason == "" {
-			return llm.Chunk{}, false, fmt.Errorf("gemini: stream error: %s", ev.Error.Message)
-		}
-		return llm.Chunk{}, false, fmt.Errorf("gemini: stream error: %s (%s)",
-			ev.Error.Message, reason)
+		// the preflight scan and the decoder describe and classify one failure
+		// identically. An empty "()" is not a reason; it is a reader that looked
+		// in the wrong field and printed the hole.
+		return llm.Chunk{}, false, streamErrorFailure(ev.Error.Message, ev.Error.Status, ev.Error.Code)
 	}
 
 	switch kind {

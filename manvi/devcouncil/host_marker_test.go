@@ -32,6 +32,10 @@ func TestAnAgentToolCallCannotClaimAHostCommand(t *testing.T) {
 // Only the serve plane reads the marker, and only its command check. Everything
 // that judges an agent's command (manvi check, the MCP tools, managed runs, the
 // hooks) goes through gate.Gate, which has no way to pass one.
+//
+// computer/script_runner.go declares the field for a host that implements its
+// policy gate, and does nothing else with it: a workflow step comes from an
+// artifact, so the runner may neither fill the marker in nor read it.
 func TestOnlyTheServeCommandCheckReadsTheHostMarker(t *testing.T) {
 	found := map[string]bool{}
 	err := filepath.WalkDir("..", func(path string, entry fs.DirEntry, err error) error {
@@ -52,7 +56,26 @@ func TestOnlyTheServeCommandCheckReadsTheHostMarker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(found) != 1 || !found["../serve/policy.go"] {
-		t.Errorf("the host marker is read in %v, want only ../serve/policy.go", found)
+	const declares = "../computer/script_runner.go"
+	if len(found) != 2 || !found["../serve/policy.go"] || !found[declares] {
+		t.Errorf("the host marker is named in %v, want only ../serve/policy.go and the declaration in %s", found, declares)
+	}
+	runner, err := os.ReadFile(declares)
+	if err != nil {
+		t.Fatal(err)
+	}
+	declared := 0
+	for _, line := range strings.Split(string(runner), "\n") {
+		code := strings.Join(strings.Fields(line), " ")
+		switch {
+		case strings.HasPrefix(code, "//"):
+		case code == "HostArgv []string":
+			declared++
+		case strings.Contains(code, "HostArgv") || strings.Contains(code, "host_argv") || strings.Contains(code, "EvaluateHost"):
+			t.Errorf("%s uses the host marker: %s", declares, code)
+		}
+	}
+	if declared != 1 {
+		t.Errorf("%s declares the host marker %d times, want once", declares, declared)
 	}
 }

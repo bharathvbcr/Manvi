@@ -12,7 +12,7 @@ import (
 
 // installPytestStandIn puts a pytest on PATH that needs nothing installed, so
 // this test runs everywhere. It exits as pytest does: 4 when the test file is
-// not there, 1 when the test fails. It is not under /tmp, which the sandbox hides.
+// not there, 1 when the test fails, and 0 with a count when it passes. It is not under /tmp, which the sandbox hides.
 func installPytestStandIn(t *testing.T) {
 	t.Helper()
 	bin, err := os.MkdirTemp("/var/tmp", "manvi-pytest-*") //nolint:usetesting // see above
@@ -24,6 +24,7 @@ func installPytestStandIn(t *testing.T) {
 for file; do :; done
 [ -f "$file" ] || exit 4
 grep -q "return 42" calc.py || exit 1
+echo "1 passed in 0.01s"
 `
 	if err := os.WriteFile(filepath.Join(bin, "pytest"), []byte(script), 0o700); err != nil { //nolint:gosec // G306: a program has to be executable
 		t.Fatal(err)

@@ -558,3 +558,191 @@ func mustJSONString(t *testing.T, s string) string {
 	}
 	return string(b)
 }
+
+type fakeNeighborsErrDevmap struct {
+	fakeFullPRDevmap
+	neighborsErr error
+}
+
+func (f *fakeNeighborsErrDevmap) Extended(ctx context.Context, q devmapext.Query) (mapclient.AdvancedResult, error) {
+	if q.Kind == devmapext.QueryNeighbors && f.neighborsErr != nil {
+		return mapclient.AdvancedResult{}, f.neighborsErr
+	}
+	return f.fakeFullPRDevmap.Extended(ctx, q)
+}
+
+func TestPRReviewDevMapCalleeConfidenceAndCompletenessPropagation(t *testing.T) {
+	root, base, head, _ := cloneRepo(t)
+	snap := &mapclient.Status{DBPath: "/tmp/wt/.devmap/devmap.sqlite", GenerationID: 7}
+	cleanBlast := blastFixture{
+		root:     root,
+		since:    base,
+		head:     head,
+		complete: true,
+		seeds:    []blastSym{{"a.go", "Clamp", 0}},
+	}.json(t)
+
+	t.Run("low_confidence_callees_emit_coverage_gap", func(t *testing.T) {
+		dm := &fakeFullPRDevmap{
+			blastSeq:   []string{cleanBlast},
+			indexBySeq: []*mapclient.Status{snap},
+		}
+		dm.callees = []mapclient.Edge{
+			{SourceFile: "a.go", SourceSymbol: "a.go::Clamp", TargetFile: "math.go", TargetSymbol: "math.go::Min", Kind: "Calls", Confidence: 0.95},
+			{SourceFile: "a.go", SourceSymbol: "a.go::Clamp", TargetFile: "dyn.go", TargetSymbol: "dyn.go::Dispatch", Kind: "Calls", Confidence: 0.42},
+		}
+		mod := &PRReviewModule{Deps: PRReviewDeps{Devmap: func(context.Context, string) DevmapClient { return dm }}}
+		view := mod.devmapImpactRunner(root, head, false)(context.Background(), base)
+		if view.report.DirectCallees == nil || *view.report.DirectCallees != (PRImpactCount{Shown: 2, Total: 2}) {
+			t.Fatalf("DirectCallees = %+v, want {2 2}", view.report.DirectCallees)
+		}
+		gapsJoined := strings.Join(view.report.CoverageGaps, "\n")
+		if !strings.Contains(gapsJoined, "1 direct callee(s) resolved below 0.70 confidence") {
+			t.Fatalf("expected low-confidence callee coverage gap, got %v", view.report.CoverageGaps)
+		}
+	})
+
+	t.Run("clean_high_confidence_and_zero_callees_stay_complete", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			callees []mapclient.Edge
+		}{
+			{
+				name: "high_confidence",
+				callees: []mapclient.Edge{
+					{SourceFile: "a.go", SourceSymbol: "a.go::Clamp", TargetFile: "math.go", TargetSymbol: "math.go::Min", Kind: "Calls", Confidence: 0.95},
+				},
+			},
+			{
+				name:    "zero_callees",
+				callees: nil,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dm := &fakeFullPRDevmap{
+					blastSeq:   []string{cleanBlast},
+					indexBySeq: []*mapclient.Status{snap},
+				}
+				dm.callees = tc.callees
+				mod := &PRReviewModule{Deps: PRReviewDeps{Devmap: func(context.Context, string) DevmapClient { return dm }}}
+				view := mod.devmapImpactRunner(root, head, false)(context.Background(), base)
+				if !view.report.Complete {
+					t.Fatalf("expected Complete=true for %s, got false (gaps=%v, env=%+v)", tc.name, view.report.CoverageGaps, view.report.CompletenessEnvelope)
+				}
+				if view.report.CompletenessEnvelope == nil || !view.report.CompletenessEnvelope.Complete {
+					t.Fatalf("expected CompletenessEnvelope.Complete=true for %s, got %+v", tc.name, view.report.CompletenessEnvelope)
+				}
+				if len(view.report.CoverageGaps) != 0 {
+					t.Fatalf("expected no CoverageGaps for %s, got %v", tc.name, view.report.CoverageGaps)
+				}
+			})
+		}
+	})
+
+	t.Run("truncated_callees_hidden_marks_envelope_incomplete", func(t *testing.T) {
+		dm := &fakeFullPRDevmap{
+			blastSeq:   []string{cleanBlast},
+			indexBySeq: []*mapclient.Status{snap},
+			fakeBlastDevmap: fakeBlastDevmap{
+				byKind: map[mapclient.QueryKind]string{
+					devmapext.QueryNeighbors: `{"neighbors":[{"callers":{"items":[],"hidden":0},"callees":{"items":[{"source_file":"a.go","source_symbol":"a.go::Clamp","target_file":"math.go","target_symbol":"math.go::Min","edge_kind":"Calls","confidence":0.95}],"hidden":2}}]}`,
+				},
+			},
+		}
+		mod := &PRReviewModule{Deps: PRReviewDeps{Devmap: func(context.Context, string) DevmapClient { return dm }}}
+		view := mod.devmapImpactRunner(root, head, false)(context.Background(), base)
+		if view.report.Complete {
+			t.Fatalf("expected Complete=false when callees.hidden > 0")
+		}
+		if view.report.CompletenessEnvelope == nil || view.report.CompletenessEnvelope.Complete || !view.report.CompletenessEnvelope.Truncated {
+			t.Fatalf("expected truncated incomplete CompletenessEnvelope, got %+v", view.report.CompletenessEnvelope)
+		}
+		if !strings.Contains(strings.Join(view.report.CoverageGaps, "\n"), "2 callee edge(s)") {
+			t.Fatalf("expected hidden callee count in CoverageGaps, got %v", view.report.CoverageGaps)
+		}
+	})
+
+	t.Run("degraded_neighbors_marks_envelope_incomplete_and_sanitizes_secrets", func(t *testing.T) {
+		dm := &fakeFullPRDevmap{
+			blastSeq:   []string{cleanBlast},
+			indexBySeq: []*mapclient.Status{snap},
+			fakeBlastDevmap: fakeBlastDevmap{
+				byKind: map[mapclient.QueryKind]string{
+					devmapext.QueryNeighbors: `{"neighbors":[{"callers":{"items":[]},"callees":{"items":[]}}],"degraded":["edge_budget_exceeded","skipped config/.env"]}`,
+				},
+			},
+		}
+		mod := &PRReviewModule{Deps: PRReviewDeps{Devmap: func(context.Context, string) DevmapClient { return dm }}}
+		view := mod.devmapImpactRunner(root, head, false)(context.Background(), base)
+		if view.report.Complete {
+			t.Fatalf("expected Complete=false when neighbors reports degraded entries")
+		}
+		if view.report.CompletenessEnvelope == nil || view.report.CompletenessEnvelope.Complete {
+			t.Fatalf("expected incomplete CompletenessEnvelope, got %+v", view.report.CompletenessEnvelope)
+		}
+		joinedReasons := strings.Join(view.report.CompletenessEnvelope.DegradedReasons, "\n")
+		if !strings.Contains(joinedReasons, "edge_budget_exceeded") {
+			t.Fatalf("expected edge_budget_exceeded in DegradedReasons, got %v", view.report.CompletenessEnvelope.DegradedReasons)
+		}
+		if strings.Contains(joinedReasons, ".env") {
+			t.Fatalf("secret path leaked into DegradedReasons: %v", view.report.CompletenessEnvelope.DegradedReasons)
+		}
+	})
+
+	t.Run("snapshot_mismatch_neighbors_marks_envelope_incomplete_and_stale", func(t *testing.T) {
+		dm := &fakeFullPRDevmap{
+			blastSeq:   []string{cleanBlast},
+			indexBySeq: []*mapclient.Status{snap},
+		}
+		dm.edgeIndex = &mapclient.Status{DBPath: snap.DBPath, GenerationID: 999}
+		mod := &PRReviewModule{Deps: PRReviewDeps{Devmap: func(context.Context, string) DevmapClient { return dm }}}
+		view := mod.devmapImpactRunner(root, head, false)(context.Background(), base)
+		if view.report.Complete {
+			t.Fatalf("expected Complete=false on neighbors snapshot mismatch")
+		}
+		if view.report.CompletenessEnvelope == nil || view.report.CompletenessEnvelope.Complete || !view.report.CompletenessEnvelope.Stale {
+			t.Fatalf("expected stale incomplete CompletenessEnvelope on snapshot mismatch, got %+v", view.report.CompletenessEnvelope)
+		}
+	})
+
+	t.Run("neighbors_query_error_marks_envelope_incomplete", func(t *testing.T) {
+		dm := &fakeNeighborsErrDevmap{
+			fakeFullPRDevmap: fakeFullPRDevmap{
+				blastSeq:   []string{cleanBlast},
+				indexBySeq: []*mapclient.Status{snap},
+			},
+			neighborsErr: errors.New("neighbors timeout"),
+		}
+		mod := &PRReviewModule{Deps: PRReviewDeps{Devmap: func(context.Context, string) DevmapClient { return dm }}}
+		view := mod.devmapImpactRunner(root, head, false)(context.Background(), base)
+		if view.report.Complete {
+			t.Fatalf("expected Complete=false on neighbors query error")
+		}
+		if view.report.CompletenessEnvelope == nil || view.report.CompletenessEnvelope.Complete {
+			t.Fatalf("expected incomplete CompletenessEnvelope on neighbors query error, got %+v", view.report.CompletenessEnvelope)
+		}
+	})
+
+	t.Run("secret_path_callee_marks_envelope_incomplete_without_leaking_path", func(t *testing.T) {
+		dm := &fakeFullPRDevmap{
+			blastSeq:   []string{cleanBlast},
+			indexBySeq: []*mapclient.Status{snap},
+		}
+		dm.callees = []mapclient.Edge{
+			{SourceFile: "a.go", SourceSymbol: "a.go::Clamp", TargetFile: ".env", TargetSymbol: ".env::API_KEY", Kind: "Reads", Confidence: 0.99},
+		}
+		mod := &PRReviewModule{Deps: PRReviewDeps{Devmap: func(context.Context, string) DevmapClient { return dm }}}
+		view := mod.devmapImpactRunner(root, head, false)(context.Background(), base)
+		if view.report.Complete {
+			t.Fatalf("expected Complete=false when secret-path callee is withheld")
+		}
+		if view.report.CompletenessEnvelope == nil || view.report.CompletenessEnvelope.Complete {
+			t.Fatalf("expected incomplete CompletenessEnvelope when secret-path callee is withheld, got %+v", view.report.CompletenessEnvelope)
+		}
+		for _, r := range view.report.CompletenessEnvelope.DegradedReasons {
+			if strings.Contains(r, ".env") || strings.Contains(r, "API_KEY") {
+				t.Fatalf("secret path leaked into DegradedReasons: %q", r)
+			}
+		}
+	})
+}

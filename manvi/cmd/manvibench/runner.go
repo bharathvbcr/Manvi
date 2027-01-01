@@ -34,6 +34,7 @@ type RunnerConfig struct {
 	BenchRoot          string
 	TasksDir           string
 	ManifestPath       string
+	Tier               string
 	ResultsDir         string
 	WorkDir            string
 	Provider           string
@@ -81,6 +82,10 @@ type RunnerConfig struct {
 	// AllowUnversionedServer opts out of fail-closed server version attestation
 	// and stamps "local_server_version": "unversioned" (--allow-unversioned-server).
 	AllowUnversionedServer bool
+	// EnvNode records an operator-supplied serving node or runner-class label
+	// into protocol.env_node while keeping os.Hostname() in env_client_node
+	// (--env-node, --provider local only).
+	EnvNode string
 	// ForwardProviderCredentials (--forward-provider-credentials, default off)
 	// gives the first-party manvi-cli harness the selected provider's API key
 	// and the run's MANVI_* settings. aider and pi never receive them.
@@ -88,14 +93,29 @@ type RunnerConfig struct {
 	// AllowNetworkClone lets --manifest repo tasks clone repo.url
 	// (--allow-network-clone). Off, a run with such a task is refused.
 	AllowNetworkClone bool
-	// Transcripts opts in to writing each episode's scrubbed raw NDJSON
-	// transcript under <outdir>/transcripts/ (--transcripts).
-	Transcripts bool
+	// DisableTranscripts turns off the scrubbed raw NDJSON transcript each
+	// episode writes (--transcripts=false).
+	DisableTranscripts bool
+	// SkipPreflight opts out of the pre-sweep confound gate.
+	SkipPreflight bool
+	// RequireNumCtx requires an explicit --num-ctx declaration during preflight.
+	RequireNumCtx bool
+	// PilotTasks, when > 0, runs a pilot calibration subset of N tasks on the
+	// first repeat before executing the rest of the sweep.
+	PilotTasks       int
+	PilotMinPassRate float64
+	PilotMaxCapShare float64
+	PilotAbort       bool
 	// DevMapMode, DevMapBin and DevMapSHA256 select the DevMap lift arm
 	// (--devmap-mode, --devmap-bin, --devmap-sha256).
 	DevMapMode   string
 	DevMapBin    string
 	DevMapSHA256 string
+	// TaskRouterLiteModel and TaskRouterHeavyModel override Study 003 TierLite
+	// and TierHeavy models for non-Anthropic providers (--task-router-lite-model,
+	// --task-router-heavy-model).
+	TaskRouterLiteModel  string
+	TaskRouterHeavyModel string
 	// EndOfTurnCheck, DCVerifyGate, DCVerifyBin and PostTurnMaxBounces arm
 	// the in-process agent's end-of-turn verification sensor
 	// (--end-of-turn-check, --dcverify-gate, --dcverify-bin,
@@ -329,8 +349,11 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		tasks   []Task
 		extProv ExternalSuiteProvenance
 	)
+	if strings.TrimSpace(cfg.Tier) != "" && strings.TrimSpace(cfg.ManifestPath) == "" {
+		return RunResult{}, errors.New("--tier selects tasks from a tiered --manifest; without one it would be ignored")
+	}
 	if strings.TrimSpace(cfg.ManifestPath) != "" {
-		tasks, extProv, err = LoadManifest(cfg.ManifestPath, cfg.Tasks)
+		tasks, extProv, err = LoadManifestTier(cfg.ManifestPath, cfg.Tasks, cfg.Tier)
 	} else {
 		tasks, err = LoadTasks(cfg.TasksDir, cfg.Tasks)
 	}
@@ -510,6 +533,35 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		activeByName[d.name] = d
 	}
 
+	if !cfg.SkipPreflight {
+		pfBaseURL := resolvedLocal.BaseURL
+		if pfBaseURL == "" {
+			pfBaseURL = cfg.BaseURL
+		}
+		pfServerVer := resolvedLocal.Version
+		if cfg.ProviderOverride != nil || useReplayDir {
+			pfServerVer = "replay"
+		}
+		pfRep, pfErr := RunPreflight(ctx, PreflightConfig{
+			Provider:           providerName,
+			BaseURL:            pfBaseURL,
+			Runtime:            resolvedLocal.Runtime,
+			ServerVersion:      pfServerVer,
+			RequestedNumCtx:    cfg.NumCtx,
+			RequireNumCtx:      cfg.RequireNumCtx,
+			ActiveHarnesses:    activeNames,
+			OutDir:             outdir,
+			PublishDir:         cfg.PublishDir,
+			DisableTranscripts: cfg.DisableTranscripts,
+		})
+		if pfErr != nil {
+			return RunResult{}, pfErr
+		}
+		for _, w := range pfRep.Warnings {
+			_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] preflight warning: %s\n", w)
+		}
+	}
+
 	schedule, err := BuildInterleavedSchedule(activeNames, tasks, cfg.Repeat, cfg.RepOffset, scheduleMode, cfg.ScheduleSeed)
 	if err != nil {
 		return RunResult{}, err
@@ -550,6 +602,14 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		"end_of_turn_check":     gateActive,
 		"dcverify_gate":         cfg.DCVerifyGate,
 		"post_turn_max_bounces": effectiveMaxBounces,
+	}
+	if taskRouterActive() {
+		if m := strings.TrimSpace(cfg.TaskRouterLiteModel); m != "" {
+			configMeta["task_router_lite_model"] = m
+		}
+		if m := strings.TrimSpace(cfg.TaskRouterHeavyModel); m != "" {
+			configMeta["task_router_heavy_model"] = m
+		}
 	}
 	strictToolDecoding := appliedStrictToolDecoding(cfg, providerName, resolvedLocal.Runtime)
 	protocol := buildProtocol(ctx, cfg, reg, providerName, maxSteps, allowUncontained, strictToolDecoding, extProv, resolvedLocal, taskNames)
@@ -618,7 +678,29 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 
 	written := 0
 	kept := 0
-	for _, round := range schedule {
+	pilotLimit := 0
+	if cfg.PilotTasks > 0 {
+		pilotLimit = min(cfg.PilotTasks, len(tasks))
+	}
+	var pilotRows []EpisodeRow
+	checkPilot := func() error {
+		pRes := EvaluatePilotCalibration(pilotRows, PilotCalibrationConfig{
+			MinPassRate: cfg.PilotMinPassRate,
+			MaxCapShare: cfg.PilotMaxCapShare,
+		})
+		if pRes.OK {
+			_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] pilot calibration ok: passed=%d/%d (%.1f%%), max_steps_cap=%.1f%%\n",
+				pRes.Passed, pRes.Total, pRes.PassRate*100, pRes.CapShare*100)
+			return nil
+		}
+		detail := strings.Join(pRes.Reasons, "; ")
+		if cfg.PilotAbort {
+			return fmt.Errorf("pilot calibration failed after %d task(s): %s", pilotLimit, detail)
+		}
+		_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] WARNING: pilot calibration failed (%s); continuing because --pilot-abort=false\n", detail)
+		return nil
+	}
+	for roundIdx, round := range schedule {
 		task := taskByName[round.Task]
 		var epSeed *int
 		if cfg.Seed != nil {
@@ -638,6 +720,13 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 			if !cfg.Force {
 				if _, err := os.Stat(epPath); err == nil {
 					kept++
+					if roundIdx < pilotLimit {
+						row, err := readEpisodeRow(epPath)
+						if err != nil {
+							return RunResult{}, err
+						}
+						pilotRows = append(pilotRows, row)
+					}
 					_, _ = fmt.Fprintf(cfg.Out, "  %-10s %-24s skip existing %s\n", harnessName, task.Meta.Name, EpisodeFilename(task.Meta.Name, round.Rep))
 					continue
 				}
@@ -677,6 +766,9 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 			if _, err := writeEpisodeTranscript(cfg, epDir, task.Meta.Name, round.Rep, payload.Model, transcript); err != nil {
 				return RunResult{}, err
 			}
+			if roundIdx < pilotLimit {
+				pilotRows = append(pilotRows, payload.Row)
+			}
 			written++
 			mark := "fail"
 			if payload.Row.Passed {
@@ -690,6 +782,11 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 				_, _ = fmt.Fprintf(cfg.Out, "  %-24s %s  steps=%-3d calls=%-3d %5.1fs  out_tok=%-6d %s\n",
 					task.Meta.Name, mark, payload.Row.Steps, payload.Row.ToolCalls,
 					payload.Row.WallS, payload.Row.OutputTokens, payload.Row.StopReason)
+			}
+		}
+		if roundIdx+1 == pilotLimit {
+			if err := checkPilot(); err != nil {
+				return RunResult{}, err
 			}
 		}
 	}
@@ -773,6 +870,9 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		NoiseFloor:       noiseFloor,
 		ExecutionOrder:   schedule,
 	}
+	transcriptsEnabled := !cfg.DisableTranscripts
+	validity := EvaluatePublishValidity(report, allRows, &transcriptsEnabled)
+	report.Validity = &validity
 
 	reportPath, err := WriteHeadToHeadReport(outdir, report)
 	if err != nil {
@@ -841,6 +941,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		"harnesses":             harnessStats,
 		"paired_deltas":         pairedDeltas,
 		"noise_floor":           noiseFloor,
+		"validity":              report.Validity,
 		"execution_order":       schedule,
 		"report_path":           reportPath,
 		"outcomes":              outcomes,
@@ -868,6 +969,11 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 			toolVersions[rd.name] = ver
 		}
 		parityProbes := make(map[string]map[string]ParityProbeSummary)
+		if relMap, relErr := runToolCallReliabilityProbes(ctx, cfg, reg, active, providerName, resolvedLocal, allowUncontained, strictToolDecoding); relErr != nil {
+			return RunResult{}, fmt.Errorf("run tool_call_reliability parity probe: %w", relErr)
+		} else if len(relMap) > 0 {
+			parityProbes["tool_call_reliability"] = relMap
+		}
 		if secMap, secErr := runSecretContainmentProbes(ctx, cfg, reg, active, providerName, resolvedLocal, allowUncontained, strictToolDecoding); secErr != nil {
 			return RunResult{}, fmt.Errorf("run secret_containment parity probe: %w", secErr)
 		} else if len(secMap) > 0 {
@@ -882,15 +988,17 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 			endpointForProv = strings.TrimSpace(cfg.BaseURL)
 		}
 		publishedSummaryPath, err = ExportPublishedRun(cfg.PublishDir, report, summary, PublishOptions{
-			RunID:        cfg.PublishRunID,
-			Title:        cfg.PublishTitle,
-			Provider:     providerName,
-			Host:         runtime.GOOS + "/" + runtime.GOARCH + " (redacted-host)",
-			Model:        modelLabel,
-			Endpoint:     endpointForProv,
-			ToolVersions: toolVersions,
-			Notes:        publishNotes,
-			ParityProbes: parityProbes,
+			RunID:              cfg.PublishRunID,
+			Title:              cfg.PublishTitle,
+			Provider:           providerName,
+			Host:               runtime.GOOS + "/" + runtime.GOARCH + " (redacted-host)",
+			Model:              modelLabel,
+			Endpoint:           endpointForProv,
+			ToolVersions:       toolVersions,
+			Notes:              publishNotes,
+			Episodes:           allRows,
+			TranscriptsEnabled: &transcriptsEnabled,
+			ParityProbes:       parityProbes,
 		})
 		if err != nil {
 			return RunResult{}, fmt.Errorf("export published v1 manifest: %w", err)
@@ -1050,6 +1158,8 @@ func runOneEpisodeWithDriver(
 		DevMapEnabled:              devmapCfg.Mode == DevMapModeOn,
 		DevMapBin:                  devmapCfg.BinPath,
 		ExtraDenyPaths:             devmapDeny,
+		TaskRouterLiteModel:        cfg.TaskRouterLiteModel,
+		TaskRouterHeavyModel:       cfg.TaskRouterHeavyModel,
 		Gate:                       gate,
 	})
 	if n := killStragglers(epRoot); n > 0 {
@@ -1076,7 +1186,11 @@ func runOneEpisodeWithDriver(
 	} else if len(task.Meta.VerifyCommand) > 0 {
 		verifyRes, verifyErr = VerifyTaskCommand(verifyCtx, task, sandboxDir)
 	} else {
-		verifyRes, verifyErr = VerifySandbox(verifyCtx, cfg.BenchRoot, cfg.TasksDir, task.Meta.Name, sandboxDir, allowUncontained)
+		verifyTasksDir := cfg.TasksDir
+		if task.Dir != "" {
+			verifyTasksDir = filepath.Dir(task.Dir)
+		}
+		verifyRes, verifyErr = VerifySandbox(verifyCtx, cfg.BenchRoot, verifyTasksDir, task.Meta.Name, sandboxDir, allowUncontained)
 	}
 
 	passed := false
@@ -1330,19 +1444,21 @@ func stampCredentialForwarding(protocol map[string]any, rd resolvedDriver, on bo
 // that decide which variables manvi-cli is given, without a task or sandbox.
 func settingsRequest(cfg RunnerConfig, providerName string, resolvedLocal resolvedLocalEndpoint) EpisodeRequest {
 	return EpisodeRequest{
-		Provider:      providerName,
-		Model:         cfg.Model,
-		Effort:        cfg.Effort,
-		EffortCeiling: cfg.EffortCeiling,
-		Seed:          cfg.Seed,
-		Temperature:   cfg.Temperature,
-		TopP:          cfg.TopP,
-		NumCtx:        cfg.NumCtx,
-		NumPredict:    cfg.NumPredict,
-		Think:         cfg.Think,
-		BaseURL:       cfg.BaseURL,
-		CoreToolsOnly: cfg.CoreToolsOnly,
-		ResolvedLocal: resolvedLocal,
+		Provider:             providerName,
+		Model:                cfg.Model,
+		Effort:               cfg.Effort,
+		EffortCeiling:        cfg.EffortCeiling,
+		Seed:                 cfg.Seed,
+		Temperature:          cfg.Temperature,
+		TopP:                 cfg.TopP,
+		NumCtx:               cfg.NumCtx,
+		NumPredict:           cfg.NumPredict,
+		Think:                cfg.Think,
+		BaseURL:              cfg.BaseURL,
+		CoreToolsOnly:        cfg.CoreToolsOnly,
+		ResolvedLocal:        resolvedLocal,
+		TaskRouterLiteModel:  cfg.TaskRouterLiteModel,
+		TaskRouterHeavyModel: cfg.TaskRouterHeavyModel,
 	}
 }
 
@@ -1598,6 +1714,9 @@ func appliedStrictToolDecoding(cfg RunnerConfig, providerName string, rt local.R
 }
 
 func refuseUnappliedProtocolFlags(cfg RunnerConfig, providerName string) error {
+	if (strings.TrimSpace(cfg.TaskRouterLiteModel) != "" || strings.TrimSpace(cfg.TaskRouterHeavyModel) != "") && !taskRouterActive() {
+		return errors.New("--task-router-lite-model and --task-router-heavy-model apply only to a build with -tags research_task_router run with MANVI_EXP_TASK_ROUTER=1; this run would not place any sub-agent on them")
+	}
 	if cfg.ProviderOverride != nil || strings.TrimSpace(cfg.ReplayDir) != "" {
 		return nil
 	}
@@ -1629,6 +1748,9 @@ func refuseUnappliedProtocolFlags(cfg RunnerConfig, providerName string) error {
 		}
 		if cfg.AllowUnversionedServer {
 			unapplied = append(unapplied, "--allow-unversioned-server")
+		}
+		if strings.TrimSpace(cfg.EnvNode) != "" {
+			unapplied = append(unapplied, "--env-node")
 		}
 		if len(unapplied) > 0 {
 			return fmt.Errorf("%s apply only to --provider %s; provider %q would not receive them, so recording them in the run's protocol would mislabel it",

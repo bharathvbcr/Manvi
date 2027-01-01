@@ -142,14 +142,14 @@ type ManagedRunner struct {
 	// defaults to ReadCachedForgeStatus when nil; guarded by mu.
 	forgeStatus func() ForgeStatus
 	// forgeRefresher keeps ~/.cache/forge-route/status.json warm in the
-	// background when MANVI_FORGE_OFFLOAD and MANVI_FORGE_PRESSURE_ADMIT are
-	// enabled; stopped in Close; guarded by mu.
+	// background when MANVI_FORGE_OFFLOAD is enabled; stopped in Close;
+	// guarded by mu.
 	forgeRefresher *ForgeStatusRefresher
 }
 
 // StartForgeStatusRefresher starts (or replaces) the runner's opt-in
 // background Forge status cache refresher. It is a no-op if the runner is
-// closed or if Forge pressure admission is not enabled.
+// closed or if Forge offload is not enabled.
 func (r *ManagedRunner) StartForgeStatusRefresher(cfg ForgeRefresherConfig) {
 	if r == nil {
 		return
@@ -241,7 +241,7 @@ func (r *ManagedRunner) memguardAdmissionFor(op AdmissionOperation) *Error {
 		st = ReadCachedForgeStatus("", now, defaultForgeCacheMaxAge)
 	}
 	err := mg.AdmissionErrorWithForgeFor(op, st.Available, st.Reason)
-	if err != nil && refresher != nil && !st.Available && st.StaleOrMissing {
+	if err != nil && refresher != nil && !st.Available && (st.StaleOrMissing || st.CachedError) {
 		lvl, swapHot, connected := mg.PressureState()
 		if connected && lvl < memguardPressureCritical && (lvl >= memguardPressureWarning || swapHot) {
 			refresher.TriggerNow()
@@ -2297,7 +2297,9 @@ func (r *ManagedRunner) drive(job *managedJob, brief string) {
 			if err != nil {
 				break
 			}
+			job.mu.Lock()
 			job.callbacks[e.Request.ID] = &managedCallback{request: *e.Request, captured: capture}
+			job.mu.Unlock()
 			// A decision can already be saved by the time the row exists.
 			if err = r.decisions(ctx, job); err != nil {
 				break
@@ -2358,7 +2360,9 @@ func (r *ManagedRunner) drive(job *managedJob, brief string) {
 			if err = r.resolve(ctx, job, callback, "resolved", "Provider confirmed callback resolution"); err != nil {
 				break
 			}
+			job.mu.Lock()
 			delete(job.callbacks, e.ResolvedID)
+			job.mu.Unlock()
 		}
 		if e.CancelledID != "" {
 			// A callback the provider withdrew before it was answered. One
@@ -2368,7 +2372,9 @@ func (r *ManagedRunner) drive(job *managedJob, brief string) {
 				if err = r.resolve(ctx, job, callback, "cancelled", withdrawnReason); err != nil {
 					break
 				}
+				job.mu.Lock()
 				delete(job.callbacks, e.CancelledID)
+				job.mu.Unlock()
 			}
 		}
 		if job.pending.Load() {
@@ -3055,8 +3061,10 @@ func (r *ManagedRunner) refuse(ctx context.Context, job *managedJob, session ses
 			return nil
 		}
 	}
+	job.mu.Lock()
 	callback.delivered = true // nothing more is awaited from a person
 	callback.refused = true
+	job.mu.Unlock()
 	job.unanswered = true
 	if err := session.Refuse(ctx, callback.request, refusedMessage); err != nil && !onlyWithdrawn(err) {
 		return err
@@ -3147,7 +3155,9 @@ func (r *ManagedRunner) deliverDecided(ctx context.Context, job *managedJob) err
 			if err = r.resolve(ctx, job, callback, "cancelled", withdrawnReason); err != nil {
 				return err
 			}
+			job.mu.Lock()
 			delete(job.callbacks, item.Request)
+			job.mu.Unlock()
 			continue
 		}
 		if err != nil {
@@ -3157,7 +3167,9 @@ func (r *ManagedRunner) deliverDecided(ctx context.Context, job *managedJob) err
 		// than waiting for a provider confirmation: only Codex sends one, and a
 		// Claude approval was otherwise left live until the run ended and then
 		// recorded as cancelled, the opposite of what happened.
+		job.mu.Lock()
 		callback.delivered = true
+		job.mu.Unlock()
 		job.unanswered = false // a person is there again
 		if err = r.resolve(ctx, job, callback, "resolved", deliveredReason); err != nil {
 			return err

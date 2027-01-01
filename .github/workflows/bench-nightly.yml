@@ -5,7 +5,7 @@
 #    scripts/local-model-server.sh (Qwen2.5-0.5B-Instruct Q4_K_M on loopback)
 #    and runs `manvibench --provider local` across `manvi` and `aider` with 3
 #    seeded repeats (`--repeat 3 --seed 0 --temperature 0.2 --schedule rotate`),
-#    comparing against the frozen `bench/baselines/ci-live/local-live-baseline.json`
+#    comparing against the frozen `bench/baselines/ci-live/v4/local-live-baseline.json`
 #    via `bench/compare.py --wire-probe-only --fail-on-regression` (without
 #    `--no-coverage-audit`). Because the 0.5B CPU model scores 0.0% pass rate,
 #    this job is scoped strictly to wire, tool-decoding, token, and latency
@@ -186,6 +186,7 @@ jobs:
             --provider local \
             --base-url http://127.0.0.1:8080/v1 \
             --local-server-version "$LLAMA_CPP_VERSION" \
+            --env-node gha-ubuntu-latest-cpu \
             --model "$LOCAL_PROBE_MODEL_ALIAS" \
             --config manvi \
             --harnesses manvi,aider \
@@ -207,7 +208,7 @@ jobs:
           MH_RESULTS="$out_root/results" python3 bench/compare.py \
             --tag nightly-live \
             --reference-config manvi \
-            --baseline bench/baselines/ci-live/local-live-baseline.json \
+            --baseline bench/baselines/ci-live/v4/local-live-baseline.json \
             --wire-probe-only \
             --max-wall-s-increase 1.0 \
             --max-wall-s-abs 30.0 \
@@ -220,7 +221,7 @@ jobs:
             "${LOCAL_PROBE_MODEL_ALIAS}__manvi__manvi__nightly-live" \
             --tag nightly-live \
             --reference-config manvi \
-            --baseline bench/baselines/ci-live/local-live-manvi-baseline.json \
+            --baseline bench/baselines/ci-live/v4/local-live-manvi-baseline.json \
             --wire-probe-only \
             --max-prompt-tokens-increase 0.50 \
             --max-output-tokens-increase 0.50 \
@@ -343,24 +344,27 @@ jobs:
           set -euo pipefail
           out_root="$RUNNER_TEMP/bench-nightly-solvable"
           mkdir -p "$out_root/results" "$out_root/work" "$out_root/artifacts"
-          # Solvable zero-spend CPU live tier: calibrated small-model slice with 50.0%
-          # baseline pass rate (> 0.15 max_drop) and non-skipped Monte-Carlo coverage audit.
-          # Runs WITHOUT --wire-probe-only or --allow-zero-pass-baseline so pass-rate gating is active.
+          # Solvable zero-spend CPU live tier: calibrated harness-neutral small-model
+          # slice (4 tasks x 5 repeats) with 60.0% baseline pass rate (> 0.15 max_drop),
+          # non-zero variance across repeats, and non-skipped Monte-Carlo coverage audit.
+          # Runs WITHOUT --wire-probe-only, --allow-zero-pass-baseline, --allow-drift,
+          # or --no-coverage-audit so strict stochastic pass-rate gating is active.
           (cd manvi && go run ./cmd/manvibench \
             --bench-root "$GITHUB_WORKSPACE/bench" \
-            --tasks-dir "$GITHUB_WORKSPACE/bench/ci/solvable-tasks" \
+            --tasks-dir "$GITHUB_WORKSPACE/bench/ci/solvable-tasks-v2" \
             --results-dir "$out_root/results" \
             --work-dir "$out_root/work" \
             --provider local \
             --base-url http://127.0.0.1:8080/v1 \
             --local-server-version "$LLAMA_CPP_VERSION" \
+            --env-node gha-ubuntu-latest-cpu \
             --model "$LOCAL_PROBE_MODEL_ALIAS" \
             --config manvi \
             --harnesses manvi \
             --schedule rotate \
             --tag nightly-solvable \
-            --tasks addfix,kvspec \
-            --repeat 3 \
+            --tasks clampfn,kvspec,revfn,subfn \
+            --repeat 5 \
             --seed 0 \
             --temperature 0.2 \
             --core-tools-only \
@@ -372,7 +376,7 @@ jobs:
           MH_RESULTS="$out_root/results" python3 bench/compare.py \
             --tag nightly-solvable \
             --reference-config manvi \
-            --baseline bench/baselines/ci-live/local-solvable-baseline.json \
+            --baseline bench/baselines/ci-live/v4/local-solvable-baseline.json \
             --max-drop 0.15 \
             --max-prompt-tokens-increase 0.50 \
             --max-output-tokens-increase 0.50 \

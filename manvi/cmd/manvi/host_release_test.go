@@ -39,7 +39,7 @@ func TestReleaseBuildSaysWhetherAVerifierWasRejected(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		mod, cleanup, err := buildCLIReviewModule(context.Background(), reg, "", false)
+		mod, cleanup, err := buildCLIReviewModule(context.Background(), reg, "", false, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

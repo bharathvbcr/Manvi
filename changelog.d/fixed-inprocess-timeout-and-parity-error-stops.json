@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`manvibench`'s in-process Manvi driver now records `stop_reason: \"timeout\"` with exit code 124 on expired episode deadlines and `stop_reason: \"canceled\"` with exit code 130 on canceled contexts, and the parity matrix gate rejects `tool_call_reliability` cells backed by runs with unfinished `errorStops`."
+}

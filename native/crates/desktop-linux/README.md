@@ -1,7 +1,8 @@
 # Linux adapter
 
 This adapter requires an X11 desktop, the selected process's AT-SPI application,
-and an unobscured application window. Wayland is refused. An untitled AT-SPI
+and an unobscured application window. A Wayland session is refused: the adapter
+detects it and the desktop portal, and has no capture or input path for it. An untitled AT-SPI
 Frame/Window is accepted only when its bus owner PID and geometry exactly match
 the sole visible X11 window for that PID. A contradictory nonempty title is
 refused; geometry tolerance is not widened to make association succeed.
@@ -17,15 +18,21 @@ refused that overlapping window.
 
 AT-SPI EditableText is preferred. Editable Text controls without that interface
 (including the current AccessKit adapter) use XTest through the existing keymap.
-The complete text is mapped before input. It is limited to 256 non-control
-characters and refuses characters absent from the existing unshifted/shifted
-mapping. There is no clipboard access, keymap replacement, or layout switch.
+The complete text is mapped before input. It is limited to 1024 non-control
+characters and refuses characters absent from the first four levels of the
+existing mapping (plain, Shift, AltGr, Shift+AltGr). There is no clipboard access, keymap replacement, or layout switch.
 Replacement uses Control+A; empty replacement sends Backspace. Before each
 stroke the adapter checks focused AT-SPI identity and geometry, exact foreground
 X11 keyboard recipient, visibility, unchanged keymap, and absence of held user
 keys or modifiers. Release events are queued before awaiting acknowledgements.
 Any failure after a physical stroke is delivery-unknown and cannot be retried.
 Physical input cannot be atomic with independent desktop users/processes.
+
+A script action runs in user, mount, network, process and IPC namespaces of its
+own, without capabilities, behind a seccomp filter, on a root that holds the
+system's programs read-only and the paths of the manifest. It needs Linux 5.12
+and permission to create user namespaces; without either it is refused. Processes
+and memory are bounded by the time limit only.
 
 Visual targets use core's exact, bounded RGBA matcher and an approved click only.
 The adapter captures and revalidates before moving the pointer, then captures and

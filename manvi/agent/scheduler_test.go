@@ -418,6 +418,12 @@ func TestOpaqueToolActsAsFullBarrier(t *testing.T) {
 // top-level Batchable calls with devcouncil_batch in one step shares a single
 // 4-worker semaphore: both paths overlap in flight and peak active workers
 // never exceed batchConcurrency (4).
+//
+// The overlap is a meeting, not a coincidence of sleeps: which calls win the
+// four slots first is the scheduler's choice, so four top-level calls can finish
+// before any inner one starts. The top-level t1 and the inner b1 each hold their
+// slot until the other is in flight; the rest finish on their own, so both get a
+// slot unless one path waits for the other, which is what fails.
 func TestSharedPoolCombinesBatchAndTopLevelWithinConcurrencyCap(t *testing.T) {
 	batchArgs := `{"calls":[` +
 		`{"tool":"probe","args":{"id":"b1"}},` +
@@ -439,9 +445,12 @@ func TestSharedPoolCombinesBatchAndTopLevelWithinConcurrencyCap(t *testing.T) {
 
 	var active atomic.Int32
 	var peak atomic.Int32
-	var topActive atomic.Int32
-	var batchActive atomic.Int32
-	var sawOverlap atomic.Bool
+	// missed is set by a side that gave up waiting. The late side then finds the
+	// other's token, so only neither side missing means they overlapped.
+	var met, missed atomic.Bool
+	// Buffered, so arriving never waits on the other side being there to see it.
+	topHere, batchHere := make(chan struct{}, 1), make(chan struct{}, 1)
+	const meetWithin = 20 * time.Second
 
 	if err := h.tools.Register(tools.Tool{
 		Schema: llm.ToolSchema{
@@ -462,17 +471,22 @@ func TestSharedPoolCombinesBatchAndTopLevelWithinConcurrencyCap(t *testing.T) {
 			}
 
 			isBatchInner := strings.Contains(string(call.ID), "#")
-			if isBatchInner {
-				batchActive.Add(1)
-				defer batchActive.Add(-1)
-			} else {
-				topActive.Add(1)
-				defer topActive.Add(-1)
+			meet := func(arrived chan<- struct{}, other <-chan struct{}) {
+				arrived <- struct{}{}
+				select {
+				case <-other:
+					met.Store(true)
+				case <-time.After(meetWithin):
+					missed.Store(true)
+				}
 			}
-
-			time.Sleep(30 * time.Millisecond)
-			if topActive.Load() > 0 && batchActive.Load() > 0 {
-				sawOverlap.Store(true)
+			switch {
+			case call.ID == "t1":
+				meet(topHere, batchHere)
+			case isBatchInner && strings.Contains(string(call.Arguments), `"b1"`):
+				meet(batchHere, topHere)
+			default:
+				time.Sleep(30 * time.Millisecond)
 			}
 			return tools.Result{Text: fmt.Sprintf("ok:%s", call.ID)}
 		},
@@ -494,7 +508,7 @@ func TestSharedPoolCombinesBatchAndTopLevelWithinConcurrencyCap(t *testing.T) {
 	if p := peak.Load(); p < 2 {
 		t.Fatalf("peak active workers = %d, expected concurrent overlap", p)
 	}
-	if !sawOverlap.Load() {
+	if !met.Load() || missed.Load() {
 		t.Fatalf("expected top-level Batchable calls and devcouncil_batch inner calls to overlap in flight")
 	}
 }

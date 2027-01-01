@@ -1,6 +1,7 @@
 package devcouncil
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -600,7 +601,7 @@ func (p *pinnedTarget) Write(data []byte, perm fs.FileMode) error {
 	if !p.targetExisted {
 		// This call created the file, so a failure takes it away again: a
 		// half-written file nobody had before is not a result.
-		err := writeAndClose(f, data)
+		err := writeAndClose(f, bytes.NewReader(data))
 		f = nil
 		if err != nil {
 			return errors.Join(fmt.Errorf("writing %q: %w", p.rel, err), p.discardCreated(chain, leaf, openedID))
@@ -623,7 +624,7 @@ func (p *pinnedTarget) Write(data []byte, perm fs.FileMode) error {
 		return fmt.Errorf("closing %q: %w", p.rel, err)
 	}
 	f = nil
-	return p.replaceByRename(chain, leaf, data, mode)
+	return p.replaceByRename(chain, leaf, bytes.NewReader(data), mode)
 }
 
 // maybeChangedError is a write failure that happened after the target's bytes
@@ -649,10 +650,10 @@ func openedMode(f *os.File) fs.FileMode {
 	return 0o644
 }
 
-// writeAndClose writes data, makes it durable, and closes f, returning the
+// writeAndClose writes all of src, makes it durable, and closes f, returning the
 // first failure. f is closed on every path.
-func writeAndClose(f *os.File, data []byte) error {
-	if _, err := f.Write(data); err != nil {
+func writeAndClose(f *os.File, src io.Reader) error {
+	if _, err := io.Copy(f, src); err != nil {
 		return errors.Join(err, closeFile(f))
 	}
 	if err := syncFile(f); err != nil {
@@ -692,9 +693,21 @@ func (p *pinnedTarget) publishDir(chain *verifiedChain) error {
 	return nil
 }
 
-// replaceByRename writes data to a temp sibling of the leaf and renames it
-// over the pinned file.
-func (p *pinnedTarget) replaceByRename(chain *verifiedChain, leaf string, data []byte, mode fs.FileMode) error {
+// Install puts a file with src's content and exactly mode at the pinned
+// location, replacing whatever file was there at pin time. The replacement is a
+// rename, so another name of a replaced file keeps the old content.
+func (p *pinnedTarget) Install(src io.Reader, mode fs.FileMode) error {
+	chain, err := p.openVerifiedParent("write", true)
+	if err != nil {
+		return err
+	}
+	defer chain.Close()
+	return p.replaceByRename(chain, p.leafName(), src, mode)
+}
+
+// replaceByRename writes src to a temp sibling of the leaf and renames it
+// over the pinned file, or into place when there was none.
+func (p *pinnedTarget) replaceByRename(chain *verifiedChain, leaf string, src io.Reader, mode fs.FileMode) error {
 	parent := chain.parent()
 	var (
 		tmp  string
@@ -727,13 +740,17 @@ func (p *pinnedTarget) replaceByRename(chain *verifiedChain, leaf string, data [
 	if err := tf.Chmod(mode); err != nil {
 		return errors.Join(fmt.Errorf("setting the mode of the replacement for %q: %w", p.rel, err), closeFile(tf))
 	}
-	if err := writeAndClose(tf, data); err != nil {
+	if err := writeAndClose(tf, src); err != nil {
 		return fmt.Errorf("writing %q: %w", p.rel, err)
 	}
 	beforeReplace()
 	// The window since the pin was verified included the whole write.
-	if err := p.verifyLeafIdentity(chain, leaf); err != nil {
-		return err
+	if p.targetExisted {
+		if err := p.verifyLeafIdentity(chain, leaf); err != nil {
+			return err
+		}
+	} else if _, err := parent.Lstat(leaf); !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("refusing to write %q: something was created at that name after policy evaluated it", p.rel)
 	}
 	if err := chain.stillLinked(p.parts); err != nil {
 		return err

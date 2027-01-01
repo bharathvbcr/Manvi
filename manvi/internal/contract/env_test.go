@@ -20,6 +20,7 @@ const envDoc = docRoot + "/docs/CLI_AND_CONFIGURATION.md"
 // tool-binary search reads it the way the OS resolver does.
 var envExempt = map[string]bool{
 	"DCREDACTTEST_FAIL_ON": true, // internal/dcredacttest is test support compiled as production code
+	"GORACE":               true, // the Go race runtime's options; internal/dcredacttest adds one for the test programs it starts
 	"HOME":                 true,
 	"TMPDIR":               true,
 	"USER":                 true,
@@ -43,7 +44,7 @@ var knownDynamicEnvReads = map[string]string{
 	"cmd/manvi/serve.go key":                     "managed MCP wiring picks one of two literal names, MANVI_MAP_BINARY or MANVI_DEVMAP_MCP_BINARY, both in the binaries table",
 	"cmd/manvi/main.go dcgrep.BinaryEnv":         "a constant in DevCouncil's dc/dcgrep package (MANVI_GREP_BINARY), outside this module, so the scan cannot read it; documented in the binaries table",
 	"cmd/manvibench/drivers.go name":             "the loop over scopedProviderEnvNames: a fixed literal list of the selected provider's credential names (each documented in the provider tables), forwarded only to manvibench's manvi-cli child and only under --forward-provider-credentials (default off), never interpreted by the harness",
-	"childenv/childenv.go name":                  "allowlistedEnv's loop over gitAllowlist, awsCLIAllowlist and awsCLIFolders: fixed literal lists in that file, forwarded to a git or AWS CLI child and never interpreted by the harness",
+	"childenv/childenv.go name":                  "allowlistedEnv's loop over gitAllowlist, awsCLIAllowlist and awsCLIFolders, fixed literal lists in that file for a git or AWS CLI child, and over the names Allowlisted's callers give (a workflow program's base list with the operator's AllowedEnv or AllowedEnvKeys, less the withheld credentials); forwarded to the child and never interpreted by the harness",
 	"credentials/brokersource_unix.go name":      "firstNonEmptyEnv's loop over the MANVI_CRED_BROKER_* and WAYLODE_CRED_BROKER_* constants its callers in that file pass; documented with the credential broker",
 	"cmd/manvibench/drivers.go dcgrep.BinaryEnv": "the same constant, read to give the in-process benchmark agent the search companion the shipped command uses",
 }

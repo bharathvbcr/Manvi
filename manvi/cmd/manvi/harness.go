@@ -111,6 +111,9 @@ func buildNativeTools(ctx context.Context, reg *flags.Registry, approver ui.Appr
 		PressureSnapshot: func() (devcouncil.PressureSnapshot, bool) {
 			return serve.PressureSnapshotFromHostState("", time.Now())
 		},
+		RuntimeState: func(ctx context.Context) (devcouncil.RuntimeStateSnapshot, error) {
+			return serve.RuntimeStateFromCaches(ctx, "", time.Now())
+		},
 		Store:          storeClientFor(ctx, root),
 		Gate:           g,
 		Root:           root,

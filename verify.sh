@@ -304,7 +304,7 @@ in_manvi() { (cd manvi && "$@"); }
 if leg_runs checks; then
 step "Release — notes, assets and workflow"
 if have node; then
-  node --test scripts/check-release.test.mjs scripts/release-scripts.test.mjs scripts/generate-sidecar-manifest.test.mjs scripts/check-verify-gaps.test.mjs scripts/verify-lib.test.mjs scripts/verify-gates-cannot-run.test.mjs scripts/zadv-w24-verify-onexit.test.mjs scripts/go-test-report.test.mjs scripts/bench-gpu-workflow.test.mjs scripts/action-review-scrub.test.mjs || fail "release checks"
+  node --test scripts/check-release.test.mjs scripts/release-scripts.test.mjs scripts/generate-sidecar-manifest.test.mjs scripts/check-verify-gaps.test.mjs scripts/verify-lib.test.mjs scripts/verify-gates-cannot-run.test.mjs scripts/zadv-w24-verify-onexit.test.mjs scripts/go-test-report.test.mjs scripts/bench-gpu-workflow.test.mjs scripts/action-review-scrub.test.mjs scripts/ci-route.test.mjs || fail "release checks"
   # No array: macOS /bin/bash is 3.2, and an empty "${arr[@]}" under set -u
   # is an unbound variable that fails the gate before it checks anything.
   if [[ -n "${GITHUB_ACTIONS:-}${MANVI_REQUIRE_MODULE_PINS:-}" ]]; then
@@ -773,10 +773,11 @@ export DEVCOUNCIL_BIN="$(cd "$host_mod" && pwd)/bin/devcouncil"
 # plane's engine check, the panic-firewall self-test against the archive this
 # repository links, and the serve package's policy path, all with cgo on.
 step "Go — gusset engine (cgo)"
-# Release binaries are this configuration, so cmd/manvi runs here too. Its gate
-# leaves Matcher nil and decides patterns with fnmatch (cmd/manvi/gate.go, and
-# DevCouncil's docs/gusset-candidates.md); this step proves the linked archive
-# loads and contains a panic, not that policy runs on it.
+# Release binaries are this configuration, so cmd/manvi runs here too. The
+# command-line gate leaves Matcher nil and decides patterns with fnmatch
+# (cmd/manvi/gate.go); serve's host policy gates ask the engine, and its tests
+# hold them to fnmatch's answers. gusset-check proves the linked archive loads
+# and contains a panic.
 (eval "$ENGINE_EXPORTS" && cd manvi && go test -count=1 ./gussetcheck ./serve ./cmd/manvi \
   && go run ./cmd/manvi gusset-check) || fail "gusset engine with cgo on"
 
@@ -1294,8 +1295,15 @@ if (( FUZZ )); then
     before="$(count_files "$corpus")"
     # -run '^$' so the seed corpus does not run twice: the engine replays the
     # seeds itself while gathering baseline coverage.
+    #
+    # -fuzzminimizetime because its default is 60s for each input that reaches
+    # new coverage, longer than a base round, and a worker that is shrinking one
+    # explores nothing. A target whose inputs are long and slow to run spent its
+    # budget there: in 60s FuzzFormats ran 38,866 inputs and found 157 of
+    # interest with the default, 286,749 and 1,184 with this. It bounds the
+    # shrinking of a failing input too, which is still written out, only longer.
     if ! out="$( (cd manvi && go test -run '^$' -fuzz "^${fn}\$" -fuzztime "${seconds}s" \
-        -parallel "$fuzz_workers" "$pkg" 2>&1) )"; then
+        -fuzzminimizetime 10x -parallel "$fuzz_workers" "$pkg" 2>&1) )"; then
       # A finding writes the input that produced it. An engine error does not,
       # and the two must not report the same thing: one is a defect in this
       # repository, the other is this gate mis-scheduling itself. Neither is
@@ -1608,13 +1616,22 @@ step "Consumers — Jarvis builds and vets against this checkout"
 # called while every gate here stayed green. The compiler is the only check
 # that sees those callers, and scripts/check-consumers.sh runs it. Its exit 2
 # is a Jarvis checkout that is not there to build: a gate that did not run.
+# A Jarvis too old for a live check builds and vets, so the script passes, and
+# says which check it left out on a line that starts "NOT COVERED: ".
 consumers_status=0
-scripts/check-consumers.sh || consumers_status=$?
+consumers_log="$(mktemp)"
+scripts/check-consumers.sh | tee "$consumers_log" || consumers_status=$?
 case "$consumers_status" in
-  0) printf '    covered: Jarvis builds and vets against this manvi/ tree\n' ;;
+  0)
+    printf '    covered: Jarvis builds and vets against this manvi/ tree\n'
+    while IFS= read -r consumers_gap; do
+      notcovered "consumers: ${consumers_gap#NOT COVERED: }"
+    done < <(grep '^NOT COVERED: ' "$consumers_log" || true)
+    ;;
   2) notcovered "no Jarvis checkout beside this repository (set MANVI_CONSUMER_JARVIS) — an export Jarvis calls could be removed unnoticed" ;;
   *) fail "Jarvis no longer builds or vets against this checkout (scripts/check-consumers.sh)" ;;
 esac
+rm -f "$consumers_log"
 
 # The live wire contracts. Every provider constant was transcribed from
 # documentation, and documentation is a claim about an API rather than the API.

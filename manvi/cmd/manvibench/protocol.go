@@ -262,6 +262,9 @@ func buildProtocol(
 
 	if providerName == local.Name {
 		envNode = clientNode
+		if override := strings.TrimSpace(cfg.EnvNode); override != "" {
+			envNode = override
+		}
 		envPlatform = runtime.GOOS + "/" + runtime.GOARCH
 		if gpu := detectLocalGPU(ctx); gpu != "" {
 			envGPU = gpu
