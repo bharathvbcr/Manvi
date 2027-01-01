@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1503,6 +1504,9 @@ func TestDiscoverySchemasReflectRegisteredExtendedGroups(t *testing.T) {
 	if len(extGroups) == 0 {
 		t.Fatal("expected non-empty ExtendedGroups() on devcouncil registry")
 	}
+	if slices.Contains(extGroups, tools.GroupCore) {
+		t.Fatalf("ExtendedGroups() must not contain %q, got %v", tools.GroupCore, extGroups)
+	}
 
 	wantList := formatQuotedGroups(extGroups)
 	for _, toolName := range []string{tools.SearchToolName, tools.ActivateToolName} {
@@ -1513,5 +1517,27 @@ func TestDiscoverySchemasReflectRegisteredExtendedGroups(t *testing.T) {
 		if !strings.Contains(string(sc.InputSchema), wantList) {
 			t.Errorf("%s schema does not contain sorted extended groups %q:\n%s", toolName, wantList, string(sc.InputSchema))
 		}
+		if strings.Contains(string(sc.InputSchema), "'core'") {
+			t.Errorf("%s schema leaked 'core' into extended groups:\n%s", toolName, string(sc.InputSchema))
+		}
+	}
+
+	byName := make(map[string]tools.Tool)
+	for _, tl := range f.reg.Tools() {
+		byName[tl.Schema.Name] = tl
+	}
+	for _, prTool := range []string{"devcouncil_pr_sync", "devcouncil_pr_cluster", "devcouncil_pr_plan", "devcouncil_pr_execute"} {
+		tl, ok := byName[prTool]
+		if !ok {
+			t.Fatalf("missing PR tool %q", prTool)
+		}
+		if tl.Group != tools.GroupGit || !tl.Extended {
+			t.Errorf("%s = (group=%q, extended=%v), want (group=%q, extended=true)", prTool, tl.Group, tl.Extended, tools.GroupGit)
+		}
+	}
+	if tl, ok := byName["devcouncil_policy_check_command"]; !ok {
+		t.Fatal("missing devcouncil_policy_check_command")
+	} else if tl.Group != tools.GroupCore || tl.Extended {
+		t.Errorf("devcouncil_policy_check_command = (group=%q, extended=%v), want (group=%q, extended=false)", tl.Group, tl.Extended, tools.GroupCore)
 	}
 }

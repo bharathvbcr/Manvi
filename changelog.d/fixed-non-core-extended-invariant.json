@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Tool registry now rejects `Extended` tools registered in `GroupCore`, moves `devcouncil_pr_*` tools to `GroupGit`, and makes `devcouncil_policy_check_command` a bootstrap `GroupCore` tool so `core` never leaks into extended discovery schemas or prompts."
+}
