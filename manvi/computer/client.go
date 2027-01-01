@@ -646,6 +646,14 @@ type response struct {
 	Result json.RawMessage `json:"result"`
 	Error  *BrokerError    `json:"error"`
 }
+type incomingFrame struct {
+	ID      string          `json:"id"`
+	OK      bool            `json:"ok"`
+	Result  json.RawMessage `json:"result"`
+	Error   *BrokerError    `json:"error"`
+	Event   string          `json:"event"`
+	Payload json.RawMessage `json:"payload"`
+}
 type pendingResult struct {
 	response response
 	err      error
@@ -658,6 +666,9 @@ type Client struct {
 	stopErr          error
 	mu               sync.Mutex
 	pending          map[string]chan pendingResult
+	axSubs           map[uint64]*axSubscriber
+	axNextID         uint64
+	activeSession    *Session
 	closed           bool
 	terminal         error
 	next             atomic.Uint64
@@ -707,10 +718,20 @@ func (c *Client) read(r io.Reader) {
 	s.Buffer(make([]byte, 64<<10), maxResponseBytes)
 	var terminal error
 	for s.Scan() {
-		var reply response
-		if err := json.Unmarshal(s.Bytes(), &reply); err != nil {
+		var frame incomingFrame
+		if err := json.Unmarshal(s.Bytes(), &frame); err != nil {
 			terminal = fmt.Errorf("invalid broker response: %w", err)
 			break
+		}
+		if frame.Event != "" {
+			c.dispatchEvent(frame.Event, frame.Payload)
+			continue
+		}
+		reply := response{
+			ID:     frame.ID,
+			OK:     frame.OK,
+			Result: frame.Result,
+			Error:  frame.Error,
 		}
 		c.mu.Lock()
 		ch := c.pending[reply.ID]
@@ -733,9 +754,14 @@ func (c *Client) read(r io.Reader) {
 	}
 	pending := c.pending
 	c.pending = map[string]chan pendingResult{}
+	axSubs := c.axSubs
+	c.axSubs = nil
 	c.mu.Unlock()
 	for _, ch := range pending {
 		ch <- pendingResult{err: terminal}
+	}
+	for _, sub := range axSubs {
+		sub.close()
 	}
 	if c.cmd.Process != nil && !errors.Is(terminal, io.EOF) {
 		proc.KillGroup(c.cmd.Process.Pid)
@@ -757,9 +783,14 @@ func (c *Client) stop(cause error) error {
 		c.terminal = cause
 		pending := c.pending
 		c.pending = map[string]chan pendingResult{}
+		axSubs := c.axSubs
+		c.axSubs = nil
 		c.mu.Unlock()
 		for _, ch := range pending {
 			ch <- pendingResult{err: cause}
+		}
+		for _, sub := range axSubs {
+			sub.close()
 		}
 		var killErr error
 		if c.cmd != nil && c.cmd.Process != nil {
@@ -944,6 +975,8 @@ var readOnlyOps = map[string]bool{
 	"resolve":        true,
 	"resolve_target": true,
 	"overlay":        true,
+	"subscribe_ax":   true,
+	"unsubscribe_ax": true,
 	"pause":          true,
 	"detach":         true,
 }
@@ -1133,6 +1166,7 @@ func (c *Client) attach(ctx context.Context, runID string, pid uint32, readOnly 
 	if s.ID == "" || s.Epoch == 0 || s.Window.PID != pid {
 		return s, errors.New("invalid native attachment identity")
 	}
+	c.setActiveSession(s)
 	return s, nil
 }
 
@@ -1165,6 +1199,7 @@ func (c *Client) Focus(ctx context.Context, s Session) (Session, error) {
 	if w, ok := replySurface.OSWindow(); ok {
 		s.Window = w
 	}
+	c.setActiveSession(s)
 	return s, nil
 }
 func (c *Client) Observe(ctx context.Context, s Session) (Observation, error) {
@@ -1370,6 +1405,7 @@ func (c *Client) Control(ctx context.Context, s Session, op string) (Session, er
 		return s, err
 	}
 	if op == "detach" {
+		c.clearActiveSession(s.ID)
 		return s, nil
 	}
 	var result struct {
@@ -1407,6 +1443,7 @@ func (c *Client) Resume(ctx context.Context, s Session, observationID string) (S
 	}
 	c.resetDeltaBaseline(s.ID)
 	s.Epoch = result.Epoch
+	c.setActiveSession(s)
 	return s, nil
 }
 

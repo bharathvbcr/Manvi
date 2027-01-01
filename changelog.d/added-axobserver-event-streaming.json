@@ -1,0 +1,5 @@
+{
+  "kind": "added",
+  "consumers": ["jarvis"],
+  "summary": "Added supervised macOS AXObserver push event streaming (`subscribe_ax` / `unsubscribe_ax` and unsolicited `ax_event` broker frames) plus `Client.SubscribeAX` and `Client.SubscribeAXEvents` multiplexing in `manvi/computer`."
+}
