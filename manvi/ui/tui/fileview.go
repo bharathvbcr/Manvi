@@ -58,6 +58,9 @@ type FileViewState struct {
 	lines []string
 	// rawLines holds sanitized lines before tab expansion for single-line copy.
 	rawLines []string
+	// lineLexStates holds the entry lexState for each line in lines so
+	// multiline constructs stay highlighted at any scroll offset.
+	lineLexStates []lexState
 
 	// cursor is the 0-based active line index; top is the first visible line;
 	// colOffset is the horizontal pan offset in display columns.
@@ -150,6 +153,14 @@ func FileViewOverlay(res FileReadResult, startLine int, secrets *credentials.Scr
 			for i, l := range parts {
 				fv.lines[i] = expandTabs(l)
 				fv.maxW = max(fv.maxW, render.StringWidth(fv.lines[i]))
+			}
+			if spec := langSpecs()[normalizeLang(fv.Lang)]; spec != nil && !spec.isMarkdown {
+				fv.lineLexStates = make([]lexState, len(fv.lines))
+				var st lexState
+				for i, line := range fv.lines {
+					fv.lineLexStates[i] = st
+					_, st = lexLine(line, fv.Lang, st)
+				}
 			}
 		}
 		if startLine > 1 && len(fv.lines) > 0 {
@@ -783,7 +794,11 @@ func (fv *FileViewState) drawCodeViewport(b *render.Buffer, r render.Rect, th Th
 		}
 
 		raw := fv.lines[lineIdx]
-		styled := highlightCodeLine(raw, th, fv.Lang)
+		var lexSt lexState
+		if lineIdx < len(fv.lineLexStates) {
+			lexSt = fv.lineLexStates[lineIdx]
+		}
+		styled := highlightCodeLineState(raw, th, fv.Lang, &lexSt)
 		styled = rebackgroundLine(styled, rowBg)
 
 		// Apply in-place search match highlights if any matches fall on this line.

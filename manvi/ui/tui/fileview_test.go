@@ -629,3 +629,124 @@ func BenchmarkFileViewSearchedLongLine(b *testing.B) {
 		})
 	}
 }
+
+func findTokenStyleInBuffer(buf *render.Buffer, token string) (render.Style, bool) {
+	runes := []rune(token)
+	for y := 0; y < buf.H; y++ {
+		for x := 0; x+len(runes) <= buf.W; x++ {
+			match := true
+			for i, r := range runes {
+				if buf.Cell(x+i, y).R != r {
+					match = false
+					break
+				}
+			}
+			if match {
+				return buf.Cell(x, y).Style, true
+			}
+		}
+	}
+	return render.Style{}, false
+}
+
+func TestFileViewMultilineLexerStates(t *testing.T) {
+	th := Dark()
+
+	// Build a Go file with a long block comment and a long raw backtick string so
+	// jumping into the middle scrolls the opening delimiter completely off-screen.
+	var goSrc strings.Builder
+	goSrc.WriteString("package demo\n")
+	goSrc.WriteString("/*\n")
+	for i := 1; i <= 30; i++ {
+		fmt.Fprintf(&goSrc, "func commentLine%02d() int { return %d }\n", i, i)
+	}
+	goSrc.WriteString("*/\n")
+	goSrc.WriteString("const rawDoc = `\n")
+	for i := 1; i <= 30; i++ {
+		fmt.Fprintf(&goSrc, "func rawLine%02d() int { return %d }\n", i, i)
+	}
+	goSrc.WriteString("`\n")
+	goSrc.WriteString("func afterRaw() int { return 99 }\n")
+
+	// Build a Python file with a long triple-quoted docstring.
+	var pySrc strings.Builder
+	pySrc.WriteString("\"\"\"\n")
+	for i := 1; i <= 30; i++ {
+		fmt.Fprintf(&pySrc, "def doc_line_%02d(): return %d\n", i, i)
+	}
+	pySrc.WriteString("\"\"\"\n")
+	pySrc.WriteString("def after_doc(): return 1\n")
+
+	h := &fileViewTestHost{
+		files: map[string]FileReadResult{
+			"multi.go": {Path: "multi.go", Content: goSrc.String(), Size: int64(goSrc.Len())},
+			"multi.py": {Path: "multi.py", Content: pySrc.String(), Size: int64(pySrc.Len())},
+		},
+	}
+
+	// 1. Go block comment interior line when opening `/*` is scrolled off-screen.
+	a := newFileViewTestApp(t, h)
+	a.openFileView("multi.go", 22) // line 22 is "func commentLine20()..."
+	buf, _ := renderAppText(a, 100, 16)
+	fv := mustFileView(t, a)
+	if fv.top < 2 {
+		t.Fatalf("expected opening /* (line 2) to be scrolled off screen, got top=%d", fv.top)
+	}
+	st, ok := findTokenStyleInBuffer(buf, "commentLine20")
+	if !ok {
+		t.Fatal("commentLine20 not rendered in viewport")
+	}
+	if st.Fg != th.FgSubtle || st.Attrs&render.Italic == 0 {
+		t.Fatalf("commentLine20 style = %+v, want comment style (Fg=%v, Italic)", st, th.FgSubtle)
+	}
+	if st.Bg != th.BgRaised {
+		t.Fatalf("active cursor line bg = %v, want th.BgRaised (%v)", st.Bg, th.BgRaised)
+	}
+	// Search highlight must still overlay on top of stateful multiline highlighting.
+	fv.UpdateSearch("commentLine20")
+	buf, _ = renderAppText(a, 100, 16)
+	stMatch, ok := findTokenStyleInBuffer(buf, "commentLine20")
+	if !ok {
+		t.Fatal("commentLine20 not rendered after search")
+	}
+	if stMatch.Bg != th.Status(StatusWarn).Fg || stMatch.Attrs&render.Bold == 0 {
+		t.Fatalf("active search match style = %+v, want active match highlight", stMatch)
+	}
+
+	// 2. Go raw backtick string interior line when opening `` ` `` is scrolled off-screen.
+	a.openFileView("multi.go", 55) // inside rawDoc
+	fv = mustFileView(t, a)
+	buf, _ = renderAppText(a, 100, 16)
+	st, ok = findTokenStyleInBuffer(buf, "rawLine20")
+	if !ok {
+		t.Fatal("rawLine20 not rendered in viewport")
+	}
+	if st.Fg != th.Accent {
+		t.Fatalf("rawLine20 style = %+v, want string style (Fg=%v)", st, th.Accent)
+	}
+	// Code after the closing backtick must return to normal keyword highlighting.
+	fv.JumpToLine(len(fv.lines))
+	buf, _ = renderAppText(a, 100, 16)
+	stAfter, ok := findTokenStyleInBuffer(buf, "func afterRaw")
+	if !ok {
+		t.Fatal("afterRaw not rendered in viewport")
+	}
+	if stAfter.Fg != th.Info || stAfter.Attrs&render.Bold == 0 {
+		t.Fatalf("func afterRaw style = %+v, want keyword style (Fg=%v, Bold)", stAfter, th.Info)
+	}
+
+	// 3. Python triple-quoted docstring interior line when opening `"""` is scrolled off-screen.
+	a.openFileView("multi.py", 22)
+	buf, _ = renderAppText(a, 100, 16)
+	fv = mustFileView(t, a)
+	if fv.top < 1 {
+		t.Fatalf("expected opening triple-quote to be scrolled off screen, got top=%d", fv.top)
+	}
+	stPy, ok := findTokenStyleInBuffer(buf, "doc_line_21")
+	if !ok {
+		t.Fatal("doc_line_21 not rendered in viewport")
+	}
+	if stPy.Fg != th.Accent {
+		t.Fatalf("doc_line_21 style = %+v, want string style (Fg=%v)", stPy, th.Accent)
+	}
+}
