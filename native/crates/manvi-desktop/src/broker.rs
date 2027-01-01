@@ -5,20 +5,20 @@ use crate::region_delta::{CAPABILITY_SCREEN_DELTA, RegionDelta};
 use desktop_core::err as error;
 use desktop_core::ocr::{accessibility_nodes, click_target};
 use desktop_core::{
-    Action, Attach, Bounds, Delivery, DesktopError, Effect, InputStamp, MAX_REQUEST_BYTES,
-    MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, OCR_TEXT_SOURCE, Observation, ObservationMode,
-    OverlayCommand, OverlayVerb, PreviousObservation, Receipt, Request, ResolvedTarget, Response,
-    Result, SandboxManifest, Selector, SessionMode, Surface, VisualAnchor, VisualMatch, Window,
-    WorkerRequest, elapsed_ms, is_guide_op, now_ms, resolve, resolve_script_invocation,
-    resolve_visual, state_fingerprint,
+    AXEvent, AXWatcherFrame, Action, Attach, Bounds, BrokerEvent, Delivery, DesktopError, Effect,
+    InputStamp, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, OCR_TEXT_SOURCE,
+    Observation, ObservationMode, OverlayCommand, OverlayVerb, PreviousObservation, Receipt,
+    Request, ResolvedTarget, Response, Result, SandboxManifest, Selector, SessionMode, Surface,
+    VisualAnchor, VisualMatch, Window, WorkerRequest, elapsed_ms, is_guide_op, now_ms, resolve,
+    resolve_script_invocation, resolve_visual, state_fingerprint,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io::{self, BufRead, BufReader, Write},
-    process::{Command, Stdio},
-    sync::mpsc,
+    process::{ChildStdin, Command, Stdio},
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -178,6 +178,178 @@ impl OverlayProcess {
     }
 }
 
+/// How long the broker waits for an AX watcher helper's startup handshake.
+const AX_WATCHER_START_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum buffered AX events per session before dropping the oldest unread event.
+const AX_EVENT_QUEUE_CAP: usize = 64;
+
+/// Names the test function that stands in for `manvi-desktop ax-watcher`.
+#[cfg(test)]
+static TEST_AX_WATCHER_FIXTURE: Mutex<Option<&'static str>> = Mutex::new(None);
+
+/// Supervised child process streaming lightweight accessibility change frames
+/// for one attached session PID. Dropping it closes stdin and kills/reaps the
+/// child via [`SupervisedChild`].
+struct AxWatcherProcess {
+    _stdin: Option<ChildStdin>,
+    child: SupervisedChild,
+    queue: Arc<Mutex<VecDeque<AXEvent>>>,
+}
+
+impl AxWatcherProcess {
+    fn start(
+        session_id: String,
+        epoch: u64,
+        pid: u32,
+        tx: mpsc::SyncSender<Event>,
+    ) -> Result<Self> {
+        #[cfg(test)]
+        let fixture = *TEST_AX_WATCHER_FIXTURE.lock().unwrap();
+        #[cfg(not(test))]
+        let fixture: Option<&'static str> = None;
+
+        let (command, ready_sentinel) = if let Some(test_name) = fixture {
+            let exe = std::env::current_exe()
+                .map_err(|e| DesktopError::new("helper_start", e.to_string()))?;
+            let mut cmd = Command::new(exe);
+            cmd.args(["--exact", test_name, "--nocapture"])
+                .env("MANVI_TEST_AX_WATCHER", "1")
+                .env("MANVI_TEST_AX_PID", pid.to_string());
+            (cmd, Some("MANVI_AX_FIXTURE_READY"))
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                let exe = std::env::current_exe()
+                    .map_err(|e| DesktopError::new("helper_start", e.to_string()))?;
+                let mut cmd = Command::new(exe);
+                cmd.arg("ax-watcher")
+                    .arg(std::process::id().to_string())
+                    .arg(pid.to_string());
+                (cmd, None)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (&session_id, epoch, pid, &tx);
+                return Err(error(
+                    "unsupported_platform",
+                    "AXObserver push notifications are only supported on macOS",
+                ));
+            }
+        };
+
+        Self::spawn(command, session_id, epoch, pid, tx, ready_sentinel)
+    }
+
+    fn spawn(
+        mut command: Command,
+        session_id: String,
+        epoch: u64,
+        pid: u32,
+        tx: mpsc::SyncSender<Event>,
+        ready_sentinel: Option<&'static str>,
+    ) -> Result<Self> {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = SupervisedChild::new(
+            command
+                .spawn()
+                .map_err(|e| DesktopError::new("helper_start", e.to_string()))?,
+        )?;
+        let stdin = child.stdin.take();
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| error("helper_start", "Missing AX watcher output pipe"))?;
+        let queue = Arc::new(Mutex::new(VecDeque::with_capacity(AX_EVENT_QUEUE_CAP)));
+        let reader_queue = Arc::clone(&queue);
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<()>>(1);
+
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            if let Some(sentinel) = ready_sentinel {
+                let mut saw = false;
+                while let Ok(Some(line)) = read_bounded(&mut reader, MAX_REQUEST_BYTES) {
+                    if std::str::from_utf8(&line).map(str::trim) == Ok(sentinel) {
+                        saw = true;
+                        break;
+                    }
+                }
+                if !saw {
+                    let _ = init_tx.send(Err(error(
+                        "helper_exit",
+                        "AX watcher exited before ready sentinel",
+                    )));
+                    return;
+                }
+            }
+            let handshake = match read_bounded(&mut reader, MAX_REQUEST_BYTES) {
+                Ok(Some(bytes)) => match serde_json::from_slice::<Response>(&bytes) {
+                    Ok(resp) if resp.ok => Ok(()),
+                    Ok(resp) => Err(resp.error.unwrap_or_else(|| {
+                        error("helper_protocol", "AX watcher failed without error detail")
+                    })),
+                    Err(e) => Err(DesktopError::new("helper_protocol", e.to_string())),
+                },
+                Ok(None) => Err(error("helper_exit", "AX watcher exited during startup")),
+                Err(e) => Err(DesktopError::new("helper_transport", e.to_string())),
+            };
+            let ok = handshake.is_ok();
+            if init_tx.send(handshake).is_err() || !ok {
+                return;
+            }
+            while let Ok(Some(bytes)) = read_bounded(&mut reader, MAX_REQUEST_BYTES) {
+                let Ok(frame) = serde_json::from_slice::<AXWatcherFrame>(&bytes) else {
+                    continue;
+                };
+                let event = AXEvent {
+                    session_id: session_id.clone(),
+                    epoch,
+                    pid,
+                    kind: frame.kind,
+                    seq: frame.seq,
+                    timestamp_ms: frame.timestamp_ms,
+                };
+                if let Ok(mut guard) = reader_queue.lock() {
+                    if guard.len() >= AX_EVENT_QUEUE_CAP {
+                        guard.pop_front();
+                    }
+                    guard.push_back(event);
+                }
+                let _ = tx.try_send(Event::AxReady);
+            }
+        });
+
+        match init_rx.recv_timeout(AX_WATCHER_START_TIMEOUT) {
+            Ok(Ok(())) => Ok(Self {
+                _stdin: stdin,
+                child,
+                queue,
+            }),
+            Ok(Err(e)) => Err(e),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(error(
+                "helper_timeout",
+                "AX watcher did not complete startup handshake",
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(error("helper_exit", "AX watcher stopped during startup"))
+            }
+        }
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn drain_events(&self) -> Vec<AXEvent> {
+        let Ok(mut guard) = self.queue.lock() else {
+            return Vec::new();
+        };
+        guard.drain(..).collect()
+    }
+}
+
 struct Session {
     run_id: String,
     epoch: u64,
@@ -198,6 +370,7 @@ struct Session {
     screen_delta: bool,
     delta_state: Option<RegionDelta>,
     overlay: Option<OverlayProcess>,
+    ax_watcher: Option<AxWatcherProcess>,
 }
 struct Pending {
     worker: SessionWorker,
@@ -211,6 +384,7 @@ enum Event {
     Request(Request),
     Invalid(DesktopError),
     Done(String, Result<Value>),
+    AxReady,
     Eof,
 }
 
@@ -233,6 +407,36 @@ fn output(response: Response) -> Result<()> {
         .write_all(&bytes)
         .and_then(|()| writer.flush())
         .map_err(|e| DesktopError::new("transport", e.to_string()))
+}
+fn output_event(event: BrokerEvent) -> Result<()> {
+    let mut bytes = serde_json::to_vec(&event)
+        .map_err(|e| DesktopError::new("serialization", e.to_string()))?;
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        return Ok(());
+    }
+    bytes.push(b'\n');
+    let stdout = io::stdout();
+    let mut writer = stdout.lock();
+    writer
+        .write_all(&bytes)
+        .and_then(|()| writer.flush())
+        .map_err(|e| DesktopError::new("transport", e.to_string()))
+}
+fn drain_ax_events(sessions: &HashMap<String, Session>) -> Result<()> {
+    for session in sessions.values() {
+        if session.paused {
+            continue;
+        }
+        let Some(watcher) = &session.ax_watcher else {
+            continue;
+        };
+        for ev in watcher.drain_events() {
+            if ev.epoch == session.epoch {
+                output_event(BrokerEvent::ax_event(ev)?)?;
+            }
+        }
+    }
+    Ok(())
 }
 fn read_bounded<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Option<Vec<u8>>> {
     let mut result = Vec::new();
@@ -376,6 +580,21 @@ fn run_overlay_platform() -> Result<()> {
     }
 }
 
+fn run_ax_watcher_platform(target_pid: u32) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        desktop_macos::run_ax_watcher(target_pid)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = target_pid;
+        Err(error(
+            "unsupported_platform",
+            "AXObserver push notifications are only supported on macOS",
+        ))
+    }
+}
+
 pub fn run() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("--version" | "-V" | "-v" | "version") => {
@@ -402,6 +621,23 @@ pub fn run() -> Result<()> {
                 })?;
             watch_parent(broker_pid)?;
             run_overlay_platform()
+        }
+        Some("ax-watcher") => {
+            let broker_pid = std::env::args()
+                .nth(2)
+                .and_then(|pid| pid.parse().ok())
+                .ok_or_else(|| {
+                    error(
+                        "parent_missing",
+                        "Native AX watcher requires its supervisor identity",
+                    )
+                })?;
+            let target_pid = std::env::args()
+                .nth(3)
+                .and_then(|pid| pid.parse().ok())
+                .ok_or_else(|| error("invalid_pid", "Native AX watcher requires a target PID"))?;
+            watch_parent(broker_pid)?;
+            run_ax_watcher_platform(target_pid)
         }
         Some("probe") => {
             let value = platform(WorkerRequest {
@@ -617,7 +853,11 @@ fn dispatch(
             "Request ID must be nonempty and bounded",
         ));
     }
-    if pending.len() >= MAX_HELPERS && !matches!(request.op.as_str(), "pause" | "detach" | "cancel")
+    if pending.len() >= MAX_HELPERS
+        && !matches!(
+            request.op.as_str(),
+            "pause" | "detach" | "cancel" | "subscribe_ax" | "unsubscribe_ax"
+        )
     {
         return Err(error(
             "broker_busy",
@@ -791,11 +1031,46 @@ fn dispatch(
             "Guide sessions only observe and draw overlays",
         ));
     }
+    if request.op == "subscribe_ax" {
+        let session_id = request
+            .session_id
+            .clone()
+            .ok_or_else(|| error("session_required", "A session ID is required"))?;
+        if session.paused {
+            return Err(error(
+                "human_control",
+                "Automation is paused; resume before subscribing to AX events",
+            ));
+        }
+        if let Some(watcher) = &mut session.ax_watcher
+            && watcher.is_alive()
+        {
+            return Ok(Some(json!({
+                "subscribed": true,
+                "pid": session.window.pid,
+            })));
+        }
+        session.ax_watcher = None;
+        let watcher =
+            AxWatcherProcess::start(session_id, session.epoch, session.window.pid, tx.clone())?;
+        session.ax_watcher = Some(watcher);
+        return Ok(Some(json!({
+            "subscribed": true,
+            "pid": session.window.pid,
+        })));
+    }
+    if request.op == "unsubscribe_ax" {
+        session.ax_watcher = None;
+        return Ok(Some(json!({
+            "subscribed": false,
+        })));
+    }
     if request.op == "pause" || request.op == "detach" {
         let mut uncertain = false;
         // Control leaves automation: no helper of this session stays behind.
         session.worker = None;
         session.overlay = None;
+        session.ax_watcher = None;
         if let Some(id) = session.pending.take()
             && let Some(mut operation) = pending.remove(&id)
         {
@@ -1373,6 +1648,7 @@ fn suspend_external_interaction(session: &mut Session, response: &Response) {
         // and calls pause to acquire the next epoch for reconciliation.
         session.paused = true;
         session.worker = None;
+        session.ax_watcher = None;
         session.observation = None;
         session.input_stamp = None;
         session.visual_targets.clear();
@@ -1450,6 +1726,7 @@ fn completed(
                         None
                     },
                     overlay: None,
+                    ax_watcher: None,
                 },
             );
             let surface = Surface::from(window.clone());
@@ -1726,6 +2003,9 @@ fn serve() -> Result<()> {
                     )?;
                 }
             }
+            Ok(Event::AxReady) => {
+                drain_ax_events(&sessions)?;
+            }
             Ok(Event::Invalid(e)) => output(Response::failure("invalid", e))?,
             Ok(Event::Eof) => {
                 pending.clear();
@@ -1735,6 +2015,7 @@ fn serve() -> Result<()> {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
+        drain_ax_events(&sessions)?;
         let expired: Vec<_> = pending
             .iter()
             .filter(|(_, p)| p.started.elapsed() > p.deadline)
@@ -1804,6 +2085,7 @@ mod tests {
                 screen_delta: false,
                 delta_state: None,
                 overlay: None,
+                ax_watcher: None,
             },
         );
         let request = Request {
@@ -1884,6 +2166,7 @@ mod tests {
             screen_delta: false,
             delta_state: None,
             overlay: None,
+            ax_watcher: None,
         };
         let request = Request {
             id: "request".into(),
@@ -4025,5 +4308,199 @@ mod tests {
             assert_eq!(refused.code, "unsupported_action", "{kind}");
             assert_eq!(refused.delivery, Delivery::NotSent);
         }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn subscribe_ax_returns_unsupported_platform_on_non_macos() {
+        let _guard = CHILD_FIXTURE_LOCK.lock().unwrap();
+        *TEST_AX_WATCHER_FIXTURE.lock().unwrap() = None;
+        let (mut sessions, _) = fixture();
+        let req = Request {
+            id: "sub-1".into(),
+            op: "subscribe_ax".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload: Value::Null,
+        };
+        let err = dispatch_without_helper(&req, &mut sessions).unwrap_err();
+        assert_eq!(err.code, "unsupported_platform");
+        assert_eq!(err.delivery, Delivery::NotSent);
+        assert!(sessions["session"].ax_watcher.is_none());
+    }
+
+    #[test]
+    fn ax_watcher_fixture_process() {
+        if std::env::var_os("MANVI_TEST_AX_WATCHER").is_none() {
+            return;
+        }
+        println!("MANVI_AX_FIXTURE_READY");
+        let ready = Response::success("ax-watcher", json!({"ready": true}));
+        println!("{}", serde_json::to_string(&ready).unwrap());
+        let events = [
+            AXWatcherFrame {
+                kind: desktop_core::AXEventKind::FocusedElementChanged,
+                seq: 1,
+                timestamp_ms: 1001,
+            },
+            AXWatcherFrame {
+                kind: desktop_core::AXEventKind::SheetCreated,
+                seq: 2,
+                timestamp_ms: 1002,
+            },
+        ];
+        for frame in events {
+            println!("{}", serde_json::to_string(&frame).unwrap());
+        }
+        // Stay alive until broker closes stdin on unsubscribe/detach/exit.
+        let mut line = String::new();
+        let _ = io::stdin().read_line(&mut line);
+    }
+
+    #[test]
+    fn subscribe_ax_streams_events_and_tears_down_on_unsubscribe_and_detach() {
+        let _guard = CHILD_FIXTURE_LOCK.lock().unwrap();
+        struct ResetFixture;
+        impl Drop for ResetFixture {
+            fn drop(&mut self) {
+                *TEST_AX_WATCHER_FIXTURE.lock().unwrap() = None;
+            }
+        }
+        *TEST_AX_WATCHER_FIXTURE.lock().unwrap() =
+            Some("broker::tests::ax_watcher_fixture_process");
+        let _reset = ResetFixture;
+
+        let (mut sessions, _) = fixture();
+        let mut pending = HashMap::new();
+        let (tx, rx) = mpsc::sync_channel(16);
+
+        let sub_req = Request {
+            id: "sub-1".into(),
+            op: "subscribe_ax".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload: Value::Null,
+        };
+        let reply = dispatch(
+            &sub_req,
+            &mut sessions,
+            &mut pending,
+            &tx,
+            &mut 0,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(reply["subscribed"], json!(true));
+        assert_eq!(reply["pid"], json!(1));
+        let first_pid = sessions["session"].ax_watcher.as_ref().unwrap().child.id();
+
+        // Idempotent subscribe reuses the existing watcher child.
+        let sub_req2 = Request {
+            id: "sub-2".into(),
+            ..sub_req.clone()
+        };
+        let reply2 = dispatch(
+            &sub_req2,
+            &mut sessions,
+            &mut pending,
+            &tx,
+            &mut 0,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(reply2["subscribed"], json!(true));
+        assert_eq!(
+            sessions["session"].ax_watcher.as_ref().unwrap().child.id(),
+            first_pid
+        );
+
+        // Wait for the watcher's pushed frames to arrive via Event::AxReady.
+        let mut collected = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while collected.len() < 2 && Instant::now() < deadline {
+            let _ = rx.recv_timeout(Duration::from_millis(20));
+            if let Some(watcher) = &sessions["session"].ax_watcher {
+                collected.extend(watcher.drain_events());
+            }
+        }
+        assert_eq!(collected.len(), 2);
+        assert_eq!(collected[0].session_id, "session");
+        assert_eq!(collected[0].epoch, 1);
+        assert_eq!(collected[0].pid, 1);
+        assert_eq!(
+            collected[0].kind,
+            desktop_core::AXEventKind::FocusedElementChanged
+        );
+        assert_eq!(collected[0].seq, 1);
+        assert_eq!(collected[1].kind, desktop_core::AXEventKind::SheetCreated);
+        assert_eq!(collected[1].seq, 2);
+
+        // Verify BrokerEvent envelope encoding.
+        let env = BrokerEvent::ax_event(collected[0].clone()).unwrap();
+        assert_eq!(env.event, "ax_event");
+        assert_eq!(env.payload["kind"], json!("focused_element_changed"));
+
+        // Explicit unsubscribe tears down watcher.
+        let unsub_req = Request {
+            id: "unsub-1".into(),
+            op: "unsubscribe_ax".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload: Value::Null,
+        };
+        let unsub_reply = dispatch(
+            &unsub_req,
+            &mut sessions,
+            &mut pending,
+            &tx,
+            &mut 0,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(unsub_reply["subscribed"], json!(false));
+        assert!(sessions["session"].ax_watcher.is_none());
+
+        // Re-subscribe, then detach must tear down watcher automatically.
+        let sub_req3 = Request {
+            id: "sub-3".into(),
+            ..sub_req
+        };
+        let _ = dispatch(
+            &sub_req3,
+            &mut sessions,
+            &mut pending,
+            &tx,
+            &mut 0,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(sessions["session"].ax_watcher.is_some());
+
+        let detach_req = Request {
+            id: "detach-1".into(),
+            op: "detach".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload: Value::Null,
+        };
+        let _ = dispatch(
+            &detach_req,
+            &mut sessions,
+            &mut pending,
+            &tx,
+            &mut 0,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!sessions.contains_key("session"));
     }
 }

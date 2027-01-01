@@ -1,4 +1,5 @@
 //! Versioned native desktop contracts. Platform handles never cross this boundary.
+pub mod ax_event;
 pub mod browser;
 mod capture_flow;
 mod chord;
@@ -10,6 +11,9 @@ mod readback;
 mod sandbox;
 mod sandbox_io;
 mod visual;
+pub use ax_event::{
+    AXEvent, AXEventKind, AXWatcherFrame, BROKER_EVENT_AX, BrokerEvent, MACOS_AX_NOTIFICATIONS,
+};
 pub use browser::{
     BrowserDomAdapter, BrowserTransportKind, COMPOSED_MAX_DEPTH, COMPOSED_MAX_MS,
     COMPOSED_MAX_NODES, DomBudget, DomNode, DomQueryRequest, DomQueryResult, DomSelector,
@@ -171,6 +175,8 @@ pub const GUIDE_OPS: &[&str] = &[
     "resolve",
     "resolve_target",
     "overlay",
+    "subscribe_ax",
+    "unsubscribe_ax",
     "pause",
     "resume",
     "detach",
