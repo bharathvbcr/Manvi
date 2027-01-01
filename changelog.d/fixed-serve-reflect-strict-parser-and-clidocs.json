@@ -1,0 +1,5 @@
+{
+  "kind": "fixed",
+  "consumers": ["cli", "serve"],
+  "summary": "Unify `manvi serve` and `manvi reflect` on the shared strict CLI flag parser so all value-taking flags accept `--flag=value` syntax and reject empty inline values clearly, register all 14 `--host-resource-*` flags in `clidocs.ServeFlags`, and render `manvi serve --help` options directly from the shared registry."
+}
