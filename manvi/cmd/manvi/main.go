@@ -686,9 +686,16 @@ func stripFlagTerminator(args []string) []string {
 // (for example `manvi --prompt "..."` or `manvi --resume <id>`), so bare
 // invocations from Waylode terminals dispatch into the interactive TUI.
 func isLeadingTUIFlag(arg string) bool {
-	for _, prefix := range []string{"--prompt", "-p", "--resume", "--permission-mode", "--mode"} {
-		if arg == prefix || strings.HasPrefix(arg, prefix+"=") {
+	for _, spec := range clidocs.TUIFlags {
+		flag := spec.Flag()
+		if arg == flag || strings.HasPrefix(arg, flag+"=") {
 			return true
+		}
+		for i := range spec.Aliases {
+			alias := spec.AliasFlag(i)
+			if arg == alias || strings.HasPrefix(arg, alias+"=") {
+				return true
+			}
 		}
 	}
 	return false

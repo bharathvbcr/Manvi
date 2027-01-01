@@ -4,12 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -143,34 +143,32 @@ func applyUseWithLoader(out io.Writer, loadReg func() (*flags.Registry, error), 
 		_, err := fmt.Fprintln(out, useUsage)
 		return nil, err
 	}
-	fs := flag.NewFlagSet("use", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	asJSON := fs.Bool(clidocs.UseFlagJSON.Name, false, clidocs.UseFlagJSON.Description)
-	model := fs.String(clidocs.UseFlagModel.Name, "", clidocs.UseFlagModel.Description)
-	baseURL := fs.String(clidocs.UseFlagBaseURL.Name, "", clidocs.UseFlagBaseURL.Description)
-	region := fs.String(clidocs.UseFlagRegion.Name, "", clidocs.UseFlagRegion.Description)
-	// The mode may come before or after the flags.
-	var mode string
-	rest := args
-	if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
-		mode, rest = rest[0], rest[1:]
-	}
-	if err := fs.Parse(rest); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			// Asked for, so it is the answer and not a failure.
-			_, werr := fmt.Fprintln(out, useUsage)
-			return nil, werr
-		}
+	values, positional, err := parseInterleavedFlags(args, clidocs.UseFlags)
+	if err != nil {
 		return nil, fmt.Errorf("manvi use: %w\n\n%s", err, useUsage)
 	}
-	if fs.NArg() > 0 {
-		if mode != "" || fs.NArg() > 1 {
-			return nil, fmt.Errorf("manvi use: unexpected %q\n\n%s", strings.Join(fs.Args(), " "), useUsage)
+	var asJSON bool
+	if rawJSON, ok := values[clidocs.UseFlagJSON.Name]; ok {
+		b, parseErr := strconv.ParseBool(rawJSON)
+		if parseErr != nil {
+			return nil, fmt.Errorf("manvi use: invalid boolean value %q for --%s\n\n%s", rawJSON, clidocs.UseFlagJSON.Name, useUsage)
 		}
-		mode = fs.Arg(0)
+		asJSON = b
 	}
-	given := map[string]bool{}
-	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	if len(positional) > 1 {
+		return nil, fmt.Errorf("manvi use: unexpected %q\n\n%s", strings.Join(positional[1:], " "), useUsage)
+	}
+	var mode string
+	if len(positional) == 1 {
+		mode = positional[0]
+	}
+	given := make(map[string]bool, len(values))
+	for name := range values {
+		given[name] = true
+	}
+	model := values[clidocs.UseFlagModel.Name]
+	baseURL := values[clidocs.UseFlagBaseURL.Name]
+	region := values[clidocs.UseFlagRegion.Name]
 	if mode == "help" {
 		_, err := fmt.Fprintln(out, useUsage)
 		return nil, err
@@ -178,13 +176,13 @@ func applyUseWithLoader(out io.Writer, loadReg func() (*flags.Registry, error), 
 	if mode != "" && mode != modeCloud && mode != modeLocal && mode != modeBedrock {
 		return nil, fmt.Errorf("manvi use: %q is not a mode; use 'cloud', 'local', or 'bedrock'\n\n%s", mode, useUsage)
 	}
-	if (given["model"] || given["base-url"] || given["region"]) && mode == "" {
+	if (given[clidocs.UseFlagModel.Name] || given[clidocs.UseFlagBaseURL.Name] || given[clidocs.UseFlagRegion.Name]) && mode == "" {
 		return nil, fmt.Errorf("manvi use: --model, --base-url, and --region go with 'cloud', 'local', or 'bedrock'\n\n%s", useUsage)
 	}
-	if given["base-url"] && mode != modeLocal {
+	if given[clidocs.UseFlagBaseURL.Name] && mode != modeLocal {
 		return nil, fmt.Errorf("manvi use: --base-url goes with 'manvi use local'\n\n%s", useUsage)
 	}
-	if given["region"] && mode != modeBedrock {
+	if given[clidocs.UseFlagRegion.Name] && mode != modeBedrock {
 		return nil, fmt.Errorf("manvi use: --region goes with 'manvi use bedrock'\n\n%s", useUsage)
 	}
 
@@ -195,7 +193,7 @@ func applyUseWithLoader(out io.Writer, loadReg func() (*flags.Registry, error), 
 
 	var written []configPair
 	if mode != "" {
-		pairs, err := useChange(mode, *model, *baseURL, *region, given)
+		pairs, err := useChange(mode, model, baseURL, region, given)
 		if err != nil {
 			return nil, fmt.Errorf("manvi use %s: %w", mode, err)
 		}
@@ -216,7 +214,7 @@ func applyUseWithLoader(out io.Writer, loadReg func() (*flags.Registry, error), 
 	}
 
 	status := useStatusFor(reg)
-	if *asJSON {
+	if asJSON {
 		return written, json.NewEncoder(out).Encode(status)
 	}
 	return written, printUseStatus(out, status, from, len(written) > 0)

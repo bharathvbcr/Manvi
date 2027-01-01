@@ -24,14 +24,21 @@ type CLIFlagSpec struct {
 	Description string
 }
 
-// Flag returns the canonical double-dash spelling (e.g. "--mode").
-func (f CLIFlagSpec) Flag() string {
-	return "--" + f.Name
+func flagToken(name string) string {
+	if len(name) == 1 {
+		return "-" + name
+	}
+	return "--" + name
 }
 
-// AliasFlag returns the double-dash spelling of alias index i.
+// Flag returns the canonical flag spelling (e.g. "--mode" or "-p").
+func (f CLIFlagSpec) Flag() string {
+	return flagToken(f.Name)
+}
+
+// AliasFlag returns the canonical flag spelling of alias index i (e.g. "-p" or "--permission-mode").
 func (f CLIFlagSpec) AliasFlag(i int) string {
-	return "--" + f.Aliases[i]
+	return flagToken(f.Aliases[i])
 }
 
 // Syntax formats the flag for CLI syntax tables (e.g. "[--mode MODE|--permission-mode MODE]").
@@ -55,10 +62,11 @@ func (f CLIFlagSpec) Syntax(escapePipe bool) string {
 }
 
 func formatFlagSpelling(name, value string) string {
+	tok := flagToken(name)
 	if value == "" {
-		return "--" + name
+		return tok
 	}
-	return "--" + name + " " + value
+	return tok + " " + value
 }
 
 // FormatFlagsSyntax joins a slice of CLIFlagSpecs into a space-separated syntax string.
@@ -95,6 +103,40 @@ var UseModes = []string{"cloud", "local", "bedrock"}
 
 // Shared CLI flag specifications for commands with dedicated flag parsers.
 var (
+	TUIFlagPrompt = CLIFlagSpec{
+		Name:        "prompt",
+		Aliases:     []string{"p"},
+		Value:       "TEXT",
+		Description: "Initial prompt to submit once the TUI opens",
+	}
+	TUIFlagContinue = CLIFlagSpec{
+		Name:        "continue",
+		Aliases:     []string{"c"},
+		Description: "Resume the most recent saved session",
+	}
+	TUIFlagResume = CLIFlagSpec{
+		Name:        "resume",
+		Value:       "ID",
+		Description: "Resume a saved session by id or unique prefix",
+	}
+	TUIFlagPermissionMode = CLIFlagSpec{
+		Name:        "permission-mode",
+		Value:       "MODE",
+		Description: "Starting permission mode (plan, ask, auto, full-access)",
+	}
+	TUIFlagMode = CLIFlagSpec{
+		Name:        "mode",
+		Value:       "MODE",
+		Description: "Alias for --permission-mode",
+	}
+	TUIFlags = []CLIFlagSpec{
+		TUIFlagPrompt,
+		TUIFlagContinue,
+		TUIFlagResume,
+		TUIFlagPermissionMode,
+		TUIFlagMode,
+	}
+
 	UseFlagJSON = CLIFlagSpec{
 		Name:        "json",
 		Description: "print the status as JSON",
