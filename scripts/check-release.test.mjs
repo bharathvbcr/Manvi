@@ -327,11 +327,35 @@ describe("workflow", () => {
       verifyYaml: readFileSync(path.join(REPO_ROOT, ".github", "workflows", "verify.yml"), "utf8"),
       nightlyVerifyYaml: readFileSync(path.join(REPO_ROOT, ".github", "workflows", "nightly-verify.yml"), "utf8"),
       rollbackYaml: readFileSync(path.join(REPO_ROOT, ".github", "workflows", "rollback-release.yml"), "utf8"),
+      pinParityYaml: readFileSync(path.join(REPO_ROOT, ".github", "workflows", "pin-parity.yml"), "utf8"),
+      scorecardYaml: readFileSync(path.join(REPO_ROOT, ".github", "workflows", "scorecard.yml"), "utf8"),
       publishScript: readFileSync(path.join(REPO_ROOT, "scripts", "release-publish.sh"), "utf8"),
       buildScript: readFileSync(path.join(REPO_ROOT, "scripts", "release-build.sh"), "utf8"),
       toolVersionsEnv: readFileSync(path.join(REPO_ROOT, "scripts", "tool-versions.env"), "utf8"),
     };
     assert.deepEqual(workflowProblems(current), []);
+    for (const [field, label] of [
+      ["verifyYaml", "verify.yml"],
+      ["pinParityYaml", "pin-parity.yml"],
+      ["scorecardYaml", "scorecard.yml"],
+    ]) {
+      const cancelsAll = workflowProblems({
+        ...current,
+        [field]: current[field].replace(/cancel-in-progress:\s*.+/, "cancel-in-progress: true"),
+      });
+      assert.ok(
+        cancelsAll.some((line) => line.includes(label) && line.includes("cancel-in-progress: true")),
+        `${label}: ${cancelsAll.join("\n")}`,
+      );
+    }
+    const scorecardNoCancelFalse = workflowProblems({
+      ...current,
+      scorecardYaml: current.scorecardYaml.replace(/cancel-in-progress:\s*false/, ""),
+    });
+    assert.ok(
+      scorecardNoCancelFalse.some((line) => line.includes("scorecard.yml") && line.includes("cancel-in-progress: false")),
+      scorecardNoCancelFalse.join("\n"),
+    );
     const rustDrift = workflowProblems({
       ...current,
       releaseYaml: current.releaseYaml.replace(/RUST_TOOLCHAIN:\s*"[^"]+"/, 'RUST_TOOLCHAIN: "1.99.0"'),
