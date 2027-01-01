@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "serve"
+  ],
+  "summary": "manvi serve's scheduler now watches sessions.sqlite and sessions.sqlite-wal for external TUI fallback writes while idle, keeps a 30s safety-net timer, bounds overdue catch-up through a slot-aware worker pool with per-session serialization, and releases execution slots while turns are parked on operator approval."
+}
