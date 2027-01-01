@@ -6,6 +6,7 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"io/fs"
 	"path"
 	"slices"
 	"strings"
@@ -25,12 +26,13 @@ const (
 	prCallerCheck         = "devmap_diff_check"
 	prCallerFindingPrefix = "devmap-diff-check-"
 
-	prCallersNoBlast     = "devmap_blast_not_used"
-	prCallersUnsupported = "devmap_unsupported"
-	prCallersOtherIndex  = "devmap_generation_moved"
-	prCallersTruncated   = "diff_check_truncated"
-	prCallersSeedsCapped = "devmap_seeds_capped"
-	prCallersRenamedFile = "diff_check_renamed_file"
+	prCallersNoBlast        = "devmap_blast_not_used"
+	prCallersUnsupported    = "devmap_unsupported"
+	prCallersOtherIndex     = "devmap_generation_moved"
+	prCallersTruncated      = "diff_check_truncated"
+	prCallersSeedsCapped    = "devmap_seeds_capped"
+	prCallersRenamedFile    = "diff_check_renamed_file"
+	prCallersFileUnreadable = "diff_check_file_unreadable"
 
 	// prDevmapRemovedSites is how many uses of a removed name DevMap reads. It
 	// filters them after that and does not say when there were more.
@@ -129,9 +131,8 @@ func (m *PRReviewModule) runCallerCheck(ctx context.Context, root, mergeBase, he
 		return prCallerView{notRun: prgate.DiffCheckErrUnavailable}
 	}
 	return prUntouchedCallers(diff, impact.blast, &prCallerSource{ctx: ctx, lines: prWrittenLines(string(change)), files: map[string]*prCallerFile{},
-		read: func(p string) []byte {
-			text, _ := readPRFileAtCommit(ctx, root, headSHA, p, "path", maxPRHeadFileBytes)
-			return text
+		read: func(p string) ([]byte, error) {
+			return readPRFileAtCommit(ctx, root, headSHA, p, "path", maxPRHeadFileBytes)
 		}})
 }
 
@@ -139,10 +140,11 @@ func (m *PRReviewModule) runCallerCheck(ctx context.Context, root, mergeBase, he
 // the head, and the lines it wrote. The check stops with ctx, because a file it
 // could not read would look like one that defines nothing.
 type prCallerSource struct {
-	ctx   context.Context
-	read  func(path string) []byte // nil when the head has no such file
-	lines map[string]map[int]bool  // prWrittenLines of the change
-	files map[string]*prCallerFile
+	ctx        context.Context
+	read       func(path string) ([]byte, error) // fs.ErrNotExist when the head has no such file
+	lines      map[string]map[int]bool           // prWrittenLines of the change
+	files      map[string]*prCallerFile
+	unreadable bool
 	// passed is what the change wrote of the changed files' imports and
 	// exports, once asked for.
 	passed []prImport
@@ -151,9 +153,10 @@ type prCallerSource struct {
 
 // prCallerFile is what a file at the head declares and imports.
 type prCallerFile struct {
-	lines   []string
-	names   map[string]bool
-	imports []prImport
+	lines      []string
+	names      map[string]bool
+	imports    []prImport
+	unreadable bool
 }
 
 // prImport is one import, export or use statement on one line, and whether the
@@ -167,7 +170,14 @@ func (s *prCallerSource) file(p string) *prCallerFile {
 	if f := s.files[p]; f != nil {
 		return f
 	}
-	text := string(s.read(p))
+	raw, err := s.read(p)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		f := &prCallerFile{unreadable: true}
+		s.unreadable = true
+		s.files[p] = f
+		return f
+	}
+	text := string(raw)
 	f := &prCallerFile{lines: strings.Split(text, "\n"), names: prTopLevelNames(text)}
 	for i := 0; i < len(f.lines); i++ {
 		if !prImportWord.get().MatchString(f.lines[i]) {
@@ -245,6 +255,9 @@ func (s *prCallerSource) passedOn(old, name string, changed []mapclient.BlastCha
 // matches a removed name by its spelling alone.
 func (s *prCallerSource) reached(p, name, old string, changed []mapclient.BlastChangedFile, moved bool) bool {
 	f := s.file(p)
+	if f.unreadable {
+		return true
+	}
 	named, fromOld, anyOld := false, false, false
 	for _, im := range f.imports {
 		old := prImportsFrom(im.text, old)
@@ -550,6 +563,9 @@ func prUntouchedCallers(d *mapclient.DiffCheck, blast *mapclient.Blast, src *prC
 	}
 	if unknown && len(out.Findings) == 0 {
 		return prCallerView{notRun: prCallersSeedsCapped}
+	}
+	if src.unreadable {
+		v.gap = cmp.Or(v.gap, prCallersFileUnreadable)
 	}
 	v.diff = &out
 	return v
