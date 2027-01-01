@@ -685,7 +685,14 @@ writeFileSync(process.argv[idx + 1], JSON.stringify({ signed: true }) + "\\n");
     mkdirSync(path.join(root, "manvi"), { recursive: true });
     mkdirSync(path.join(root, "dist"), { recursive: true });
 
-    for (const wf of ["release.yml", "verify.yml", "nightly-verify.yml", "rollback-release.yml"]) {
+    for (const wf of [
+      "release.yml",
+      "verify.yml",
+      "nightly-verify.yml",
+      "rollback-release.yml",
+      "pin-parity.yml",
+      "scorecard.yml",
+    ]) {
       copyFileSync(path.join(REPO_ROOT, ".github", "workflows", wf), path.join(root, ".github", "workflows", wf));
     }
     for (const script of [
