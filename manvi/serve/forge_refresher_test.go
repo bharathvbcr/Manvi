@@ -608,3 +608,77 @@ func TestManagedRunnerCachedErrorTriggersRecoveryProbe(t *testing.T) {
 		return probes.Load() >= 1 && runner.memguardAdmission() == nil
 	}, "cached error did not trigger refresher recovery probe and transition to admitted")
 }
+
+func TestForgeStatusRefresherRespectsEnvProbeTimeoutAndWANLatency(t *testing.T) {
+	binDir := t.TempDir()
+	argsOut := filepath.Join(t.TempDir(), "args.txt")
+	envOut := filepath.Join(t.TempDir(), "env.txt")
+	doneFile := filepath.Join(t.TempDir(), "done")
+	mockBin := filepath.Join(binDir, "forge-route")
+
+	// Simulate a 2.5s WAN probe (exceeding the legacy hardcoded 2s timeout) and
+	// record both CLI arguments and environment variables.
+	script := "#!/bin/sh\n" +
+		"set -eu\n" +
+		"printf '%s\n' \"$*\" > \"" + argsOut + "\"\n" +
+		"env > \"" + envOut + "\"\n" +
+		"sleep 2.5\n" +
+		"touch \"" + doneFile + "\"\n" +
+		"exit 0\n"
+	if err := os.WriteFile(mockBin, []byte(script), 0o700); err != nil { // #nosec G306 -- test stand-in executable
+		t.Fatal(err)
+	}
+
+	t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+	t.Setenv("MANVI_FORGE_PRESSURE_ADMIT", "1")
+	t.Setenv("MANVI_FORGE_ROUTE_BIN", mockBin)
+	t.Setenv("FORGE_ROUTE_PROBE_TIMEOUT", "8s")
+	t.Setenv("FORGE_ROUTE_SSH_MUX", "0")
+	t.Setenv("FORGE_ROUTE_SSH_CONTROL_PERSIST", "45s")
+
+	r := StartForgeStatusRefresher(ForgeRefresherConfig{
+		Interval: time.Hour,
+	})
+	if r == nil {
+		t.Fatal("expected refresher to start")
+	}
+	defer r.Stop()
+
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(doneFile); err == nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if _, err := os.Stat(doneFile); err != nil {
+		t.Fatalf("2.5s WAN probe did not complete (likely cancelled by legacy 2s deadline): %v", err)
+	}
+
+	argsBytes, err := os.ReadFile(argsOut) // #nosec G304 -- test output in t.TempDir
+	if err != nil {
+		t.Fatalf("read args: %v", err)
+	}
+	argsStr := strings.TrimSpace(string(argsBytes))
+	if !strings.Contains(argsStr, "--probe") {
+		t.Fatalf("expected --probe in args, got %q", argsStr)
+	}
+	if strings.Contains(argsStr, "--probe-timeout") {
+		t.Fatalf("refresher must not override FORGE_ROUTE_PROBE_TIMEOUT with --probe-timeout flag, got %q", argsStr)
+	}
+
+	envBytes, err := os.ReadFile(envOut) // #nosec G304 -- test output in t.TempDir
+	if err != nil {
+		t.Fatalf("read env: %v", err)
+	}
+	envStr := string(envBytes)
+	for _, want := range []string{
+		"FORGE_ROUTE_PROBE_TIMEOUT=8s",
+		"FORGE_ROUTE_SSH_MUX=0",
+		"FORGE_ROUTE_SSH_CONTROL_PERSIST=45s",
+	} {
+		if !strings.Contains(envStr, want) {
+			t.Errorf("expected allowlisted %s in probe env, got:\n%s", want, envStr)
+		}
+	}
+}
