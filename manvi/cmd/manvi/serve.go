@@ -754,6 +754,7 @@ func openExternalModules(ctx context.Context, notes io.Writer, declPaths []strin
 		if err != nil {
 			return nil, nil, errors.Join(err, closeAll())
 		}
+		trackExternalModuleSecrets(proxy)
 		proxies = append(proxies, proxy)
 		modules = append(modules, proxy)
 		_, _ = fmt.Fprintf(notes, "manvi serve: loaded external module %q (namespace %s, %d ops)\n", decl.Name, decl.Namespace, len(proxy.Operations()))
