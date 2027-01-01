@@ -255,7 +255,7 @@ func (d prReviewToolDeps) writeReviewSymbol(ctx context.Context, b *strings.Buil
 		}
 	}
 
-	callers, more := d.symbolCallers(ctx, def)
+	callers, more, callerNote := d.symbolCallers(ctx, def)
 	var files []string
 	byFile := map[string][]string{}
 	shown, hiddenSecret := 0, 0
@@ -306,19 +306,27 @@ func (d prReviewToolDeps) writeReviewSymbol(ctx context.Context, b *strings.Buil
 	}
 	var uses []string
 	for _, e := range def.Callees.Items {
-		if e.Kind != "Contains" && len(uses) < maxReviewSymbolEdges && !policy.SecretPathSpelling(e.TargetFile) {
-			name := e.TargetSymbol
-			if e.TargetFile == def.File {
-				_, name, _ = strings.Cut(name, "::")
-			}
-			uses = append(uses, name)
+		if policy.SecretPathSpelling(e.TargetFile) || policy.SecretPathSpelling(extractPathFromSliceRef(e.TargetSymbol)) {
+			hiddenSecret++
+			continue
 		}
+		if e.Kind == "Contains" || len(uses) == maxReviewSymbolEdges {
+			continue
+		}
+		name := e.TargetSymbol
+		if e.TargetFile == def.File {
+			_, name, _ = strings.Cut(name, "::")
+		}
+		uses = append(uses, name)
 	}
 	if len(uses) > 0 {
 		fmt.Fprintf(b, "Uses (%d of %d): %s\n", len(uses), def.Callees.Total, promptList(uses))
 	}
 	if hiddenSecret > 0 {
 		fmt.Fprintf(b, "Note: %d use(s) in secret-bearing files are withheld\n", hiddenSecret)
+	}
+	if callerNote != "" {
+		fmt.Fprintf(b, "Note: %s\n", promptText(callerNote))
 	}
 	// The stop at depth one is what was asked for, not a gap.
 	for _, c := range callers.Honesty.Caveats {
@@ -330,14 +338,21 @@ func (d prReviewToolDeps) writeReviewSymbol(ctx context.Context, b *strings.Buil
 
 // symbolCallers is def's callers, asked for again alone when explore's budget
 // cut them, with the code people run ahead of its tests.
-func (d prReviewToolDeps) symbolCallers(ctx context.Context, def prExploreDef) (prExploreEdges, string) {
-	edges, more := def.Callers, ""
+func (d prReviewToolDeps) symbolCallers(ctx context.Context, def prExploreDef) (prExploreEdges, string, string) {
+	edges, more, note := def.Callers, "", ""
 	if edges.Truncated {
 		budget := min(edges.Total*reviewSymbolEdgeTokens+500, maxReviewSymbolReBudget)
 		if adv, err := d.devmap.Advanced(ctx, mapclient.AdvancedQuery{Kind: mapclient.QueryImpact, Query: def.ID, Depth: 1, Budget: budget}); err == nil {
-			var all prExploreEdges
-			if json.Unmarshal(adv.Data, &all) == nil && len(all.Items) > len(edges.Items) {
-				edges = all
+			if d.index != nil {
+				if why := prSameSnapshot(d.index, adv.Index); why != "" {
+					note = why + ": follow-up caller lookup was ignored"
+				}
+			}
+			if note == "" {
+				var all prExploreEdges
+				if json.Unmarshal(adv.Data, &all) == nil && len(all.Items) > len(edges.Items) {
+					edges = all
+				}
 			}
 		}
 	}
@@ -349,7 +364,7 @@ func (d prReviewToolDeps) symbolCallers(ctx context.Context, def prExploreDef) (
 	} else if n > maxReviewSymbolEdges {
 		more = "; tests listed last"
 	}
-	return edges, more
+	return edges, more, note
 }
 
 // symbolMentions is the numbers of the lines that hold word, by file, at the

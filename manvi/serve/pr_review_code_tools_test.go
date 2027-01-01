@@ -23,17 +23,23 @@ import (
 
 // fakeExplore answers explore by query and impact from impact.
 type fakeExplore struct {
-	explore map[string]string
-	impact  string
-	index   *mapclient.Status
-	asked   []string
+	explore        map[string]string
+	impact         string
+	index          *mapclient.Status
+	impactIndex    *mapclient.Status
+	impactIndexSet bool
+	asked          []string
 }
 
 func (f *fakeExplore) Status(context.Context) (*mapclient.Status, error) { return f.index, nil }
 func (f *fakeExplore) Advanced(_ context.Context, q mapclient.AdvancedQuery) (mapclient.AdvancedResult, error) {
 	f.asked = append(f.asked, string(q.Kind)+" "+q.Query)
 	if q.Kind == mapclient.QueryImpact {
-		return mapclient.AdvancedResult{Data: []byte(f.impact), Index: f.index}, nil
+		idx := f.index
+		if f.impactIndexSet || f.impactIndex != nil {
+			idx = f.impactIndex
+		}
+		return mapclient.AdvancedResult{Data: []byte(f.impact), Index: idx}, nil
 	}
 	d, ok := f.explore[q.Query]
 	if !ok {
@@ -199,6 +205,174 @@ func TestReviewSymbolShowsHeadCodeCallersAndGaps(t *testing.T) {
 	if r := run("a\nb"); !r.IsError {
 		t.Errorf("newline accepted: %+v", r)
 	}
+}
+
+func TestReviewSymbolFiltersCalleeSecretSymbolsAndCountsWithheld(t *testing.T) {
+	root, head := codeToolRepo(t, map[string]string{
+		"a.go": "package a\n\nfunc Run() { Helper() }\nfunc Helper() {}\n",
+		"b.go": "package a\n\nfunc Caller() { Run() }\n",
+	}, nil)
+	defBytes, _ := json.Marshal(map[string]any{
+		"definitions": map[string]any{
+			"total":      1,
+			"resolution": "Available",
+			"items": []map[string]any{{
+				"id":          "a.go::Run",
+				"symbol_name": "Run",
+				"file_path":   "a.go",
+				"kind":        "Function",
+				"span":        [2]int{3, 3},
+				"callers": map[string]any{
+					"total":     2,
+					"truncated": false,
+					"items": []map[string]any{
+						{"source_file": "b.go", "source_symbol": "b.go::Caller", "edge_kind": "Calls", "confidence": 1},
+						{"source_file": ".env", "source_symbol": ".env::Init", "edge_kind": "Calls", "confidence": 1},
+					},
+				},
+				"callees": map[string]any{
+					"total": 3,
+					"items": []map[string]any{
+						{"target_file": "a.go", "target_symbol": "a.go::Helper", "edge_kind": "Calls", "confidence": 1},
+						// Non-secret target_file, but secret path embedded in target_symbol.
+						{"target_file": "a.go", "target_symbol": ".env::SecretKey", "edge_kind": "Calls", "confidence": 1},
+						// Secret target_file directly.
+						{"target_file": "config/.env.prod", "target_symbol": "LoadSecret", "edge_kind": "Calls", "confidence": 1},
+					},
+				},
+			}},
+		},
+	})
+	idx := &mapclient.Status{DBPath: "db", GenerationID: 3}
+	dm := &fakeExplore{index: idx, explore: map[string]string{"Run": string(defBytes)}}
+	reg, err := buildPRReviewToolRegistry(bus.New(), prReviewToolDeps{
+		files:     newPRHeadFiles(root, head, keepText),
+		atHead:    true,
+		index:     idx,
+		devmap:    dm,
+		allowance: 1 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := reg.Run(t.Context(), tools.Call{Name: toolReviewSymbol, Arguments: []byte(`{"name":"Run"}`)})
+	if r.IsError {
+		t.Fatalf("unexpected error: %s", r.Text)
+	}
+	if strings.Contains(r.Text, "SecretKey") || strings.Contains(r.Text, ".env") || strings.Contains(r.Text, "LoadSecret") {
+		t.Errorf("secret callee leaked in output:\n%s", r.Text)
+	}
+	if !strings.Contains(r.Text, "Uses (1 of 3): Helper") {
+		t.Errorf("expected non-secret callee Helper in output:\n%s", r.Text)
+	}
+	if !strings.Contains(r.Text, "Note: 3 use(s) in secret-bearing files are withheld") {
+		t.Errorf("expected 3 withheld uses (1 caller + 2 callees) in output:\n%s", r.Text)
+	}
+}
+
+func TestReviewSymbolChecksImpactSnapshot(t *testing.T) {
+	root, head := codeToolRepo(t, map[string]string{
+		"a.go": "package a\n\nfunc Lock() {}\n",
+		"b.go": "package a\n\nfunc B() { Lock() }\n",
+		"c.go": "package a\n\nfunc C() { Lock() }\n",
+	}, nil)
+	defBytes, _ := json.Marshal(map[string]any{
+		"definitions": map[string]any{
+			"total":      1,
+			"resolution": "Available",
+			"items": []map[string]any{{
+				"id":          "a.go::Lock",
+				"symbol_name": "Lock",
+				"file_path":   "a.go",
+				"kind":        "Function",
+				"span":        [2]int{3, 3},
+				"callers": map[string]any{
+					"total":     2,
+					"truncated": true,
+					"items": []map[string]any{
+						{"source_file": "b.go", "source_symbol": "b.go::B", "edge_kind": "Calls", "confidence": 1},
+					},
+				},
+				"callees": map[string]any{"items": []any{}, "total": 0},
+			}},
+		},
+	})
+	impactJSON := `{"items":[{"source_file":"b.go","source_symbol":"b.go::B","edge_kind":"Calls","confidence":1},{"source_file":"c.go","source_symbol":"c.go::C","edge_kind":"Calls","confidence":1}],"total":2,"truncated":false}`
+	idx := &mapclient.Status{DBPath: "db", GenerationID: 3}
+
+	runCase := func(t *testing.T, dm *fakeExplore) tools.Result {
+		t.Helper()
+		reg, err := buildPRReviewToolRegistry(bus.New(), prReviewToolDeps{
+			files:     newPRHeadFiles(root, head, keepText),
+			atHead:    true,
+			index:     idx,
+			devmap:    dm,
+			allowance: 1 << 20,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := reg.Run(t.Context(), tools.Call{Name: toolReviewSymbol, Arguments: []byte(`{"name":"Lock"}`)})
+		if r.IsError {
+			t.Fatalf("unexpected error: %s", r.Text)
+		}
+		return r
+	}
+
+	t.Run("mismatched generation rejected", func(t *testing.T) {
+		dm := &fakeExplore{
+			index:       idx,
+			impactIndex: &mapclient.Status{DBPath: "db", GenerationID: 4},
+			explore:     map[string]string{"Lock": string(defBytes)},
+			impact:      impactJSON,
+		}
+		r := runCase(t, dm)
+		if strings.Contains(r.Text, "c.go:") {
+			t.Errorf("mismatched-generation caller c.go should not be merged:\n%s", r.Text)
+		}
+		if !strings.Contains(r.Text, toolReviewGrep) {
+			t.Errorf("expected %s hint to be preserved:\n%s", toolReviewGrep, r.Text)
+		}
+		if !strings.Contains(r.Text, "Note: DevMap answered from index generation 4") {
+			t.Errorf("expected snapshot-mismatch warning note:\n%s", r.Text)
+		}
+	})
+
+	t.Run("nil impact index rejected", func(t *testing.T) {
+		dm := &fakeExplore{
+			index:          idx,
+			impactIndex:    nil,
+			impactIndexSet: true,
+			explore:        map[string]string{"Lock": string(defBytes)},
+			impact:         impactJSON,
+		}
+		r := runCase(t, dm)
+		if strings.Contains(r.Text, "c.go:") {
+			t.Errorf("nil-index caller c.go should not be merged:\n%s", r.Text)
+		}
+		if !strings.Contains(r.Text, toolReviewGrep) {
+			t.Errorf("expected %s hint to be preserved:\n%s", toolReviewGrep, r.Text)
+		}
+		if !strings.Contains(r.Text, "Note: DevMap did not say which index answered") {
+			t.Errorf("expected nil-index snapshot warning note:\n%s", r.Text)
+		}
+	})
+
+	t.Run("same generation expanded", func(t *testing.T) {
+		dm := &fakeExplore{
+			index:       idx,
+			impactIndex: &mapclient.Status{DBPath: "db", GenerationID: 3},
+			explore:     map[string]string{"Lock": string(defBytes)},
+			impact:      impactJSON,
+		}
+		r := runCase(t, dm)
+		if !strings.Contains(r.Text, "c.go: C") {
+			t.Errorf("expected expanded caller c.go: C in output:\n%s", r.Text)
+		}
+		if strings.Contains(r.Text, "Note: DevMap") {
+			t.Errorf("unexpected snapshot warning note on matching generation:\n%s", r.Text)
+		}
+	})
 }
 
 func TestReviewToolAllowanceIsSpentOnceForAllTools(t *testing.T) {
