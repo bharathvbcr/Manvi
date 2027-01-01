@@ -86,6 +86,13 @@ type Deps struct {
 	// MANVI_FORGE_OFFLOAD_TIMEOUT and falls back to 45 minutes. Local
 	// non-offloaded commands keep the 5-minute local timeout.
 	ForgeOffloadTimeout time.Duration
+	// ForgeOffloadOutput, when non-nil, receives live combined stdout/stderr
+	// chunks from forge-route as bytes arrive. Write errors from this sink are
+	// ignored so a broken consumer never aborts the offloaded run. The bytes are
+	// raw: they have not been through the tool pipeline's credential scrubber,
+	// so a host that shows or stores them scrubs them first. Nothing in this
+	// repository sets it yet.
+	ForgeOffloadOutput io.Writer
 	// LeaseBrokerSock overrides the Unix socket path of the Mac host build-slot
 	// lease broker (speaking forge-sched's internal/lease v1 protocol). When
 	// empty, Manvi checks MANVI_LEASE_SOCK then FORGE_MAC_LEASE_SOCK. When
@@ -98,8 +105,13 @@ type Deps struct {
 	// via FORGE_ROUTE_STATE_FILE for forge-route, and local execution in
 	// exec_tools.go clamps build parallelism during elevated or severe pressure.
 	PressureSnapshot func() (PressureSnapshot, bool)
-	Store            *store.Client
-	Gate             *gate.Gate
+	// RuntimeState supplies a unified read-only runtime snapshot (host
+	// pressure, Forge occupancy, lease contention, active runs, and blocking
+	// prompts) for devcouncil_runtime_state without performing synchronous SSH
+	// or network I/O. When nil, devcouncil_runtime_state fails closed.
+	RuntimeState func(ctx context.Context) (RuntimeStateSnapshot, error)
+	Store        *store.Client
+	Gate         *gate.Gate
 	// Root is the repository the tools read and write inside.
 	Root string
 	// LeaseTTL is how long a checkout lasts before it must be renewed.
@@ -541,7 +553,7 @@ func (r *Registry) Tools() []tools.Tool {
 			Schema: schema("devcouncil_exec_command",
 				"Execute a shell command inside the repository. Requires an active task lease. "+
 					"Commands pass the command policy gate before execution.",
-				`{"type":"object","properties":{"command":{"type":"string","description":"shell command to run"}},"required":["command"],"additionalProperties":false}`),
+				`{"type":"object","properties":{"command":{"type":"string","description":"shell command to run"},"artifacts":{"type":"array","items":{"type":"string"},"description":"optional repo-relative artifact paths or globs to retrieve when offloaded to Forge"}},"required":["command"],"additionalProperties":false}`),
 			Group:   tools.GroupCore,
 			Handler: r.execCommand,
 		},
@@ -617,6 +629,15 @@ func (r *Registry) Tools() []tools.Tool {
 		},
 
 		// --- evidence ---
+		{
+			Schema: schema("devcouncil_runtime_state",
+				"Inspect unified runtime state: host resource pressure, cached Forge slot and queue occupancy, "+
+					"lease contention, active run queues, and blocking prompts. Read-only; performs no network or SSH I/O.",
+				`{"type":"object","properties":{},"additionalProperties":false}`),
+			ReadOnly: true,
+			Group:    tools.GroupCore,
+			Handler:  r.runtimeState,
+		},
 		sharedTool(tools.Tool{
 			Schema: schema("devcouncil_get_diff",
 				"Show the working-tree changes for the current task, with the files each touches.",

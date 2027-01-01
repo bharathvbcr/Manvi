@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -23,6 +24,8 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
+	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
+	"github.com/bharathvbcr/Manvi/manvi/internal/filelock"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"mvdan.cc/sh/v3/expand"
 	"mvdan.cc/sh/v3/syntax"
@@ -1965,6 +1968,18 @@ type CommandCheckParams struct {
 	// names, and enforce_allowlist, secret_gate and allowed_push_branch apply
 	// as they do without it.
 	HostArgv []string `json:"host_argv,omitempty"`
+	// ApprovalTicket is an optional Ed25519-signed, single-use human approval
+	// ticket authorizing a remote pull-request write (`gh pr create`,
+	// `gh pr review`, `gh pr merge`, `gh pr close`, or mutating `gh api /pulls/...`).
+	// Evaluated only after org policy bundles, SecretGate, AllowedPushBranch,
+	// and force-push checks pass.
+	ApprovalTicket *policy.ApprovalTicket `json:"approval_ticket,omitempty"`
+	// PRHeadOID is the pull request's head commit as the host sees it now, a full
+	// SHA. An approval ticket signs the head it was given for. `gh pr merge` pins
+	// that head itself; no other `gh pr` command can, so for those this is what
+	// the signed head is compared with, and a difference refuses the command.
+	// Without it the signed head is not compared, and the allow says so.
+	PRHeadOID string `json:"pr_head_oid,omitempty"`
 }
 
 // SecretGateReport describes a secret-scan verdict produced by an external
@@ -2019,8 +2034,9 @@ func (s *Server) checkFile(p FileCheckParams) (policy.Decision, *Error) {
 // and a host that was told a path is refused must not be told the command that
 // writes it is fine.
 //
-// Its gates leave Matcher nil, so fnmatch decides every pattern question:
-// the one production matcher (DevCouncil's docs/gusset-candidates.md).
+// On cgo-enabled Unix builds, its gates use the linked Gusset matcher (and fail
+// closed on engine errors or poisoned handles); on !cgo or Windows builds
+// Matcher is nil and Go fnmatch decides every pattern question.
 func (s *Server) evaluateHostWrite(
 	root, path string,
 	op dc.Operation,
@@ -2030,6 +2046,17 @@ func (s *Server) evaluateHostWrite(
 	return s.judgeHostWrite(root, op, scope, func(gate policy.FileGate, task *dc.Task) policy.Decision {
 		return gate.EvaluateFileChange(path, task, op, internal)
 	})
+}
+
+// policyMatcher returns the pattern matcher for host policy gates. On
+// cgo-enabled Unix builds this is the linked Gusset engine (draining its Rust
+// log ring to diagnostics on error); on !cgo or Windows builds it is nil so
+// policy gates ask Go fnmatch.
+func (s *Server) policyMatcher() policy.Matcher {
+	if s.matcher != nil {
+		return s.matcher
+	}
+	return gussetcheck.MatcherWithLogWriter(s.diagnostics)
 }
 
 // judgeHostWrite asks judge about one write with the host's gate and scope, and
@@ -2053,6 +2080,7 @@ func (s *Server) judgeHostWrite(
 		AllowSameDir:        s.allowSameDir,
 		HardRules:           s.hardRules,
 		OrgForbiddenChanges: s.activeOrgForbiddenChanges(),
+		Matcher:             s.policyMatcher(),
 	}
 	d := judge(fileGate, task)
 	s.recordDegraded(d.Degraded)
@@ -2237,11 +2265,19 @@ func findCodeGraphArtifact(root string) (string, os.FileInfo) {
 	return "", nil
 }
 
+// CheckCommand evaluates one command through the policy.check.command gate.
+// In-process hosts (such as Jarvis) call this method so host-plane script
+// execution shares the exact Bash AST, redirect, secret-gate, and host-argv
+// rules exposed on the NDJSON serve wire.
+func (s *Server) CheckCommand(p CommandCheckParams) (policy.Decision, *Error) {
+	return s.checkCommand(context.Background(), p)
+}
+
 // checkCommand evaluates one command: by the ordinary rules, and then, for a
 // command the host built itself that they refuse only for its form, by the
 // table of host commands.
-func (s *Server) checkCommand(p CommandCheckParams) (policy.Decision, *Error) {
-	d, err := s.checkCommandLine(p)
+func (s *Server) checkCommand(ctx context.Context, p CommandCheckParams) (policy.Decision, *Error) {
+	d, err := s.checkCommandLine(ctx, p)
 	if err != nil || len(p.HostArgv) == 0 || !d.Blocked() || !policy.HostCommandMayWaive(d.Rule) {
 		return d, err
 	}
@@ -2261,7 +2297,7 @@ func (s *Server) checkHostCommand(p CommandCheckParams) (d policy.Decision, shap
 	if p.Root == "" {
 		return policy.Decision{}, ""
 	}
-	cmdGate := policy.CommandGate{HardRules: s.hardRules, Root: p.Root}
+	cmdGate := policy.CommandGate{HardRules: s.hardRules, Root: p.Root, Matcher: s.policyMatcher()}
 	judge := func(path policy.HostPath) policy.Decision {
 		if path.Role == policy.HostPathWrite {
 			return s.judgeHostWrite(p.Root, path.Op, p.Scope, func(gate policy.FileGate, task *dc.Task) policy.Decision {
@@ -2273,6 +2309,7 @@ func (s *Server) checkHostCommand(p CommandCheckParams) (d policy.Decision, shap
 			Subsystems:          s.subsystemsFor(p.Root),
 			HardRules:           s.hardRules,
 			OrgForbiddenChanges: s.activeOrgForbiddenChanges(),
+			Matcher:             s.policyMatcher(),
 		}.EvaluateHostPath(path, p.Scope.task(path.Op))
 		s.recordDegraded(verdict.Degraded)
 		return verdict
@@ -2390,11 +2427,43 @@ func commandPreconditionRefusal(p CommandCheckParams, id string) (policy.Decisio
 	return policy.Decision{}, false
 }
 
+// approvalLedgerLockWait bounds the wait for another server's use of the ledger,
+// which is one read and one small write.
+var approvalLedgerLockWait = 5 * time.Second
+
+// consumeApprovalTicket checks the ticket against the command and records it as
+// used. Several servers can share one ledger file, and the ledger serialises
+// only its own process, so the read, the check and the write happen under a
+// lock beside the file. A ledger that cannot be locked accepts nothing.
+func (s *Server) consumeApprovalTicket(ctx context.Context, p CommandCheckParams) error {
+	if s.ticketLedgerPath != "" {
+		if err := os.MkdirAll(filepath.Dir(s.ticketLedgerPath), 0o700); err != nil {
+			return fmt.Errorf("lock the approval nonce ledger: %w", err)
+		}
+		ctx, cancel := context.WithTimeout(ctx, approvalLedgerLockWait)
+		defer cancel()
+		unlock, err := filelock.Lock(ctx, s.ticketLedgerPath+".lock")
+		if err != nil {
+			return fmt.Errorf("lock the approval nonce ledger: %w", err)
+		}
+		defer unlock()
+	}
+	return s.ticketVerifier.VerifyAndConsumeForCommand(p.ApprovalTicket, p.Command, p.PRHeadOID)
+}
+
+// signedHeadUnchecked reports whether a command that a ticket allowed carries a
+// signed head nobody compared. The verifier lets through only a plain
+// `gh pr <verb>`, a merge only with its head pinned, and a create signs no head.
+func signedHeadUnchecked(p CommandCheckParams) bool {
+	words := strings.Fields(p.Command)
+	return strings.TrimSpace(p.PRHeadOID) == "" && len(words) > 2 && words[2] != "merge" && words[2] != "create"
+}
+
 // checkCommandLine evaluates one command line by the ordinary rules.
-func (s *Server) checkCommandLine(p CommandCheckParams) (policy.Decision, *Error) {
+func (s *Server) checkCommandLine(ctx context.Context, p CommandCheckParams) (policy.Decision, *Error) {
 	// Root is optional on the wire; empty keeps the fail-closed behaviour in
 	// which no absolute path is treated as this tree's own dev CLI.
-	cmdGate := policy.CommandGate{HardRules: s.hardRules, Root: p.Root}
+	cmdGate := policy.CommandGate{HardRules: s.hardRules, Root: p.Root, Matcher: s.policyMatcher()}
 
 	// If an org policy bundle with allowed_commands is active for this session,
 	// enforce it fail-closed before any host allowlist or posture demotion so a
@@ -2423,10 +2492,38 @@ func (s *Server) checkCommandLine(p CommandCheckParams) (policy.Decision, *Error
 	// command.remote_pr_mutation did not read, and that are not allowlisted,
 	// are upgraded to policy.Hard with an explicit refusal reason so
 	// Posture.demote never relaxes them.
+	prMutationDenied := d.Action == policy.Deny && d.Rule == policy.RuleCommandRemotePrMutation
 	if d.Action == policy.Deny && d.Rule == policy.RuleCommandNotAllowed {
 		if reason, blocked := remotePRMutationReason(p.Command); blocked {
 			d.Severity = policy.Hard
 			d.Reason = reason
+			prMutationDenied = true
+		}
+	}
+
+	// Evaluate a signed single-use human approval ticket only after org policy
+	// bundles, SecretGate, AllowedPushBranch, and force-push checks have all
+	// passed, and only when the refusal is a remote PR write denial.
+	if prMutationDenied && p.ApprovalTicket != nil {
+		if s.ticketVerifier == nil {
+			d.Reason = d.Reason + " (approval ticket rejected: no trusted approval public keys configured)"
+		} else if err := s.consumeApprovalTicket(ctx, p); err != nil {
+			d.Reason = fmt.Sprintf("%s (approval ticket rejected: %v)", d.Reason, err)
+		} else {
+			d = policy.Decision{
+				Action:   policy.Allow,
+				Rule:     policy.RuleNone,
+				Severity: policy.None,
+				Reason:   fmt.Sprintf("authorized by signed human approval ticket %s (key %s)", p.ApprovalTicket.TicketID, p.ApprovalTicket.KeyID),
+				Target:   p.Command,
+				TaskID:   id,
+			}
+			// gh can pin a head only for a merge, and this check asks no network,
+			// so for the rest it is compared only when the host said what it is.
+			// Say so, rather than let the allow read as if it had been.
+			if signedHeadUnchecked(p) {
+				d.Reason += "; the signed head commit was not compared with the pull request's current head"
+			}
 		}
 	}
 
@@ -2482,6 +2579,7 @@ func (s *Server) checkCommandLine(p CommandCheckParams) (policy.Decision, *Error
 				Subsystems:          s.subsystemsFor(siblingRoot),
 				HardRules:           s.hardRules,
 				OrgForbiddenChanges: orgForbidden,
+				Matcher:             s.policyMatcher(),
 			}.EvaluateFileChange(target, nil, op, false)
 			s.recordDegraded(d.Degraded)
 			if d.Blocked() && d.Severity == policy.Hard {

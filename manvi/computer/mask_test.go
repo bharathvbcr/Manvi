@@ -154,3 +154,44 @@ func TestFailedApprovalCaptureKeepsTheLastReviewedDigest(t *testing.T) {
 		t.Fatalf("a digested result did not become the reviewed one: %x", got)
 	}
 }
+
+// The broker masks what it knows before it reads the pixels, but it does not know
+// which controls this policy protects. Text it recognized over one of them says
+// in its name what the control shows.
+func TestRecognizedTextOverAProtectedControlIsHidden(t *testing.T) {
+	policy := EffectivePolicy(nil, PrivacyPolicy{SensitiveTargets: []Selector{{Role: "text_field", Name: "Card"}}}, nil)
+	ocr := func(id, text string, b *Bounds) Node {
+		return Node{ID: id, Role: "text", Name: text, Source: ocrTextSource, Bounds: b}
+	}
+	card := Node{ID: "card", Role: "text_field", Name: "Card", Bounds: &Bounds{10, 10, 40, 20}}
+	texts := []Node{
+		ocr("inside", "on file 4242", &Bounds{12, 12, 20, 10}),
+		ocr("edge", "expires 09/31", &Bounds{45, 15, 100, 10}), // mostly outside
+		ocr("elsewhere", "Total", &Bounds{100, 100, 40, 10}),
+		ocr("nowhere", "Unplaced", nil),
+	}
+	want := []string{redactedText, redactedText, "Total", redactedText}
+	for _, frame := range []struct {
+		name  string
+		nodes []Node
+		skip  int
+	}{
+		{"with the control", append([]Node{card}, texts...), 1},
+		{"after it was seen", texts, 0}, // the tree says nothing now, the pixels still may
+	} {
+		nodes, _ := policy.redactNodes(frame.nodes)
+		for i, n := range nodes[frame.skip:] {
+			if n.Name != want[i] {
+				t.Errorf("%s: %s says %q, want %q", frame.name, n.ID, n.Name, want[i])
+			}
+		}
+	}
+	// A wide line of text is not a control: what it covers beside one stays readable.
+	if nodes, _ := policy.redactNodes([]Node{ocr("beside", "Help", &Bounds{100, 15, 20, 10})}); nodes[0].Name != "Help" {
+		t.Errorf("the protected area grew to %q", nodes[0].Name)
+	}
+	// With nothing protected, nothing is hidden, placed or not.
+	if nodes, _ := EffectivePolicy(nil, PrivacyPolicy{}, nil).redactNodes(texts); nodes[0].Name != "on file 4242" || nodes[3].Name != "Unplaced" {
+		t.Errorf("hidden without a protected control: %+v", nodes)
+	}
+}

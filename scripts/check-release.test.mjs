@@ -325,6 +325,7 @@ describe("workflow", () => {
     const current = {
       releaseYaml: readFileSync(path.join(REPO_ROOT, ".github", "workflows", "release.yml"), "utf8"),
       verifyYaml: readFileSync(path.join(REPO_ROOT, ".github", "workflows", "verify.yml"), "utf8"),
+      nightlyVerifyYaml: readFileSync(path.join(REPO_ROOT, ".github", "workflows", "nightly-verify.yml"), "utf8"),
       rollbackYaml: readFileSync(path.join(REPO_ROOT, ".github", "workflows", "rollback-release.yml"), "utf8"),
       publishScript: readFileSync(path.join(REPO_ROOT, "scripts", "release-publish.sh"), "utf8"),
       buildScript: readFileSync(path.join(REPO_ROOT, "scripts", "release-build.sh"), "utf8"),
@@ -343,7 +344,7 @@ describe("workflow", () => {
     assert.ok(nodeDrift.some((line) => line.includes("node-version") && line.includes("tool-versions.env")));
     for (const [field, label] of [
       ["releaseYaml", "release.yml"],
-      ["verifyYaml", "verify.yml"],
+      ["nightlyVerifyYaml", "nightly-verify.yml"],
       ["rollbackYaml", "rollback-release.yml"],
     ]) {
       const splitSecret = workflowProblems({
@@ -355,6 +356,38 @@ describe("workflow", () => {
         `${label}: ${splitSecret.join("\n")}`,
       );
     }
+    const missingNightlyCreds = workflowProblems({
+      ...current,
+      nightlyVerifyYaml: current.nightlyVerifyYaml.replace("persist-credentials: false", ""),
+    });
+    assert.ok(
+      missingNightlyCreds.some((line) => line.includes("nightly-verify.yml") && line.includes("persist-credentials")),
+      missingNightlyCreds.join("\n"),
+    );
+
+    const topIdToken = workflowProblems({
+      ...current,
+      releaseYaml: current.releaseYaml.replace("permissions:\n  contents: read", "permissions:\n  contents: read\n  id-token: write"),
+    });
+    assert.ok(topIdToken.some((line) => line.includes("id-token: write at the top level")), topIdToken.join("\n"));
+
+    const noPublishIdToken = workflowProblems({
+      ...current,
+      releaseYaml: current.releaseYaml.replace(/\n\s+id-token:\s*write\b/, ""),
+    });
+    assert.ok(noPublishIdToken.some((line) => line.includes("publish job does not grant id-token: write")), noPublishIdToken.join("\n"));
+
+    const unpinnedCosign = workflowProblems({
+      ...current,
+      releaseYaml: current.releaseYaml.replace(/sigstore\/cosign-installer@[0-9a-f]{40}/, "sigstore/cosign-installer@v4.1.4"),
+    });
+    assert.ok(unpinnedCosign.some((line) => line.includes("SHA-pinned sigstore/cosign-installer")), unpinnedCosign.join("\n"));
+
+    const noSignBlob = workflowProblems({
+      ...current,
+      publishScript: current.publishScript.replaceAll("cosign sign-blob --yes --bundle", "echo skipped"),
+    });
+    assert.ok(noSignBlob.some((line) => line.includes("cosign sign-blob --yes --bundle")), noSignBlob.join("\n"));
   });
 });
 
@@ -656,12 +689,35 @@ describe("fetch-modules --link-main", () => {
 
 describe("verify gate", () => {
   const SHA = "a".repeat(40);
-  /** Runs release-verify-gate.sh with a fake `gh` that prints rows, or fails. */
-  function gate(rows, { ghFails = false, commit = SHA } = {}) {
+  const run = (id, conclusion, more = {}) => ({
+    databaseId: id, headSha: SHA, event: "push", status: "completed", conclusion, url: `u/${id}`, ...more,
+  });
+  /**
+   * Runs release-verify-gate.sh with a fake `gh` that lists `runs`, or fails. The
+   * fake answers the script's own --json and --jq: it prints the fields the filter
+   * names, in its order, and refuses one --json did not ask for, as gh does.
+   */
+  function gate(runs, { ghFails = false, commit = SHA } = {}) {
     const dir = mkdtempSync(path.join(tmpdir(), "manvi-gate-"));
     tempDirs.push(dir);
-    writeFileSync(path.join(dir, "rows"), rows.map((r) => r.join("\t")).join("\n") + (rows.length ? "\n" : ""));
-    writeFileSync(path.join(dir, "gh"), `#!/bin/sh\n${ghFails ? "exit 1" : `cat "${dir}/rows"`}\n`, { mode: 0o755 });
+    writeFileSync(path.join(dir, "runs.json"), JSON.stringify(runs));
+    writeFileSync(
+      path.join(dir, "gh.cjs"),
+      String.raw`const arg = (name) => process.argv[process.argv.indexOf(name) + 1];
+const asked = arg("--json").split(",");
+const filter = /^\.\[\] \| \[(.*)\] \| @tsv$/.exec(arg("--jq"));
+if (!filter) { console.error("fake gh cannot read this filter: " + arg("--jq")); process.exit(1); }
+const fields = filter[1].split(", ").map((f) => f.slice(1));
+const missing = fields.find((f) => !asked.includes(f));
+if (missing) { console.error("not requested with --json: " + missing); process.exit(1); }
+for (const r of require("./runs.json")) console.log(fields.map((f) => r[f]).join("\t"));
+`,
+    );
+    writeFileSync(
+      path.join(dir, "gh"),
+      `#!/bin/sh\n${ghFails ? "exit 1" : `exec "${process.execPath}" "${dir}/gh.cjs" "$@"`}\n`,
+      { mode: 0o755 },
+    );
     return spawnSync("bash", [path.join(REPO_ROOT, "scripts", "release-verify-gate.sh")], {
       encoding: "utf8",
       env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, RELEASE_COMMIT: commit, GH_REPO: "o/r" },
@@ -669,27 +725,44 @@ describe("verify gate", () => {
   }
 
   it("passes on a completed successful verify run at the commit and prints its url", () => {
-    const out = gate([["11", SHA, "completed", "failure", "u/11"], ["12", SHA, "completed", "success", "u/12"]]);
-    assert.equal(out.status, 0, out.stderr);
-    assert.equal(out.stdout.trim().split("\n").pop(), "u/12");
+    for (const event of ["push", "workflow_dispatch"]) {
+      const out = gate([run("11", "failure"), run("12", "success", { event })]);
+      assert.equal(out.status, 0, out.stderr);
+      assert.equal(out.stdout.trim().split("\n").pop(), "u/12");
+    }
   });
 
   it("refuses a failed, unfinished, other-commit or absent run", () => {
-    for (const rows of [
-      [["1", SHA, "completed", "failure", "u"]],
-      [["1", SHA, "in_progress", "", "u"]],
-      [["1", "b".repeat(40), "completed", "success", "u"]],
+    for (const runs of [
+      [run("1", "failure")],
+      [run("1", "", { status: "in_progress" })],
+      [run("1", "success", { headSha: "b".repeat(40) })],
       [],
     ]) {
-      const out = gate(rows);
-      assert.equal(out.status, 1, JSON.stringify(rows));
+      const out = gate(runs);
+      assert.equal(out.status, 1, JSON.stringify(runs));
       assert.match(out.stderr, /no successful verify run/);
     }
   });
 
+  // A pull request that changes prose only leaves out macOS, Windows and the
+  // DevCouncil-main check (scripts/ci-route.sh) and its run still succeeds.
+  it("refuses a commit whose only green run is a pull request's, and says why", () => {
+    const green = run("2", "success", { event: "pull_request" });
+    for (const runs of [[green], [green, run("1", "failure")], [run("3", "", { status: "in_progress" }), green]]) {
+      const out = gate(runs);
+      assert.equal(out.status, 1, JSON.stringify(runs));
+      assert.match(out.stderr, /no successful verify run/);
+      assert.match(out.stderr, /pull request run/);
+    }
+    const both = gate([green, run("1", "success")]);
+    assert.equal(both.status, 0, both.stderr);
+    assert.equal(both.stdout.trim().split("\n").pop(), "u/1");
+  });
+
   it("refuses when gh itself fails, and a commit that is not a full id", () => {
     assert.equal(gate([], { ghFails: true }).status, 1);
-    assert.equal(gate([["1", SHA, "completed", "success", "u"]], { commit: "main" }).status, 1);
+    assert.equal(gate([run("1", "success")], { commit: "main" }).status, 1);
   });
 });
 

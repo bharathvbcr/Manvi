@@ -95,7 +95,11 @@ func TestPRReviewTriageDoesNotReceiveAnEncodedCredential(t *testing.T) {
 		sent = append(sent, string(raw))
 		return lappi.PRTriageOutcome{Reading: lappi.ModelAnswered, Decision: lappi.PRTriageDecisionPass, Pass: true}
 	}}
+	dm := &countingPRDevmapClient{
+		blastJSON: blastFixture{root: repo, since: base, head: head, complete: true}.json(t),
+	}
 	mod, _ := newFakeBedrockModule(t, `{"summary":"ok","findings":[]}`, triager)
+	mod.Deps.Devmap = func(context.Context, string) DevmapClient { return dm }
 	_, rpcErr := mod.RunPRReview(t.Context(), PRReviewParams{CheckoutPath: repo, BaseSHA: base, HeadSHA: head,
 		Repository: "owner/repo", PullNumber: 7, Title: "Config", DisableDevCouncil: true,
 		EgressConsent:  &PRReviewEgressConsent{Approved: true, Provider: PRReviewEndpointAWSBedrock},

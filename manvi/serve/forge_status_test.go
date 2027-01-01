@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/hosttelemetry"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 )
 
@@ -70,8 +71,8 @@ func TestReadCachedForgeStatus(t *testing.T) {
 			},
 		})
 		st := ReadCachedForgeStatus(p, now, 30*time.Second)
-		if !st.Available || st.Tier != "clear" {
-			t.Fatalf("want clear available, got %+v", st)
+		if !st.Available || st.Tier != "clear" || st.CachedError {
+			t.Fatalf("want clear available with CachedError=false, got %+v", st)
 		}
 	})
 
@@ -102,8 +103,8 @@ func TestReadCachedForgeStatus(t *testing.T) {
 			},
 		})
 		st := ReadCachedForgeStatus(p, now, 30*time.Second)
-		if st.Available || !strings.Contains(st.Reason, "severe") {
-			t.Fatalf("want severe unavailable, got %+v", st)
+		if st.Available || !strings.Contains(st.Reason, "severe") || st.CachedError {
+			t.Fatalf("want severe unavailable with CachedError=false, got %+v", st)
 		}
 	})
 
@@ -113,8 +114,8 @@ func TestReadCachedForgeStatus(t *testing.T) {
 			"error":      "forge unreachable over ssh (exit 255: box offline or booted into Windows)",
 		})
 		st := ReadCachedForgeStatus(p, now, 30*time.Second)
-		if st.Available || !strings.Contains(st.Reason, "Windows") {
-			t.Fatalf("want Windows unavailable, got %+v", st)
+		if st.Available || !strings.Contains(st.Reason, "Windows") || !st.CachedError || st.StaleOrMissing {
+			t.Fatalf("want Windows unavailable with CachedError=true StaleOrMissing=false, got %+v", st)
 		}
 	})
 
@@ -128,8 +129,8 @@ func TestReadCachedForgeStatus(t *testing.T) {
 			},
 		})
 		st := ReadCachedForgeStatus(p, now, 30*time.Second)
-		if st.Available || !strings.Contains(st.Reason, "stale") {
-			t.Fatalf("want stale cache unavailable, got %+v", st)
+		if st.Available || !strings.Contains(st.Reason, "stale") || !st.StaleOrMissing || st.CachedError {
+			t.Fatalf("want stale cache unavailable with StaleOrMissing=true CachedError=false, got %+v", st)
 		}
 	})
 
@@ -150,8 +151,211 @@ func TestReadCachedForgeStatus(t *testing.T) {
 
 	t.Run("missing file unavailable", func(t *testing.T) {
 		st := ReadCachedForgeStatus(filepath.Join(t.TempDir(), "missing.json"), now, 30*time.Second)
+		if st.Available || !st.StaleOrMissing || st.CachedError {
+			t.Fatalf("want missing file unavailable with StaleOrMissing=true CachedError=false, got %+v", st)
+		}
+	})
+
+	t.Run("zero heavy slots with open light slots unavailable", func(t *testing.T) {
+		p := writeForgeCacheFile(t, t.TempDir(), map[string]any{
+			"fetched_at": now.Add(-1 * time.Second),
+			"status": map[string]any{
+				"updated":        now.Add(-2 * time.Second),
+				"tier":           "elevated",
+				"slots_in_force": map[string]int{"heavy": 0, "light": 2},
+				"queue":          []any{},
+			},
+		})
+		st := ReadCachedForgeStatus(p, now, 30*time.Second)
+		if st.Available || !strings.Contains(st.Reason, "0 heavy slots") {
+			t.Fatalf("want unavailable when heavy=0 light=2, got %+v", st)
+		}
+	})
+
+	t.Run("heavy queue ETA exceeding default cap unavailable", func(t *testing.T) {
+		p := writeForgeCacheFile(t, t.TempDir(), map[string]any{
+			"fetched_at": now.Add(-1 * time.Second),
+			"status": map[string]any{
+				"updated":        now.Add(-2 * time.Second),
+				"tier":           "clear",
+				"slots_in_force": map[string]int{"heavy": 1, "light": 2},
+				"class_eta_sec":  map[string]float64{"heavy": 900, "light": 0},
+				"queue":          []any{map[string]any{"id": "q1"}},
+			},
+		})
+		st := ReadCachedForgeStatus(p, now, 30*time.Second)
+		if st.Available || !strings.Contains(st.Reason, "ETA") {
+			t.Fatalf("want unavailable when heavy queue ETA exceeds cap, got %+v", st)
+		}
+	})
+
+	t.Run("heavy queue ETA respects MANVI_FORGE_MAX_WAIT_ETA override", func(t *testing.T) {
+		t.Setenv("MANVI_FORGE_MAX_WAIT_ETA", "60s")
+		p := writeForgeCacheFile(t, t.TempDir(), map[string]any{
+			"fetched_at": now.Add(-1 * time.Second),
+			"status": map[string]any{
+				"updated":        now.Add(-2 * time.Second),
+				"tier":           "clear",
+				"slots_in_force": map[string]int{"heavy": 1, "light": 2},
+				"class_eta_sec":  map[string]float64{"heavy": 90, "light": 0},
+				"queue":          []any{},
+			},
+		})
+		st := ReadCachedForgeStatus(p, now, 30*time.Second)
+		if st.Available || !strings.Contains(st.Reason, "ETA") {
+			t.Fatalf("want unavailable when heavy ETA 90s exceeds 60s override, got %+v", st)
+		}
+	})
+
+	t.Run("low heavy queue ETA admits even when queue length exceeds legacy cap", func(t *testing.T) {
+		queue := make([]any, 8)
+		for i := range queue {
+			queue[i] = map[string]any{"id": "q"}
+		}
+		p := writeForgeCacheFile(t, t.TempDir(), map[string]any{
+			"fetched_at": now.Add(-1 * time.Second),
+			"status": map[string]any{
+				"updated":        now.Add(-2 * time.Second),
+				"tier":           "clear",
+				"slots_in_force": map[string]int{"heavy": 1, "light": 2},
+				"class_eta_sec":  map[string]float64{"heavy": 45, "light": 10},
+				"queue":          queue,
+			},
+		})
+		st := ReadCachedForgeStatus(p, now, 30*time.Second)
+		if !st.Available {
+			t.Fatalf("want available when heavy ETA 45s is within cap despite 8 fast queued jobs, got %+v", st)
+		}
+	})
+
+	t.Run("legacy status without class_eta_sec falls back to queue count cap", func(t *testing.T) {
+		queue := make([]any, 6)
+		for i := range queue {
+			queue[i] = map[string]any{"id": "q"}
+		}
+		p := writeForgeCacheFile(t, t.TempDir(), map[string]any{
+			"fetched_at": now.Add(-1 * time.Second),
+			"status": map[string]any{
+				"updated":        now.Add(-2 * time.Second),
+				"tier":           "clear",
+				"slots_in_force": map[string]int{"heavy": 1, "light": 2},
+				"queue":          queue,
+			},
+		})
+		st := ReadCachedForgeStatus(p, now, 30*time.Second)
+		if st.Available || !strings.Contains(st.Reason, "queue is full") {
+			t.Fatalf("want legacy queue cap refusal when class_eta_sec is omitted, got %+v", st)
+		}
+	})
+}
+
+func TestReadCachedForgeStatusStructuredOccupancy(t *testing.T) {
+	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+
+	t.Run("parses slots queue and redacted CI vs offload running counts", func(t *testing.T) {
+		p := writeForgeCacheFile(t, t.TempDir(), map[string]any{
+			"fetched_at": now.Add(-2 * time.Second),
+			"status": map[string]any{
+				"updated":        now.Add(-3 * time.Second),
+				"tier":           "clear",
+				"slots_in_force": map[string]int{"heavy": 1, "light": 2},
+				"running": []map[string]any{
+					{
+						"id":      "job-ci-1",
+						"class":   "heavy",
+						"gha":     true,
+						"repo":    "private/secret-repo",
+						"command": "SECRET_TOKEN=abc123 make test",
+					},
+					{
+						"id":      "job-ci-2",
+						"class":   "light",
+						"holder":  "forge-ci:DevCouncil",
+						"command": "ci-gate-secret",
+					},
+					{
+						"id":      "job-offload-1",
+						"class":   "light",
+						"account": "sarat",
+						"source":  "offload",
+						"command": "go test ./...",
+					},
+				},
+				"queue": []map[string]any{
+					{"id": "queued-1", "class": "heavy"},
+					{"id": "queued-2", "class": "light"},
+				},
+			},
+		})
+		st := ReadCachedForgeStatus(p, now, 30*time.Second)
+		if !st.Available || st.Tier != "clear" {
+			t.Fatalf("want clear available, got %+v", st)
+		}
+		if st.SlotsInForce["heavy"] != 1 || st.SlotsInForce["light"] != 2 {
+			t.Fatalf("slots_in_force = %+v, want heavy=1 light=2", st.SlotsInForce)
+		}
+		if st.QueueDepth != 2 {
+			t.Fatalf("queue_depth = %d, want 2", st.QueueDepth)
+		}
+		if st.Running.Total != 3 || st.Running.CI != 2 || st.Running.Offload != 1 {
+			t.Fatalf("running = %+v, want total=3 ci=2 offload=1", st.Running)
+		}
+		if st.Running.ByClass["heavy"] != 1 || st.Running.ByClass["light"] != 2 {
+			t.Fatalf("running.by_class = %+v, want heavy=1 light=2", st.Running.ByClass)
+		}
+		raw, err := json.Marshal(st)
+		if err != nil {
+			t.Fatalf("marshal ForgeStatus: %v", err)
+		}
+		encoded := string(raw)
+		for _, secret := range []string{"SECRET_TOKEN", "private/secret-repo", "ci-gate-secret", "job-ci-1", "sarat", "forge-ci:DevCouncil"} {
+			if strings.Contains(encoded, secret) {
+				t.Fatalf("ForgeStatus JSON leaked %q: %s", secret, encoded)
+			}
+		}
+	})
+
+	t.Run("retains occupancy when queue is full or tier is severe", func(t *testing.T) {
+		queue := make([]map[string]any, defaultForgeMaxQueue)
+		for i := range queue {
+			queue[i] = map[string]any{"id": "q"}
+		}
+		p := writeForgeCacheFile(t, t.TempDir(), map[string]any{
+			"fetched_at": now.Add(-1 * time.Second),
+			"status": map[string]any{
+				"updated":        now.Add(-2 * time.Second),
+				"tier":           "elevated",
+				"slots_in_force": map[string]int{"heavy": 1, "light": 0},
+				"running":        []map[string]any{{"class": "heavy", "source": "ci"}},
+				"queue":          queue,
+			},
+		})
+		st := ReadCachedForgeStatus(p, now, 30*time.Second)
 		if st.Available {
-			t.Fatalf("want missing file unavailable, got %+v", st)
+			t.Fatalf("want unavailable when queue is full, got %+v", st)
+		}
+		if st.QueueDepth != defaultForgeMaxQueue {
+			t.Fatalf("queue_depth = %d, want %d", st.QueueDepth, defaultForgeMaxQueue)
+		}
+		if st.Running.Total != 1 || st.Running.CI != 1 || st.Running.Offload != 0 {
+			t.Fatalf("running = %+v, want total=1 ci=1 offload=0", st.Running)
+		}
+		if st.SlotsInForce["heavy"] != 1 {
+			t.Fatalf("slots_in_force = %+v, want heavy=1", st.SlotsInForce)
+		}
+	})
+
+	t.Run("reads committed coherence clear fixture", func(t *testing.T) {
+		fixturePath := filepath.Join("testdata", "coherence", "status_v1_clear.json")
+		st := ReadCachedForgeStatus(fixturePath, now, 30*time.Second)
+		if !st.Available || st.Tier != "clear" {
+			t.Fatalf("want clear available from fixture, got %+v", st)
+		}
+		if st.SlotsInForce["heavy"] != 1 || st.SlotsInForce["light"] != 1 {
+			t.Fatalf("fixture slots_in_force = %+v, want heavy=1 light=1", st.SlotsInForce)
+		}
+		if st.QueueDepth != 0 || st.Running.Total != 0 {
+			t.Fatalf("fixture occupancy = queue:%d running:%+v, want 0", st.QueueDepth, st.Running)
 		}
 	})
 }
@@ -188,13 +392,43 @@ func TestForgeCacheRefusesFutureFetchedAt(t *testing.T) {
 	}
 }
 
+func TestForgeCacheAllowsBoundedUpdatedSkew(t *testing.T) {
+	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		skew time.Duration
+	}{
+		{name: "500ms_ahead", skew: 500 * time.Millisecond},
+		{name: "5s_ahead", skew: 5 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := healthyForgeCache(now)
+			mustForgeStatusMap(t, c)["updated"] = now.Add(tc.skew)
+			p := writeForgeCacheFile(t, t.TempDir(), c)
+			if st := ReadCachedForgeStatus(p, now, 30*time.Second); !st.Available {
+				t.Fatalf("skew=%s: want available, got %+v", tc.skew, st)
+			}
+		})
+	}
+}
+
 func TestForgeCacheRefusesFutureUpdated(t *testing.T) {
-	now := time.Now()
-	c := healthyForgeCache(now)
-	c["status"].(map[string]any)["updated"] = now.Add(time.Second)
-	p := writeForgeCacheFile(t, t.TempDir(), c)
-	if st := ReadCachedForgeStatus(p, now, 30*time.Second); st.Available || !strings.Contains(st.Reason, "future") {
-		t.Fatalf("future updated accepted: %+v", st)
+	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		skew time.Duration
+	}{
+		{name: "5s_plus_1ns_ahead", skew: 5*time.Second + time.Nanosecond},
+		{name: "6s_ahead", skew: 6 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := healthyForgeCache(now)
+			mustForgeStatusMap(t, c)["updated"] = now.Add(tc.skew)
+			p := writeForgeCacheFile(t, t.TempDir(), c)
+			if st := ReadCachedForgeStatus(p, now, 30*time.Second); st.Available || !strings.Contains(st.Reason, "future") {
+				t.Fatalf("skew=%s: future updated accepted: %+v", tc.skew, st)
+			}
+		})
 	}
 }
 
@@ -533,5 +767,258 @@ func TestClaimContinuationAndQueuedDequeueObeyPressureAdmission(t *testing.T) {
 		}
 	default:
 		t.Fatal("queued receipt was not completed")
+	}
+}
+
+func TestForgeRouteSkewedCacheAdmitsUnderWarningPressure(t *testing.T) {
+	srv := startMockMemguardServer(t)
+	root := t.TempDir()
+	st := newFakeMemguardStore("run-forge-skew", root)
+	runner := newTestManagedRunnerWithStore(t, st, nil)
+
+	mg := NewMemguardClient(srv.path, nil)
+	t.Cleanup(func() { _ = mg.Close() })
+	runner.SetMemguardClient(mg)
+	waitUntil(t, mg.Connected, "memguard client did not connect")
+
+	steward := NewHostResourceSteward(HostResourceConfig{SkipInitialSample: true})
+	steward.Observe(calmSample())
+	runner.SetResourceSteward(steward)
+
+	// Drive memguard to warning pressure (level=2) so admission depends on Forge availability.
+	srv.send(t, `{"type":"pressure","level":2,"swap_hot":false,"swap_frac":0.3}`)
+	waitUntil(t, func() bool {
+		lvl, _, _ := mg.PressureState()
+		return lvl == 2
+	}, "client did not observe warning pressure")
+
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	runner.mu.Lock()
+	runner.now = func() time.Time { return now }
+	runner.mu.Unlock()
+
+	t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+	t.Setenv("MANVI_FORGE_PRESSURE_ADMIT", "1")
+
+	cases := []struct {
+		name       string
+		fetchedAt  time.Time
+		updated    time.Time
+		wantAccept bool
+	}{
+		{
+			name:       "1ms_forward_skew_accepted",
+			fetchedAt:  now,
+			updated:    now.Add(time.Millisecond),
+			wantAccept: true,
+		},
+		{
+			name:       "900ms_forward_skew_accepted",
+			fetchedAt:  now,
+			updated:    now.Add(900 * time.Millisecond),
+			wantAccept: true,
+		},
+		{
+			name:       "5s_forward_skew_accepted",
+			fetchedAt:  now,
+			updated:    now.Add(hosttelemetry.MaxCrossHostClockSkew),
+			wantAccept: true,
+		},
+		{
+			name:       "5s_plus_1ns_forward_skew_rejected",
+			fetchedAt:  now,
+			updated:    now.Add(hosttelemetry.MaxCrossHostClockSkew + time.Nanosecond),
+			wantAccept: false,
+		},
+		{
+			name:       "6s_forward_skew_rejected",
+			fetchedAt:  now,
+			updated:    now.Add(hosttelemetry.MaxCrossHostClockSkew + time.Second),
+			wantAccept: false,
+		},
+		{
+			name:       "1ms_future_fetched_at_rejected",
+			fetchedAt:  now.Add(time.Millisecond),
+			updated:    now,
+			wantAccept: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := writeForgeCacheFile(t, t.TempDir(), map[string]any{
+				"fetched_at": tc.fetchedAt,
+				"status": map[string]any{
+					"updated":        tc.updated,
+					"tier":           "clear",
+					"slots_in_force": map[string]int{"heavy": 1, "light": 1},
+					"queue":          []any{},
+				},
+			})
+			t.Setenv("FORGE_ROUTE_CACHE_FILE", p)
+
+			gotStatus := ReadCachedForgeStatus(p, now, defaultForgeCacheMaxAge)
+			gotAdmit := runner.memguardAdmissionFor("prepare")
+			gotSteward := steward.readForgeOffloadStatus(now)
+
+			if tc.wantAccept {
+				if !gotStatus.Available {
+					t.Fatalf("ReadCachedForgeStatus = %+v, want Available=true", gotStatus)
+				}
+				if gotAdmit != nil {
+					t.Fatalf("memguardAdmissionFor = %+v, want admitted (nil)", gotAdmit)
+				}
+				if !strings.HasPrefix(gotSteward, "available") {
+					t.Fatalf("readForgeOffloadStatus = %q, want available", gotSteward)
+				}
+				return
+			}
+
+			if gotStatus.Available || !strings.Contains(gotStatus.Reason, "future") {
+				t.Fatalf("ReadCachedForgeStatus = %+v, want unavailable with future reason", gotStatus)
+			}
+			if gotAdmit == nil || gotAdmit.Code != ErrBusy || !gotAdmit.Retryable {
+				t.Fatalf("memguardAdmissionFor = %+v, want retryable E_BUSY", gotAdmit)
+			}
+			if !strings.Contains(gotSteward, "unavailable") || !strings.Contains(gotSteward, "future") {
+				t.Fatalf("readForgeOffloadStatus = %q, want unavailable with future reason", gotSteward)
+			}
+		})
+	}
+}
+
+func mustForgeStatusMap(t *testing.T, cache map[string]any) map[string]any {
+	t.Helper()
+	st, ok := cache["status"].(map[string]any)
+	if !ok {
+		t.Fatalf("healthyForgeCache status has type %T, want map[string]any", cache["status"])
+	}
+	return st
+}
+
+func TestReadCachedForgeStatusRefusesPausedDrainingAndCILeaseQueue(t *testing.T) {
+	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+
+	t.Run("paused refuses", func(t *testing.T) {
+		c := healthyForgeCache(now)
+		stMap := mustForgeStatusMap(t, c)
+		stMap["paused"] = true
+		stMap["pause_reason"] = "operator maintenance"
+		p := writeForgeCacheFile(t, t.TempDir(), c)
+		got := ReadCachedForgeStatus(p, now, 30*time.Second)
+		if got.Available || !strings.Contains(strings.ToLower(got.Reason), "paused") || !strings.Contains(got.Reason, "operator maintenance") {
+			t.Fatalf("paused cache must be unavailable with pause reason, got %+v", got)
+		}
+	})
+
+	t.Run("draining refuses", func(t *testing.T) {
+		c := healthyForgeCache(now)
+		stMap := mustForgeStatusMap(t, c)
+		stMap["draining"] = true
+		stMap["drain_reason"] = "rebooting into Windows"
+		p := writeForgeCacheFile(t, t.TempDir(), c)
+		got := ReadCachedForgeStatus(p, now, 30*time.Second)
+		if got.Available || !strings.Contains(strings.ToLower(got.Reason), "draining") || !strings.Contains(got.Reason, "rebooting into Windows") {
+			t.Fatalf("draining cache must be unavailable with drain reason, got %+v", got)
+		}
+	})
+
+	t.Run("combined queue plus lease_waiting refuses at maxQueue", func(t *testing.T) {
+		c := healthyForgeCache(now)
+		stMap := mustForgeStatusMap(t, c)
+		stMap["queue"] = []any{
+			map[string]any{"id": "q1"},
+			map[string]any{"id": "q2"},
+		}
+		stMap["leases"] = []any{
+			map[string]any{"id": "l1", "class": "heavy"},
+		}
+		stMap["lease_waiting"] = []any{
+			map[string]any{"class": "heavy"},
+			map[string]any{"class": "heavy"},
+			map[string]any{"class": "heavy"},
+			map[string]any{"class": "heavy"},
+		}
+		p := writeForgeCacheFile(t, t.TempDir(), c)
+		got := ReadCachedForgeStatus(p, now, 30*time.Second)
+		if got.Available || !strings.Contains(got.Reason, "6/6") {
+			t.Fatalf("CI-lease-saturated cache (2 queue + 4 lease_waiting = 6/6) must be unavailable, got %+v", got)
+		}
+	})
+}
+
+func TestManagedRunnerMemguardAdmissionRefusesPausedDrainingAndCISaturatedForge(t *testing.T) {
+	srv := startMockMemguardServer(t)
+	runner := newTestManagedRunnerWithStore(t, newFakeMemguardStore("run-forge-gate", t.TempDir()), nil)
+	mg := NewMemguardClient(srv.path, nil)
+	t.Cleanup(func() { _ = mg.Close() })
+	runner.SetMemguardClient(mg)
+	waitUntil(t, mg.Connected, "memguard client did not connect")
+
+	// Drive memguard to warning pressure (level=2).
+	srv.send(t, `{"type":"pressure","level":2,"swap_hot":false,"swap_frac":0.25}`)
+	waitUntil(t, func() bool {
+		lvl, _, _ := mg.PressureState()
+		return lvl == 2
+	}, "client did not observe warning pressure")
+
+	t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+	t.Setenv("MANVI_FORGE_PRESSURE_ADMIT", "1")
+
+	now := time.Now()
+	makeCache := func(mutate func(st map[string]any)) string {
+		c := healthyForgeCache(now)
+		mutate(mustForgeStatusMap(t, c))
+		return writeForgeCacheFile(t, t.TempDir(), c)
+	}
+
+	cases := []struct {
+		name      string
+		cachePath string
+		wantSub   string
+	}{
+		{
+			name: "paused",
+			cachePath: makeCache(func(st map[string]any) {
+				st["paused"] = true
+				st["pause_reason"] = "thermal check"
+			}),
+			wantSub: "paused",
+		},
+		{
+			name: "draining",
+			cachePath: makeCache(func(st map[string]any) {
+				st["draining"] = true
+				st["drain_reason"] = "kernel upgrade"
+			}),
+			wantSub: "draining",
+		},
+		{
+			name: "ci_lease_saturated",
+			cachePath: makeCache(func(st map[string]any) {
+				st["queue"] = []any{map[string]any{"id": "q1"}}
+				st["lease_waiting"] = []any{
+					map[string]any{"class": "heavy"},
+					map[string]any{"class": "heavy"},
+					map[string]any{"class": "heavy"},
+					map[string]any{"class": "heavy"},
+					map[string]any{"class": "heavy"},
+				}
+			}),
+			wantSub: "queue is full (6/6)",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("FORGE_ROUTE_CACHE_FILE", tc.cachePath)
+			err := runner.memguardAdmissionFor(AdmissionOpLaunch)
+			if err == nil || err.Code != ErrBusy || !err.Retryable {
+				t.Fatalf("memguardAdmissionFor(%s) = %+v, want retryable E_BUSY refusal", tc.name, err)
+			}
+			if !strings.Contains(strings.ToLower(err.Message), strings.ToLower(tc.wantSub)) {
+				t.Fatalf("memguardAdmissionFor(%s) message = %q, want substring %q", tc.name, err.Message, tc.wantSub)
+			}
+		})
 	}
 }

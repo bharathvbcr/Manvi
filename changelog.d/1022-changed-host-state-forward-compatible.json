@@ -1,0 +1,8 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "serve"
+  ],
+  "summary": "Host state and Forge status files with fields this version does not know are read instead of rejected, so memguard and `forge-route` can be upgraded first. An unknown `schema_version` or `kind` is still refused.",
+  "pr": 1022
+}

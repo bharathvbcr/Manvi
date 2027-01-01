@@ -1,0 +1,5 @@
+{
+  "kind": "fixed",
+  "consumers": ["cli"],
+  "summary": "`manvi review` now enforces fail-closed `dcredact` redaction for non-local providers via the shared `prReviewRedactionConfig` helper, matching `manvi serve`, and logs a `WEAKENED` warning to stderr (`notes`) when `MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION` is explicitly enabled."
+}

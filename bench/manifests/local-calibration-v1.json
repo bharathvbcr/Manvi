@@ -1,0 +1,68 @@
+{
+  "external_suite": "manvi-local-tiered",
+  "external_suite_version": "1.0.0",
+  "external_split_id": "local-calibration-v1",
+  "tiers": {
+    "local-calibration": "Bounded single-file Python bugfix tasks calibrated for small CPU or local GPU models to verify tool-calling separation without floor collapse.",
+    "public-fixed": "Canonical fixed public benchmark tasks referenced in-place from bench/tasks/ to preserve reproducible headline comparisons without cherry-picking."
+  },
+  "tasks": [
+    {
+      "name": "cal_clamp_range",
+      "tier": "local-calibration",
+      "setup_dir": "local-calibration-v1-tasks/cal_clamp_range",
+      "timeout": 60,
+      "blurb": "fix numeric range clamping when bounds are inverted or inclusive"
+    },
+    {
+      "name": "cal_parse_kv",
+      "tier": "local-calibration",
+      "setup_dir": "local-calibration-v1-tasks/cal_parse_kv",
+      "timeout": 60,
+      "blurb": "fix KEY=VALUE line parser to preserve '=' inside values and skip comments"
+    },
+    {
+      "name": "cal_dedup_order",
+      "tier": "local-calibration",
+      "setup_dir": "local-calibration-v1-tasks/cal_dedup_order",
+      "timeout": 60,
+      "blurb": "fix order-preserving deduplication with optional case-insensitive matching"
+    },
+    {
+      "name": "binsearch",
+      "tier": "public-fixed",
+      "local_task": "binsearch",
+      "timeout": 120
+    },
+    {
+      "name": "classfix",
+      "tier": "public-fixed",
+      "local_task": "classfix",
+      "timeout": 120
+    },
+    {
+      "name": "cryptic",
+      "tier": "public-fixed",
+      "local_task": "cryptic",
+      "timeout": 120
+    },
+    {
+      "name": "multifile",
+      "tier": "public-fixed",
+      "local_task": "multifile",
+      "timeout": 120
+    },
+    {
+      "name": "navigate",
+      "tier": "public-fixed",
+      "local_task": "navigate",
+      "timeout": 120
+    },
+    {
+      "name": "ttlcache",
+      "tier": "public-fixed",
+      "local_task": "ttlcache",
+      "timeout": 120
+    }
+  ]
+}

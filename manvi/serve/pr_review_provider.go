@@ -88,13 +88,13 @@ func checkPRReviewLoopbackURL(raw string) error {
 	return fmt.Errorf("local base URL %q is not on loopback (127.0.0.0/8, ::1 or localhost)", raw)
 }
 
-// prReviewMetering splits a provider into what is metered and the authority
-// already metering it: a *budget.Provider's Inner and Authority, or p itself
-// and nil. The authority is kept in force by stacking the review's own
-// envelope inside it, never dropped.
-func prReviewMetering(p llm.Provider) (llm.Provider, budget.Authorizer) {
+// prReviewMetering splits a provider into what is metered, the authority
+// already metering it and the prices it meters at: a *budget.Provider's Inner,
+// Authority and price policy, or p itself and nil. The authority is kept in force
+// by stacking the review's own envelope inside it, never dropped.
+func prReviewMetering(p llm.Provider) (llm.Provider, budget.Authorizer, budget.PricePolicy) {
 	if bp, ok := p.(*budget.Provider); ok && bp.Inner != nil {
-		return bp.Inner, bp.Authority()
+		return bp.Inner, bp.Authority(), bp.EffectivePricePolicy()
 	}
-	return p, nil
+	return p, nil, nil
 }

@@ -143,8 +143,8 @@ type prSARIFResult struct {
 // accepted by validatePRSARIFInputs; each is checked again here, and the
 // opened file must be the one checked) and merges
 // privacy-safe `external_sast` findings into gate. On any unreadable, malformed,
-// oversize, or unsupported SARIF file, it fails closed by recording a degraded
-// item and setting Outcome=error / ExitCode=2.
+// oversize, truncated, or unsupported SARIF file, it fails closed by recording a
+// degraded item and setting Outcome=error / ExitCode=2.
 func mergePRGateSARIFInputs(gate *prgate.Report, root string, paths []string) {
 	if gate == nil || len(paths) == 0 {
 		return
@@ -221,7 +221,12 @@ func mergePRGateSARIFInputs(gate *prgate.Report, root string, paths []string) {
 			continue
 		}
 
+		fileResults := 0
+		fileTruncated := false
 		for _, run := range doc.Runs {
+			if fileTruncated {
+				break
+			}
 			tool := sanitizePRSARIFToken(strings.ToLower(run.Tool.Driver.Name), 48)
 			rulesByID := make(map[string]prSARIFRule, len(run.Tool.Driver.Rules))
 			for _, r := range run.Tool.Driver.Rules {
@@ -230,9 +235,6 @@ func mergePRGateSARIFInputs(gate *prgate.Report, root string, paths []string) {
 				}
 			}
 			for _, res := range run.Results {
-				if len(items) >= prSARIFMaxResultsPerFile {
-					break
-				}
 				switch strings.ToLower(strings.TrimSpace(res.Kind)) {
 				case "pass", "notapplicable", "informational":
 					continue
@@ -247,6 +249,11 @@ func mergePRGateSARIFInputs(gate *prgate.Report, root string, paths []string) {
 				}
 				if suppressed {
 					continue
+				}
+				if fileResults >= prSARIFMaxResultsPerFile {
+					addDegraded("sarif_results_truncated", p, "External SARIF input file exceeded the maximum result limit and was truncated.")
+					fileTruncated = true
+					break
 				}
 				ruleID := strings.TrimSpace(res.RuleID)
 				var matchedRule *prSARIFRule
@@ -298,6 +305,7 @@ func mergePRGateSARIFInputs(gate *prgate.Report, root string, paths []string) {
 					path:     redactPRSARIFPath(locPath),
 					line:     locLine,
 				})
+				fileResults++
 			}
 		}
 	}

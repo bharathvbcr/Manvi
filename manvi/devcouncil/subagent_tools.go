@@ -438,13 +438,17 @@ func (r *Registry) invokeSubagents(ctx context.Context, call tools.Call) tools.R
 	// names are reported, so a caller can tell "the role I named" from "a role
 	// this harness has never heard of".
 	var unknownTypes []string
-	hints := r.collectTaskRouterHints(ctx, roles, nil)
+	prompts := make([]string, len(args.Subagents))
+	for i, s := range args.Subagents {
+		prompts[i] = s.Prompt
+	}
+	hints := r.collectTaskRouterHints(ctx, roles, nil, prompts)
 	requests := make([]SubAgentRequest, 0, len(args.Subagents))
 	for i, s := range args.Subagents {
 		if roles[i].Unknown {
 			unknownTypes = append(unknownTypes, s.TypeName)
 		}
-		req := invokeChildRequest(s, roles[i], tiers[i], len(args.Subagents), hints)
+		req := invokeChildRequest(s, roles[i], tiers[i], len(args.Subagents), hints, i)
 		req.Member = members[i]
 		requests = append(requests, req)
 	}
@@ -480,13 +484,13 @@ func ApplyRole(req *SubAgentRequest, def agents.Definition, callerReadOnly bool)
 // placement, already checked against the role's ceiling, or empty; width is how
 // many children this dispatch holds. Built before the fan-out runs so the
 // runner can admit every child against a spend cap before any starts.
-func invokeChildRequest(s invokeRequest, role resolvedRole, tier agents.Tier, width int, hints taskRouterHints) SubAgentRequest {
+func invokeChildRequest(s invokeRequest, role resolvedRole, tier agents.Tier, width int, hints taskRouterHints, index int) SubAgentRequest {
 	def := role.routeDef()
 	req := SubAgentRequest{Label: s.Role, Prompt: s.Prompt, Role: def}
 	role.apply(&req)
 	// The router decides the tier from the role and the dispatch; a caller's
 	// own placement, already held to the role's ceiling, replaces it.
-	routeChildWithTaskRouter(&req, def, tier, width, hints)
+	routeChildWithTaskRouter(&req, def, tier, width, hints, index)
 
 	return req
 }
@@ -532,13 +536,17 @@ func (r *Registry) invokeTask(s invokeRequest, role resolvedRole, req SubAgentRe
 				return inst.AttachInbox(), inst.DetachInbox
 			}
 
-			wt, err := r.provisionChildWorktree(childCtx, workspaceMode, s.Role)
-			if err != nil {
-				return nil, recordFailure(inst, err)
-			}
-			if wt.lease != nil {
-				req.WorktreePath = wt.lease.Path
-				defer wt.ensureReleased(childCtx, r.deps.Workspaces)
+			var wt *childWorktreeState
+			if strings.TrimSpace(req.WorktreePath) == "" {
+				var wtErr error
+				wt, wtErr = r.provisionChildWorktree(childCtx, workspaceMode, s.Role)
+				if wtErr != nil {
+					return nil, recordFailure(inst, wtErr)
+				}
+				if wt.lease != nil {
+					req.WorktreePath = wt.lease.Path
+					defer wt.ensureReleased(childCtx, r.deps.Workspaces)
+				}
 			}
 
 			out, err := runner.RunSubAgent(childCtx, req)
@@ -1366,12 +1374,14 @@ func (r *Registry) spawnSubagents(ctx context.Context, call tools.Call) tools.Re
 		}
 	}
 	readOnlyFlags := make([]bool, len(args.Tasks))
+	prompts := make([]string, len(args.Tasks))
 	for i, t := range args.Tasks {
 		readOnlyFlags[i] = t.ReadOnly
+		prompts[i] = t.Prompt
 	}
-	hints := r.collectTaskRouterHints(ctx, rolesOf, readOnlyFlags)
+	hints := r.collectTaskRouterHints(ctx, rolesOf, readOnlyFlags, prompts)
 	for i, t := range args.Tasks {
-		requests = append(requests, spawnChildRequest(t, rolesOf[i], len(args.Tasks), hints))
+		requests = append(requests, spawnChildRequest(t, rolesOf[i], len(args.Tasks), hints, i))
 	}
 	placements = append(placements, teamPlacements(runner, requests)...)
 	return r.runFanout(ctx, bounds, fanout{
@@ -1400,14 +1410,14 @@ func (r *Registry) spawnSubagents(ctx context.Context, call tools.Call) tools.Re
 // many children this dispatch holds, which the router reads. Built before the
 // fan-out runs so the runner can admit every child against a spend cap before
 // any of them starts.
-func spawnChildRequest(t spawnRequest, role resolvedRole, width int, hints taskRouterHints) SubAgentRequest {
+func spawnChildRequest(t spawnRequest, role resolvedRole, width int, hints taskRouterHints, index int) SubAgentRequest {
 	// A task may name a role, which is what lets one fan-out put a planner on
 	// one model and its workers on another. A task that names none keeps the
 	// placement this tool has always had: the parent's.
 	def := role.routeDef()
 	req := SubAgentRequest{Label: t.Label, Prompt: t.Prompt, TaskID: t.TaskID, ReadOnly: t.ReadOnly, Role: def}
 	role.apply(&req)
-	routeChildWithTaskRouter(&req, def, "", width, hints)
+	routeChildWithTaskRouter(&req, def, "", width, hints, index)
 	return req
 }
 
@@ -1431,12 +1441,16 @@ func (r *Registry) spawnTask(t spawnRequest, req SubAgentRequest, role resolvedR
 				return nil, fmt.Errorf("sub-agent %q could not be registered: %w", t.Label, err)
 			}
 
-			wt, err := r.provisionChildWorktree(childCtx, workspaceMode, t.Label)
-			if err != nil {
-				return nil, recordFailure(inst, err)
-			}
-			if wt.lease != nil {
-				defer wt.ensureReleased(childCtx, r.deps.Workspaces)
+			var wt *childWorktreeState
+			if strings.TrimSpace(req.WorktreePath) == "" {
+				var wtErr error
+				wt, wtErr = r.provisionChildWorktree(childCtx, workspaceMode, t.Label)
+				if wtErr != nil {
+					return nil, recordFailure(inst, wtErr)
+				}
+				if wt.lease != nil {
+					defer wt.ensureReleased(childCtx, r.deps.Workspaces)
+				}
 			}
 
 			if t.TaskID != "" {
@@ -1472,7 +1486,7 @@ func (r *Registry) spawnTask(t spawnRequest, req SubAgentRequest, role resolvedR
 			req.ConsumeInbox = func() (<-chan string, func()) {
 				return inst.AttachInbox(), inst.DetachInbox
 			}
-			if wt.lease != nil {
+			if wt != nil && wt.lease != nil {
 				req.WorktreePath = wt.lease.Path
 			}
 
@@ -1576,6 +1590,7 @@ type fanout struct {
 // runFanout narrows the width to where the children will run, runs them on a
 // bounded pool, and reports what each one produced.
 func (r *Registry) runFanout(ctx context.Context, bounds agents.Bounds, f fanout) tools.Result {
+	f, selectivePlan := r.prepareSelectiveFanout(ctx, bounds, f)
 	maxFanout, narrowed := agents.FanoutFor(bounds, f.placements)
 
 	pool, err := agents.New(bounds.MaxDepth, maxFanout, r.deps.Store)
@@ -1616,6 +1631,7 @@ func (r *Registry) runFanout(ctx context.Context, bounds agents.Bounds, f fanout
 	if err != nil {
 		return tools.Errorf("%s: %v", f.runFailure, err)
 	}
+	results = selectivePlan.settle(ctx, r, results)
 
 	// agents.Result carries its Value with a `json:"-"` tag, so marshalling the
 	// results directly would hand the caller labels and lease bookkeeping and

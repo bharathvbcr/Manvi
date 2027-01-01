@@ -197,17 +197,6 @@ func NewTurnLoop(ctx context.Context, face TurnFace, deps TurnDeps) (*agent.Loop
 		}
 		return nil, err
 	}
-	if deps.Tools != nil && deps.Log != nil {
-		if cv := deps.Tools.ClaimVerifier(); cv != nil {
-			log := deps.Log
-			cv.SetTelemetrySink(func(rep tools.ClaimVerifyReport) {
-				// Strictly advisory: emit wire-only diagnostic event without
-				// mutating tool results or blocking verification verdicts.
-				rep.AdvisoryOnly = true
-				_, _ = log.Append(session.ClaimVerifyReport, rep)
-			})
-		}
-	}
 	if face.AttachBus != nil {
 		if err := face.AttachBus(loopBus); err != nil {
 			if disposeInbox != nil {
@@ -420,6 +409,9 @@ func AssertInvariant(reg *flags.Registry) bool {
 // Registry.Subset so each turn owns its offered surface without mutating the
 // shared session registry.
 //
+// The turn is the base's own work, not a sub-agent's, so the projection keeps the
+// base's claim verifier (nil unless enabled), which Subset leaves out.
+//
 // When coreOnly is true, the subset structurally excludes all Extended tools
 // and the discovery tools (devcouncil_search_tools, devcouncil_activate_tools),
 // leaves dynamic mode disabled, and rebuilds devcouncil_batch and
@@ -438,10 +430,12 @@ func BuildTurnSurface(base *tools.Registry, coreOnly, dynamicRequested bool, pre
 				t.Schema.Name != tools.SearchToolName &&
 				t.Schema.Name != tools.ActivateToolName
 		})
+		sub.SetClaimVerifier(base.ClaimVerifier())
 		sub.SetDynamicMode(false)
 		return TurnSurface{Tools: sub, Dynamic: false}
 	}
 	sub := base.Subset(func(tools.Tool) bool { return true })
+	sub.SetClaimVerifier(base.ClaimVerifier())
 	if dynamicRequested {
 		if prevDynamic != nil && prevDynamic.IsDynamic() {
 			sub.CopyModeFrom(prevDynamic)

@@ -74,17 +74,21 @@ func linuxFileSystemName(magic uint32) string {
 //     entry is never found again through them.
 //   - every other unix: none, since neither guarantee has been verified there.
 func singleLinkFileSystemAllowed(goos, name string) bool {
-	return slices.Contains(singleLinkFileSystems[goos], name)
+	return slices.Contains(singleLinkFileSystems(goos), name)
 }
 
 // singleLinkFileSystems is the allow-list singleLinkFileSystemAllowed decides
-// by, per GOOS, in the names handleFileSystem gives; a GOOS that is not here
-// allows none.
-var singleLinkFileSystems = map[string][]string{
-	"darwin":  {"apfs"},
-	"ios":     {"apfs"},
-	"linux":   {"ext2/ext3/ext4", "xfs", "btrfs", "tmpfs", "f2fs"},
-	"android": {"ext2/ext3/ext4", "xfs", "btrfs", "tmpfs", "f2fs"},
+// by, for goos, in the names handleFileSystem gives; a GOOS that is not here
+// allows none. Each call gives a slice of its own, so no caller can add to what
+// the decision allows.
+func singleLinkFileSystems(goos string) []string {
+	switch goos {
+	case "darwin", "ios":
+		return []string{"apfs"}
+	case "linux", "android":
+		return []string{"ext2/ext3/ext4", "xfs", "btrfs", "tmpfs", "f2fs"}
+	}
+	return nil
 }
 
 // ErrUnsupportedFileSystem marks a single-link read that was not made because

@@ -33,3 +33,22 @@ func TestMatchAny(t *testing.T) {
 		t.Fatal("expected match for main.go")
 	}
 }
+
+func TestMatcherUsesGussetEngine(t *testing.T) {
+	m := Matcher()
+	if m == nil {
+		t.Fatal("Matcher() returned nil on cgo unix build")
+	}
+	ok, err := m.MatchAny([]string{"*.go", "*.rs"}, "main.go")
+	if err != nil || !ok {
+		t.Fatalf("MatchAny = (%v, %v), want (true, nil)", ok, err)
+	}
+	ok, err = m.MatchAnyFold([]string{"*.pem"}, "keys/ID.PEM")
+	if err != nil || !ok {
+		t.Fatalf("MatchAnyFold = (%v, %v), want (true, nil)", ok, err)
+	}
+	ok, err = m.MatchAny([]string{"*.rs"}, "main.go")
+	if err != nil || ok {
+		t.Fatalf("MatchAny non-match = (%v, %v), want (false, nil)", ok, err)
+	}
+}

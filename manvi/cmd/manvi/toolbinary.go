@@ -304,10 +304,17 @@ func toolBinary(envKey, name string) string {
 	return component(envKey, name).Path
 }
 
+// resolveToolBinaryFor is toolBinaryFor with the hostprogram refusal or lookup
+// error preserved so callers that diagnose or handle refusals directly do not
+// inspect synthetic NoProgram paths.
+func resolveToolBinaryFor(ctx context.Context, root, envKey, name string) (string, error) {
+	return component(envKey, name).For(ctx, root)
+}
+
 // toolBinaryFor is toolBinary for one repository: a program the person did not
 // name is judged by that repository too, and by its other worktrees.
 func toolBinaryFor(ctx context.Context, root, envKey, name string) string {
-	path, _ := component(envKey, name).For(ctx, root)
+	path, _ := resolveToolBinaryFor(ctx, root, envKey, name)
 	return path
 }
 

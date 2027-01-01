@@ -386,10 +386,12 @@ func (m *PRReviewModule) devmapImpactRunner(root, headSHA string, allowRefresh b
 		view.report.Complete = rep.Complete && significantUnattributed == 0 && len(rep.Unavailable) == 0 && !cls.UnattributedMismatch && env.Complete
 		view.report.Unattributed = significantUnattributed
 		view.report.Unavailable = len(rep.Unavailable)
-		if extraIncomplete, extraGaps := parsePRBlastExtras(res.Data, view.report.Unattributed); len(extraGaps) > 0 || extraIncomplete {
-			if extraIncomplete {
-				view.report.Complete = false
-			}
+		extraIncomplete, extraGaps, rawEnv := parsePRBlastExtras(res.Data, view.report.Unattributed)
+		view.mergeCompletenessEnvelope(rawEnv)
+		if extraIncomplete {
+			view.report.Complete = false
+		}
+		if len(extraGaps) > 0 {
 			view.report.CoverageGaps = append(view.report.CoverageGaps, extraGaps...)
 		}
 
@@ -525,20 +527,46 @@ func refreshPRWorktreeIndexWithTimeout(ctx context.Context, r prReviewIndexRefre
 }
 
 // prAskedSeeds is the changed symbols worth asking the call graph about, most
-// changed first, and how many there were before the cap.
-func prAskedSeeds(blast *mapclient.Blast) ([]mapclient.BlastSeed, int) {
+// changed first, how many there were before the cap, and how many seeds were
+// withheld because they live in secret-bearing paths.
+func prAskedSeeds(blast *mapclient.Blast) ([]mapclient.BlastSeed, int, int) {
 	var seeds []mapclient.BlastSeed
 	seen := map[string]bool{}
+	secretSkipped := 0
 	for _, s := range blast.Seeds {
-		if s.QualifiedName != "" && !seen[s.QualifiedName] && !isStyleSelectorSymbol(s.QualifiedName) && !policy.SecretPathSpelling(s.FilePath) {
-			seen[s.QualifiedName] = true
-			seeds = append(seeds, s)
+		if s.QualifiedName == "" || seen[s.QualifiedName] || isStyleSelectorSymbol(s.QualifiedName) {
+			continue
 		}
+		if policy.SecretPathSpelling(s.FilePath) || policy.SecretPathSpelling(extractPathFromSliceRef(s.QualifiedName)) {
+			seen[s.QualifiedName] = true
+			secretSkipped++
+			continue
+		}
+		seen[s.QualifiedName] = true
+		seeds = append(seeds, s)
 	}
 	slices.SortStableFunc(seeds, func(a, b mapclient.BlastSeed) int {
 		return cmp.Or(prCompareBool(prTestCode(a.FilePath, a.QualifiedName), prTestCode(b.FilePath, b.QualifiedName)), cmp.Compare(b.ChangedLines, a.ChangedLines))
 	})
-	return seeds[:min(len(seeds), maxPRImpactAsked)], len(seeds)
+	return seeds[:min(len(seeds), maxPRImpactAsked)], len(seeds), secretSkipped
+}
+
+// mergeCompletenessEnvelope merges a non-nil fail-closed completeness envelope
+// into view.report.CompletenessEnvelope and updates view.report.Complete.
+func (view *prImpactView) mergeCompletenessEnvelope(env *mapclient.DevMapCompletenessEnvelope) {
+	if env == nil {
+		return
+	}
+	clean := sanitizeCompletenessEnvelope(env)
+	if view.report.CompletenessEnvelope != nil {
+		merged := mapclient.MergeCompletenessEnvelopes(*view.report.CompletenessEnvelope, *clean)
+		view.report.CompletenessEnvelope = &merged
+	} else {
+		view.report.CompletenessEnvelope = clean
+	}
+	if !view.report.CompletenessEnvelope.Complete {
+		view.report.Complete = false
+	}
 }
 
 // addEdges fills the direct callers and callees from DevMap's neighbors. Blast
@@ -546,18 +574,49 @@ func prAskedSeeds(blast *mapclient.Blast) ([]mapclient.BlastSeed, int) {
 // Manvi range it named 28 calling files where neighbors finds 247. Its page is
 // kept only when neighbors cannot answer.
 func (view *prImpactView) addEdges(ctx context.Context, b prReviewBlaster) {
-	seeds, total := prAskedSeeds(view.blast)
+	seeds, total, secretSeeds := prAskedSeeds(view.blast)
+	var neighborEnvs []mapclient.DevMapCompletenessEnvelope
+	addNeighborEnv := func(env mapclient.DevMapCompletenessEnvelope) {
+		env.Normalize()
+		neighborEnvs = append(neighborEnvs, env)
+	}
+	mergeNeighborEnvs := func() {
+		if len(neighborEnvs) == 0 {
+			return
+		}
+		merged := mapclient.MergeCompletenessEnvelopes(neighborEnvs...)
+		view.mergeCompletenessEnvelope(&merged)
+	}
+	if secretSeeds > 0 {
+		addNeighborEnv(mapclient.DevMapCompletenessEnvelope{
+			SchemaVersion:   mapclient.CompletenessEnvelopeSchemaVersion,
+			Complete:        false,
+			DegradedReasons: []string{"neighbors_secret_path_skipped"},
+		})
+	}
 	if len(seeds) == 0 {
+		mergeNeighborEnvs()
 		return
 	}
-	callers, callees, failures := prNeighborEdges(ctx, b, view.index, seeds)
+	callers, callees, failures, neighborEnv := prNeighborEdges(ctx, b, view.index, seeds)
+	if neighborEnv != nil {
+		addNeighborEnv(*neighborEnv)
+	}
 	for _, f := range failures {
 		view.report.CoverageGaps = append(view.report.CoverageGaps, "callers of the changed symbols: "+sanitizeBlastGapText(f))
 	}
 	if total > len(seeds) {
 		view.report.CoverageGaps = append(view.report.CoverageGaps, fmt.Sprintf("callers asked for %d of %d changed symbols", len(seeds), total))
+		addNeighborEnv(mapclient.DevMapCompletenessEnvelope{
+			SchemaVersion:   mapclient.CompletenessEnvelopeSchemaVersion,
+			Complete:        false,
+			Truncated:       true,
+			WalkIncomplete:  mapclient.WalkIncompleteReason("neighbors_seed_cap"),
+			DegradedReasons: []string{"neighbors_seed_cap"},
+		})
 	}
 	if len(callers)+len(callees) == 0 && len(failures) > 0 {
+		mergeNeighborEnvs()
 		return
 	}
 	secret := func(e mapclient.Edge) bool {
@@ -570,8 +629,13 @@ func (view *prImpactView) addEdges(ctx context.Context, b prReviewBlaster) {
 	}
 	at := map[string]int{}
 	view.directCallers = nil
+	secretEdges := 0
 	for _, e := range callers {
-		if e.Kind == "Contains" || e.SourceSymbol == "" || secret(e) {
+		if e.Kind == "Contains" || e.SourceSymbol == "" {
+			continue
+		}
+		if secret(e) {
+			secretEdges++
 			continue
 		}
 		view.callers = append(view.callers, e)
@@ -589,16 +653,39 @@ func (view *prImpactView) addEdges(ctx context.Context, b prReviewBlaster) {
 		return cmp.Or(prCompareBool(prTestCode(a.FilePath, a.QualifiedName), prTestCode(b.FilePath, b.QualifiedName)), cmp.Compare(a.QualifiedName, b.QualifiedName))
 	})
 	seen := map[string]bool{}
+	lowConfCallees := 0
 	for _, e := range callees {
+		if e.Kind == "Contains" {
+			continue
+		}
+		if secret(e) {
+			secretEdges++
+			continue
+		}
 		key := e.SourceSymbol + "->" + e.TargetSymbol + ":" + e.Kind
-		if e.Kind == "Contains" || seen[key] || secret(e) {
+		if seen[key] {
 			continue
 		}
 		seen[key] = true
+		if e.Confidence < prLowConfidenceThreshold {
+			lowConfCallees++
+		}
 		view.callees = append(view.callees, e)
+	}
+	if lowConfCallees > 0 {
+		view.report.CoverageGaps = append(view.report.CoverageGaps,
+			fmt.Sprintf("%d direct callee(s) resolved below %.2f confidence", lowConfCallees, prLowConfidenceThreshold))
+	}
+	if secretEdges > 0 {
+		addNeighborEnv(mapclient.DevMapCompletenessEnvelope{
+			SchemaVersion:   mapclient.CompletenessEnvelopeSchemaVersion,
+			Complete:        false,
+			DegradedReasons: []string{"neighbors_secret_path_skipped"},
+		})
 	}
 	view.directCallees = view.callees[:min(len(view.callees), maxPRImpactDirectCallees)]
 	view.report.DirectCallees = &PRImpactCount{Shown: len(view.directCallees), Total: len(view.callees)}
+	mergeNeighborEnvs()
 }
 
 func samePRReviewRoot(a, b string) bool {
@@ -775,11 +862,53 @@ func sanitizeBlastGapText(s string) string {
 	return strings.Join(fields, " ")
 }
 
+// sanitizeCompletenessEnvelope clones and scrubs secret-path spellings from
+// WalkIncomplete, DegradedReasons, and Unattributed fields before normalizing.
+func sanitizeCompletenessEnvelope(env *mapclient.DevMapCompletenessEnvelope) *mapclient.DevMapCompletenessEnvelope {
+	if env == nil {
+		return nil
+	}
+	clean := *env
+	if env.WalkIncomplete != nil {
+		if s := sanitizeBlastGapText(*env.WalkIncomplete); s != "" {
+			clean.WalkIncomplete = &s
+		} else {
+			clean.WalkIncomplete = nil
+		}
+	}
+	if len(env.DegradedReasons) > 0 {
+		reasons := make([]string, 0, len(env.DegradedReasons))
+		for _, r := range env.DegradedReasons {
+			if s := sanitizeBlastGapText(r); s != "" {
+				reasons = append(reasons, s)
+			}
+		}
+		clean.DegradedReasons = reasons
+	} else {
+		clean.DegradedReasons = nil
+	}
+	if len(env.Unattributed) > 0 {
+		unattrib := make([]mapclient.CompletenessUnattributed, 0, len(env.Unattributed))
+		for _, u := range env.Unattributed {
+			u.Path = sanitizeBlastGapText(u.Path)
+			u.Reason = sanitizeBlastGapText(u.Reason)
+			u.Status = sanitizeBlastGapText(u.Status)
+			unattrib = append(unattrib, u)
+		}
+		clean.Unattributed = unattrib
+	} else {
+		clean.Unattributed = nil
+	}
+	clean.Normalize()
+	return &clean
+}
+
 // parsePRBlastExtras extracts walk_caveats and completeness_envelope directly
 // from raw `devmap blast --json` output using DevCouncil's canonical v2
 // DevMapCompletenessEnvelope decoder. Decode failures fail closed so an
-// unreadable completeness payload always becomes a coverage gap.
-func parsePRBlastExtras(raw []byte, knownUnattributed int) (incomplete bool, gaps []string) {
+// unreadable completeness payload always becomes a coverage gap and an
+// incomplete completeness envelope.
+func parsePRBlastExtras(raw []byte, knownUnattributed int) (incomplete bool, gaps []string, rawEnv *mapclient.DevMapCompletenessEnvelope) {
 	var doc struct {
 		WalkCaveats []struct {
 			Kind      string `json:"kind"`
@@ -789,11 +918,18 @@ func parsePRBlastExtras(raw []byte, knownUnattributed int) (incomplete bool, gap
 		CompletenessEnvelope *mapclient.DevMapCompletenessEnvelope `json:"completeness_envelope"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
+		failEnv := mapclient.DevMapCompletenessEnvelope{
+			SchemaVersion:   mapclient.CompletenessEnvelopeSchemaVersion,
+			Complete:        false,
+			WalkIncomplete:  mapclient.WalkIncompleteReason("completeness_envelope_decode_failed"),
+			DegradedReasons: []string{"completeness_envelope_decode_failed"},
+		}
+		failEnv.Normalize()
 		msg := sanitizeBlastGapText(err.Error())
 		if msg == "" {
-			return true, []string{"completeness envelope decode failed"}
+			return true, []string{"completeness envelope decode failed"}, &failEnv
 		}
-		return true, []string{"completeness envelope decode failed: " + msg}
+		return true, []string{"completeness envelope decode failed: " + msg}, &failEnv
 	}
 	for _, wc := range doc.WalkCaveats {
 		kind := sanitizeBlastGapText(wc.Kind)
@@ -807,7 +943,8 @@ func parsePRBlastExtras(raw []byte, knownUnattributed int) (incomplete bool, gap
 			gaps = append(gaps, "walk caveat: "+msg)
 		}
 	}
-	if env := doc.CompletenessEnvelope; env != nil {
+	if env := sanitizeCompletenessEnvelope(doc.CompletenessEnvelope); env != nil {
+		rawEnv = env
 		if !env.Complete || env.IsWalkIncomplete() || env.Truncated || env.Stale || len(env.DegradedReasons) > 0 || len(env.Unattributed) > 0 {
 			incomplete = true
 		}
@@ -833,5 +970,5 @@ func parsePRBlastExtras(raw []byte, knownUnattributed int) (incomplete bool, gap
 			gaps = append(gaps, fmt.Sprintf("completeness envelope: %d unattributed path(s)", len(env.Unattributed)))
 		}
 	}
-	return incomplete, gaps
+	return incomplete, gaps, rawEnv
 }

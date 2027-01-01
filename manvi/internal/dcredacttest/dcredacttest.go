@@ -18,6 +18,13 @@ import (
 // FailOnEnv, when set, makes the stand-in fail on text holding its value.
 const FailOnEnv = "DCREDACTTEST_FAIL_ON"
 
+// raceOptionsEnv is where the race runtime reads its options, space-separated,
+// the last of a name winning. noExitSleep is the one Use sets.
+const (
+	raceOptionsEnv = "GORACE"
+	noExitSleep    = "atexit_sleep_ms=0"
+)
+
 // Answer is called first by a package's TestMain. When the binary was started
 // as dcredact it replies to the one request on stdin and exits.
 func Answer() {
@@ -49,6 +56,12 @@ func Answer() {
 }
 
 // Use names this test binary as dcredact for the rest of the test.
+//
+// A binary built with -race sleeps for a second as it exits, so that goroutines
+// still running can report a race. The stand-in has none, and a job asks it
+// several times over, so under -race those seconds alone outlasted the time a
+// test gives the job. The programs a test starts are told not to sleep; the race
+// runtime of the test itself read its options long before.
 func Use(t testing.TB) {
 	t.Helper()
 	self, err := os.Executable()
@@ -56,4 +69,5 @@ func Use(t testing.TB) {
 		t.Fatal(err)
 	}
 	t.Setenv(dcredact.BinaryEnv, self)
+	t.Setenv(raceOptionsEnv, strings.TrimSpace(os.Getenv(raceOptionsEnv)+" "+noExitSleep))
 }

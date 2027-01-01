@@ -1,30 +1,48 @@
 //! macOS operations run only in a disposable helper process. All AX references are
 //! retained locally, checked by CoreFoundation type ID, and dropped before exit.
-use crate::input_guard;
+use crate::{
+    input_guard,
+    ocr::VisionOcrEngine,
+    policy,
+    rules::{self, Attempt, CharacterKey},
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use block2::RcBlock;
 use desktop_core::{
-    Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError, InputStamp,
-    MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, Observation, Receipt,
-    ResolvedTarget, Result, Screenshot, SettlePolicy, TreeRead, VisualAnchor, VisualMatch, Window,
-    WorkerRequest, err, now_ms, observe_bracketed, revalidate_visual, same_target, settle_attach,
-    validate_state,
+    ATTACH_SETTLE, Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError,
+    InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, NodeHandle, Receipt,
+    ReceiptTimings, ResolvedTarget, Result, Screenshot, SessionMode, TreeRead, VisualAnchor,
+    VisualMatch, Window, WorkerRequest, background_text, check_chord_scope, check_unobscured,
+    chord_key, chord_recipient, elapsed_ms, err, now_ms, observe_requested, read_back,
+    revalidate_visual, same_target, settle_attach, validate_state,
 };
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
+use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use objc2::{AnyThread, MainThreadMarker};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy,
     NSBitmapImageFileType, NSBitmapImageRep, NSRunningApplication, NSWorkspace,
 };
-use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
-use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType, CGPoint, CGSize};
-use objc2_core_graphics::{CGImage, CGPreflightScreenCaptureAccess};
+use objc2_application_services::{
+    AXCopyMultipleAttributeOptions, AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType,
+};
+use objc2_core_foundation::{
+    CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFRunLoop, CFString, CFType, CGPoint,
+    CGRect, CGSize, Type, kCFRunLoopDefaultMode,
+};
+use objc2_core_graphics::{
+    CGImage, CGPreflightScreenCaptureAccess, CGRectMakeWithDictionaryRepresentation,
+    CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowBounds, kCGWindowLayer,
+};
 use objc2_foundation::{NSDictionary, NSError};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
 };
 use serde_json::{Value, json};
-use std::{ptr::NonNull, sync::mpsc, time::Duration};
+use std::{
+    ptr::NonNull,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 fn attr(element: &AXUIElement, name: &str) -> Result<Option<CFRetained<CFType>>> {
     let mut raw = std::ptr::null();
@@ -327,6 +345,7 @@ fn capture(attach: &Attach, take_image: bool) -> Result<(Window, Option<Screensh
                                 base64: STANDARD.encode(bytes),
                                 width: width as u32,
                                 height: height as u32,
+                                delta_rect: None,
                             }),
                         ))
                     })();
@@ -419,7 +438,7 @@ fn focus_window(window: &Window, admission: bool) -> Result<Window> {
                 pid: window.pid,
                 window_id: Some(window.window_id),
                 focus: false,
-                read_only_targets: vec![],
+                ..Attach::default()
             },
             false,
         )?;
@@ -453,6 +472,10 @@ fn focus_window(window: &Window, admission: bool) -> Result<Window> {
     ))
 }
 fn exact_foreground(app: &AXUIElement, window: &Window) -> Result<bool> {
+    // AppKit refreshes the frontmost application only from the main run loop.
+    // A pooled helper lives across operations and never runs one, so deliver
+    // what is pending first; otherwise the answer of the first operation stays.
+    CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.0, false);
     let front = NSWorkspace::sharedWorkspace().frontmostApplication();
     if front.is_none_or(|a| a.processIdentifier() != window.pid as i32) {
         return Ok(false);
@@ -465,39 +488,229 @@ fn exact_foreground(app: &AXUIElement, window: &Window) -> Result<bool> {
             && bounds(&focused)?.is_some_and(|b| b.near(window.bounds, 2.0)),
     )
 }
-fn normalized_role(role: &str) -> String {
+fn normalized_role(role: &str, subrole: Option<&str>) -> String {
+    match subrole {
+        Some("AXTabButton") => return "tab".into(),
+        Some("AXSwitch") => return "toggle".into(),
+        _ => {}
+    }
     match role {
         "AXButton" => "button",
-        "AXTextField" | "AXTextArea" => "text_field",
+        "AXTextField" | "AXTextArea" | "AXSecureTextField" => "text_field",
         "AXStaticText" => "text",
         "AXWindow" => "window",
         "AXCheckBox" => "checkbox",
         "AXRadioButton" => "radio",
+        "AXSwitch" => "toggle",
         "AXComboBox" => "combo_box",
         "AXScrollArea" => "scroll_area",
         "AXTable" => "table",
         "AXRow" => "row",
+        "AXMenuBar" => "menu_bar",
+        "AXMenu" => "menu",
+        "AXMenuItem" => "menu_item",
+        "AXTabGroup" => "tab_list",
         _ => "group",
     }
     .into()
 }
+fn batch_attrs(element: &AXUIElement, names: &[&str]) -> Result<Vec<Option<CFRetained<CFType>>>> {
+    let keys: Vec<CFRetained<CFString>> = names.iter().map(|n| CFString::from_str(n)).collect();
+    let attr_array = CFArray::from_retained_objects(&keys);
+    let mut raw = std::ptr::null();
+    let status = unsafe {
+        element.copy_multiple_attribute_values(
+            attr_array.as_opaque(),
+            AXCopyMultipleAttributeOptions::empty(),
+            NonNull::from(&mut raw),
+        )
+    };
+    if status != AXError::Success {
+        return Err(DesktopError::new(
+            "accessibility_read",
+            format!(
+                "AXUIElementCopyMultipleAttributeValues failed with AX error {}",
+                status.0
+            ),
+        ));
+    }
+    let Some(ptr) = NonNull::new(raw.cast_mut()) else {
+        return Err(err(
+            "accessibility_read",
+            "AXUIElementCopyMultipleAttributeValues returned no values",
+        ));
+    };
+    let array = typed_array(unsafe { CFRetained::from_raw(ptr) });
+    let mut out = Vec::with_capacity(names.len());
+    for (item, name) in array.iter().zip(names) {
+        // A value that could not be read is returned in place as an AXError.
+        // Only "not there" may read as absent: a subrole lost to a timeout
+        // would otherwise turn a password field into an ordinary one.
+        if let Ok(ax_val) = item.clone().downcast::<AXValue>()
+            && unsafe { ax_val.r#type() } == AXValueType::AXError
+        {
+            let mut status = AXError::Failure;
+            let known =
+                unsafe { ax_val.value(AXValueType::AXError, NonNull::from(&mut status).cast()) };
+            if !known || (status != AXError::AttributeUnsupported && status != AXError::NoValue) {
+                return Err(DesktopError::new(
+                    "accessibility_read",
+                    format!("{name} failed with AX error {}", status.0),
+                ));
+            }
+            out.push(None);
+            continue;
+        }
+        out.push(Some(item));
+    }
+    if out.len() != names.len() {
+        return Err(err(
+            "accessibility_read",
+            "AXUIElementCopyMultipleAttributeValues returned too few values",
+        ));
+    }
+    Ok(out)
+}
+
+fn cftype_to_string(value: Option<CFRetained<CFType>>) -> Result<Option<String>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let text = value
+        .downcast::<CFString>()
+        .map_err(|_| err("accessibility_type", "Expected a string attribute"))?
+        .to_string();
+    if text.len() > MAX_TEXT_BYTES {
+        return Err(err(
+            "attribute_limit",
+            "Accessibility string exceeds the byte limit",
+        ));
+    }
+    Ok(Some(text))
+}
+
+fn cftype_to_bool(value: Option<CFRetained<CFType>>) -> Result<Option<bool>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    Ok(Some(
+        value
+            .downcast::<CFBoolean>()
+            .map_err(|_| err("accessibility_type", "Expected a boolean attribute"))?
+            .value(),
+    ))
+}
+
+fn cftypes_to_bounds(
+    position: Option<CFRetained<CFType>>,
+    size: Option<CFRetained<CFType>>,
+) -> Result<Option<Bounds>> {
+    let (Some(position), Some(size)) = (position, size) else {
+        return Ok(None);
+    };
+    let position = position
+        .downcast::<AXValue>()
+        .map_err(|_| err("accessibility_type", "Position is not an AXValue"))?;
+    let size = size
+        .downcast::<AXValue>()
+        .map_err(|_| err("accessibility_type", "Size is not an AXValue"))?;
+    let mut point = CGPoint::ZERO;
+    let mut extent = CGSize::ZERO;
+    if !unsafe { position.value(AXValueType::CGPoint, NonNull::from(&mut point).cast()) }
+        || !unsafe { size.value(AXValueType::CGSize, NonNull::from(&mut extent).cast()) }
+    {
+        return Err(err("accessibility_type", "Invalid geometry value"));
+    }
+    Ok(Some(Bounds {
+        x: point.x,
+        y: point.y,
+        width: extent.width,
+        height: extent.height,
+    }))
+}
+
+fn check_unoccluded(window: &Window, target_bounds: Bounds) -> Result<()> {
+    let options =
+        CGWindowListOption::OptionOnScreenAboveWindow | CGWindowListOption::ExcludeDesktopElements;
+    let Some(list) = CGWindowListCopyWindowInfo(options, window.window_id as u32) else {
+        return Err(err(
+            "visibility_unknown",
+            "Cannot establish window stacking order",
+        ));
+    };
+    let array = typed_array(list);
+    let mut above_bounds = Vec::new();
+    for item in array.iter() {
+        let Ok(dict) = item.downcast::<CFDictionary>() else {
+            continue;
+        };
+        let layer_ptr =
+            unsafe { dict.value(kCGWindowLayer as *const _ as *const std::ffi::c_void) };
+        if !layer_ptr.is_null() {
+            let layer_num = unsafe { &*(layer_ptr as *const CFNumber) };
+            let mut layer: i32 = 0;
+            if unsafe {
+                layer_num.value(
+                    objc2_core_foundation::CFNumberType::SInt32Type,
+                    (&mut layer as *mut i32).cast(),
+                )
+            } && layer != 0
+            {
+                continue;
+            }
+        }
+        let bounds_ptr =
+            unsafe { dict.value(kCGWindowBounds as *const _ as *const std::ffi::c_void) };
+        if bounds_ptr.is_null() {
+            continue;
+        }
+        let bounds_dict = unsafe { &*(bounds_ptr as *const CFDictionary) };
+        let mut rect = CGRect::ZERO;
+        if unsafe { CGRectMakeWithDictionaryRepresentation(Some(bounds_dict), &mut rect) } {
+            above_bounds.push(Bounds {
+                x: rect.origin.x,
+                y: rect.origin.y,
+                width: rect.size.width,
+                height: rect.size.height,
+            });
+        }
+    }
+    check_unobscured(target_bounds, above_bounds)
+}
+
 fn describe(
     element: &AXUIElement,
     path: Vec<u32>,
     id: String,
     parent: Option<String>,
 ) -> Result<Node> {
-    let raw_role = string_attr(element, "AXRole")?.unwrap_or_default();
-    let mut name = string_attr(element, "AXTitle")?.filter(|s| !s.is_empty());
+    // Batch all non-secret attributes in a single AX IPC call; AXValue is
+    // deliberately excluded until AXSubrole confirms this is not AXSecureTextField.
+    let mut values = batch_attrs(element, policy::BATCHED_AX_ATTRIBUTES)?;
+    let raw_role = cftype_to_string(values[0].take())?.unwrap_or_default();
+    let subrole = cftype_to_string(values[1].take())?;
+    let mut name = cftype_to_string(values[2].take())?.filter(|s| !s.is_empty());
     if name.is_none() {
-        name = string_attr(element, "AXDescription")?.filter(|s| !s.is_empty());
+        name = cftype_to_string(values[3].take())?.filter(|s| !s.is_empty());
     }
+    let identifier = cftype_to_string(values[4].take())?;
+    let node_bounds = cftypes_to_bounds(values[5].take(), values[6].take())?;
+    let enabled = cftype_to_bool(values[7].take())?.unwrap_or(false);
+    let focused = cftype_to_bool(values[9].take())?.unwrap_or(false);
+    let title_ui_element = values[8]
+        .take()
+        .map(|v| {
+            v.downcast::<AXUIElement>()
+                .map_err(|_| err("accessibility_type", "Expected an AX element"))
+        })
+        .transpose()?;
     if name.is_none()
-        && let Some(label) = element_attr(element, "AXTitleUIElement")?
+        && let Some(label) = title_ui_element
     {
         name = string_attr(&label, "AXValue")?.or(string_attr(&label, "AXTitle")?);
     }
-    let text_role = raw_role == "AXTextField" || raw_role == "AXTextArea";
+    let text_role =
+        raw_role == "AXTextField" || raw_role == "AXTextArea" || raw_role == "AXSecureTextField";
     let mut settable = 0u8;
     let settable_status = unsafe {
         element.is_attribute_settable(&CFString::from_str("AXValue"), NonNull::from(&mut settable))
@@ -530,23 +743,58 @@ fn describe(
     if editable {
         actions.extend(["set_value".into(), "type_text".into()]);
     }
-    let value = if text_role || raw_role == "AXStaticText" {
+    let value = if policy::should_read_macos_value(&raw_role, subrole.as_deref()) {
         string_attr(element, "AXValue")?
+    } else {
+        None
+    };
+    let toggle_state = if matches!(
+        raw_role.as_str(),
+        "AXCheckBox" | "AXRadioButton" | "AXSwitch"
+    ) {
+        // A boolean or, for a control with a third state, the number 0, 1 or 2.
+        // Some toolkits write the same as text.
+        attr(element, "AXValue")?.and_then(|v| {
+            let v = match v.downcast::<CFString>() {
+                Ok(text) => {
+                    return policy::toggle_state_text(&text.to_string()).map(str::to_owned);
+                }
+                Err(v) => v,
+            };
+            let state = match v.downcast::<CFBoolean>() {
+                Ok(on) => i32::from(on.value()),
+                Err(v) => {
+                    let mut state = -1;
+                    let read = v.downcast::<CFNumber>().is_ok_and(|n| unsafe {
+                        n.value(
+                            objc2_core_foundation::CFNumberType::SInt32Type,
+                            (&mut state as *mut i32).cast(),
+                        )
+                    });
+                    if read { state } else { -1 }
+                }
+            };
+            policy::toggle_state(state).map(str::to_owned)
+        })
     } else {
         None
     };
     Ok(Node {
         id,
-        role: normalized_role(&raw_role),
+        role: normalized_role(&raw_role, subrole.as_deref()),
         name: name.unwrap_or_default(),
         value,
-        identifier: string_attr(element, "AXIdentifier")?,
+        identifier,
         parent,
-        bounds: bounds(element)?,
-        enabled: bool_attr(element, "AXEnabled")?.unwrap_or(false),
+        bounds: node_bounds,
+        enabled,
         editable,
         actions,
-        native_path: path,
+        handle: NodeHandle::os_path(path),
+        secure: policy::is_secure_text_field(&raw_role, subrole.as_deref()),
+        source: None,
+        toggle_state,
+        focused,
     })
 }
 fn walk(
@@ -599,8 +847,7 @@ impl LiveSource {
         Attach {
             pid: self.pid,
             window_id,
-            read_only_targets: vec![],
-            focus: false,
+            ..Attach::default()
         }
     }
 }
@@ -629,24 +876,12 @@ impl CaptureSource for LiveSource {
     }
 }
 
-/// Attach waits for the target's tree to hold still: two walks 150 ms apart
-/// must be equal. An attempt can run past three seconds (the deadline is checked
-/// after a pause and a walk) and the broker allows its helper twelve. The host
-/// (computer.AttachFocusedReady) starts attempts for ten seconds, retrying
-/// `accessibility_pending`, and lets the attempt in flight at that point finish,
-/// so a slow attempt ends as an answer rather than a cancelled attach.
-const ATTACH_SETTLE: SettlePolicy = SettlePolicy {
-    interval_ms: 150,
-    deadline_ms: 3_000,
-};
-
 fn current_window(expected: &Window) -> Result<Window> {
     let (window, _) = capture(
         &Attach {
             pid: expected.pid,
             window_id: Some(expected.window_id),
-            read_only_targets: vec![],
-            focus: false,
+            ..Attach::default()
         },
         false,
     )?;
@@ -706,6 +941,7 @@ fn visual_recipient(root: &AXUIElement, window: &Window, x: f64, y: f64) -> Resu
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn visual_act(
     window: &Window,
     visual: &VisualMatch,
@@ -714,6 +950,7 @@ fn visual_act(
     expected_state: &str,
     expected_nodes: &[Node],
     expected_input: &InputStamp,
+    mode: SessionMode,
 ) -> Result<Receipt> {
     input_guard::check(expected_input)?;
     let fresh = current_window(window)?;
@@ -725,7 +962,7 @@ fn visual_act(
             pid: window.pid,
             window_id: Some(window.window_id),
             focus: false,
-            read_only_targets: vec![],
+            ..Attach::default()
         },
         true,
     )?;
@@ -739,7 +976,7 @@ fn visual_act(
         ));
     }
     let (root, nodes, complete, foreground) = tree(&captured)?;
-    if !complete || !foreground {
+    if !complete || (mode != SessionMode::DryRun && !foreground) {
         return Err(err(
             "foreground_mismatch",
             "Visual action requires a complete observation of the foreground window",
@@ -752,7 +989,11 @@ fn visual_act(
             "Visual revalidation requires scoped pixels",
         )
     })?;
-    let (x, y) = revalidate_visual(&captured, &image, anchor, visual, action)?;
+    let (x, y) = revalidate_visual(&captured, &image, expected_nodes, anchor, visual, action)?;
+    if mode == SessionMode::DryRun {
+        return Ok(Receipt::dry_run(action));
+    }
+    check_unoccluded(&captured, visual.screen_bounds)?;
     visual_recipient(&root, &captured, x, y)?;
     let mut input = Enigo::new(&Settings {
         open_prompt_to_get_permissions: false,
@@ -761,6 +1002,7 @@ fn visual_act(
     })
     .map_err(|e| DesktopError::new("input_unavailable", e.to_string()))?;
     let dispatched_at_ms = now_ms();
+    let dispatch_started = Instant::now();
     input_guard::check(expected_input)?;
     input
         .move_mouse(x as i32, y as i32, Coordinate::Abs)
@@ -772,14 +1014,14 @@ fn visual_act(
             pid: window.pid,
             window_id: Some(window.window_id),
             focus: false,
-            read_only_targets: vec![],
+            ..Attach::default()
         },
         true,
     )
     .map_err(DesktopError::uncertain)?;
     let image =
         image.ok_or_else(|| err("capture_failed", "Post-movement frame missing").uncertain())?;
-    revalidate_visual(&after_move, &image, anchor, visual, action)
+    revalidate_visual(&after_move, &image, expected_nodes, anchor, visual, action)
         .map_err(DesktopError::uncertain)?;
     visual_recipient(&root, &after_move, x, y).map_err(DesktopError::uncertain)?;
     input_guard::check(expected_input).map_err(DesktopError::uncertain)?;
@@ -794,9 +1036,107 @@ fn visual_act(
         // Coordinate-addressed clicks refuse every counter change, motion
         // included, so a receipt from this path never reports motion.
         pointer_motion: false,
+        input_stamp: None,
+        script_result: None,
+        timings: ReceiptTimings::dispatched(dispatch_started),
+        readback: None,
     })
 }
 
+/// Typing and scrolling through Accessibility alone; true when the pointer moved
+/// meanwhile.
+fn act_in_background(
+    element: &AXUIElement,
+    node: &Node,
+    action: &Action,
+    expected_input: &InputStamp,
+) -> Result<bool> {
+    let motion = || {
+        Ok::<_, DesktopError>(
+            input_guard::check_semantic(expected_input)?
+                == input_guard::Interference::PointerMotion,
+        )
+    };
+    match action.kind {
+        ActionKind::TypeText => {
+            if !node.editable || node.secure {
+                return Err(err(
+                    "foreground_mismatch",
+                    "Background typing needs an editable field that is not a password",
+                ));
+            }
+            let text = background_text(string_attr(element, "AXValue")?, action.text.as_deref())?;
+            let moved = motion()?;
+            let status = unsafe {
+                element.set_attribute_value(
+                    &CFString::from_str("AXValue"),
+                    CFString::from_str(&text).as_ref(),
+                )
+            };
+            if status != AXError::Success {
+                return Err(DesktopError::new(
+                    "action_failed",
+                    format!("AXValue write returned {}", status.0),
+                )
+                .uncertain());
+            }
+            Ok(moved)
+        }
+        ActionKind::Scroll => {
+            let moved = motion()?;
+            scroll_in_background(element, action.scroll_y.unwrap_or(0))?;
+            Ok(moved)
+        }
+        _ => Err(err(
+            "foreground_mismatch",
+            "A background session cannot use the pointer",
+        )),
+    }
+}
+
+/// Steps the vertical scroll bar of the nearest container that has one, or
+/// scrolls the nearest one that can by a page. Positive is down, like the wheel.
+fn scroll_in_background(element: &AXUIElement, lines: i32) -> Result<()> {
+    if lines == 0 {
+        return Err(err("invalid_action", "Scroll distance required"));
+    }
+    let (step, page) = rules::scroll_actions(lines);
+    let (step, page) = (CFString::from_str(step), CFString::from_str(page));
+    let mut cursor = Some(element.retain());
+    for _ in 0..8 {
+        let Some(current) = cursor else {
+            break;
+        };
+        let bar = element_attr(&current, "AXVerticalScrollBar")?;
+        let attempt = |element: &AXUIElement, action: &CFString| match unsafe {
+            element.perform_action(action)
+        } {
+            AXError::Success => Attempt::Done,
+            AXError::ActionUnsupported | AXError::NotImplemented => Attempt::Unsupported,
+            status => Attempt::Failed(status.0),
+        };
+        match rules::scroll_container(
+            lines.unsigned_abs(),
+            bar.as_deref().map(|bar| || attempt(bar, &step)),
+            || attempt(&current, &page),
+        ) {
+            Attempt::Done => return Ok(()),
+            Attempt::Unsupported => {}
+            Attempt::Failed(status) => {
+                return Err(
+                    err("action_failed", format!("Scrolling returned {status}")).uncertain()
+                );
+            }
+        }
+        cursor = element_attr(&current, "AXParent")?;
+    }
+    Err(err(
+        "foreground_mismatch",
+        "A background scroll needs an accessible scroll bar or page action",
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn act(
     window: &Window,
     expected: &Node,
@@ -804,6 +1144,7 @@ fn act(
     expected_state: &str,
     expected_nodes: &[Node],
     expected_input: &InputStamp,
+    mode: SessionMode,
 ) -> Result<Receipt> {
     // Element-addressed AX actions do not depend on where the pointer is, so
     // bare motion is recorded and the target revalidated below instead of
@@ -812,6 +1153,12 @@ fn act(
     let mut pointer_motion =
         input_guard::check_semantic(expected_input)? == input_guard::Interference::PointerMotion;
     action.validate()?;
+    if matches!(action.kind, ActionKind::KeyChord) {
+        check_chord_scope(
+            action.modifiers.as_deref().unwrap_or_default(),
+            chord_key(action.key.as_deref())?,
+        )?;
+    }
     let fresh = current_window(window)?;
     let (root, nodes, complete, foreground) = tree(&fresh)?;
     if !complete {
@@ -821,10 +1168,16 @@ fn act(
         ));
     }
     validate_state(expected_nodes, &nodes, expected_state)?;
+    let expected_path = expected.handle.as_os_path().ok_or_else(|| {
+        err(
+            "invalid_target",
+            "macOS desktop target requires an os_path handle",
+        )
+    })?;
     let actual = nodes
         .iter()
-        .find(|n| n.native_path == expected.native_path)
-        .ok_or_else(|| err("target_missing", "Target path no longer exists"))?;
+        .find(|n| n.handle == expected.handle)
+        .ok_or_else(|| err("target_missing", "Target handle no longer exists"))?;
     if !same_target(expected, actual) {
         return Err(err(
             "target_changed",
@@ -832,7 +1185,7 @@ fn act(
         ));
     }
     let mut element = root;
-    for index in &expected.native_path {
+    for index in expected_path {
         element = children(&element, "AXChildren")?
             .into_iter()
             .nth(*index as usize)
@@ -841,7 +1194,7 @@ fn act(
     // A second direct read closes the traversal-to-action gap as far as AX allows.
     let final_node = describe(
         &element,
-        expected.native_path.clone(),
+        expected_path.to_vec(),
         expected.id.clone(),
         expected.parent.clone(),
     )?;
@@ -851,7 +1204,11 @@ fn act(
             "Target changed during action preparation",
         ));
     }
+    if mode == SessionMode::DryRun {
+        return Ok(Receipt::dry_run(action));
+    }
     let dispatch = now_ms();
+    let dispatch_started = Instant::now();
     match action.kind {
         ActionKind::Press => {
             pointer_motion |= input_guard::check_semantic(expected_input)?
@@ -888,6 +1245,20 @@ fn act(
                 .uncertain());
             }
         }
+        ActionKind::TypeText | ActionKind::Click | ActionKind::Scroll
+            if mode == SessionMode::Background =>
+        {
+            pointer_motion |= act_in_background(&element, &final_node, action, expected_input)?;
+        }
+        ActionKind::DomQuery
+        | ActionKind::DomWrite
+        | ActionKind::DomReadback
+        | ActionKind::DomFrameState => {
+            return Err(err(
+                "unsupported_action",
+                "DOM actions require a browser DOM adapter",
+            ));
+        }
         ActionKind::TypeText | ActionKind::Click | ActionKind::Scroll => {
             if !foreground {
                 return Err(err(
@@ -909,6 +1280,7 @@ fn act(
                     "Input point must lie inside the target and attached window",
                 ));
             }
+            check_unoccluded(&fresh, bounds)?;
             let mut hit = std::ptr::null();
             let system = unsafe { AXUIElement::new_system_wide() };
             let status = unsafe {
@@ -986,6 +1358,53 @@ fn act(
                 _ => unreachable!(),
             }
         }
+        ActionKind::RunCommand | ActionKind::RunScript | ActionKind::EvalBrowserScript => {
+            return Err(err("invalid_action", "Scripts run in the sandbox only"));
+        }
+        ActionKind::KeyChord => {
+            if mode == SessionMode::Background || !foreground {
+                return Err(err(
+                    "foreground_mismatch",
+                    "A key chord requires the exact target window in the foreground",
+                ));
+            }
+            let (key, shifted) = macos_enigo_key(chord_key(action.key.as_deref())?)?;
+            let mut held = Vec::new();
+            for m in action.modifiers.as_deref().unwrap_or_default() {
+                held.push(macos_enigo_modifier(m)?);
+            }
+            if shifted && !held.contains(&Key::Shift) {
+                held.push(Key::Shift);
+            }
+            let settings = Settings {
+                open_prompt_to_get_permissions: false,
+                independent_of_keyboard_state: true,
+                ..Settings::default()
+            };
+            let mut input = Enigo::new(&settings)
+                .map_err(|e| DesktopError::new("input_unavailable", e.to_string()))?;
+            chord_recipient(actual, bool_attr(&element, "AXFocused")?.unwrap_or(false))?;
+            input_guard::check(expected_input)?;
+            let failed =
+                |e: enigo::InputError| DesktopError::new("input_failed", e.to_string()).uncertain();
+            let mut pressed = Vec::with_capacity(held.len());
+            let mut result = Ok(());
+            for m in held {
+                // Released below even when the press reports a failure.
+                pressed.push(m);
+                result = input.key(m, Direction::Press).map_err(failed);
+                if result.is_err() {
+                    break;
+                }
+            }
+            if result.is_ok() {
+                result = input.key(key, Direction::Click).map_err(failed);
+            }
+            for m in pressed.into_iter().rev() {
+                result = result.and(input.key(m, Direction::Release).map_err(failed));
+            }
+            result?;
+        }
     }
     Ok(Receipt {
         action_id: action.action_id.clone(),
@@ -993,10 +1412,20 @@ fn act(
         dispatched_at_ms: dispatch,
         verified: false,
         pointer_motion,
+        input_stamp: None,
+        script_result: None,
+        timings: ReceiptTimings::dispatched(dispatch_started),
+        readback: None,
     })
 }
 
 pub fn execute(request: WorkerRequest) -> Result<Value> {
+    // One pool per operation: the helper process outlives the operation, so
+    // autoreleased images and trees would otherwise pile up until it exits.
+    objc2::rc::autoreleasepool(|_| execute_in_pool(request))
+}
+fn execute_in_pool(request: WorkerRequest) -> Result<Value> {
+    let started = Instant::now();
     // A fresh CLI helper has no AppKit/WindowServer connection. ScreenCaptureKit
     // otherwise aborts inside CGS_REQUIRE_INIT instead of returning an error.
     // Prohibited activation initializes that connection without focusing us.
@@ -1017,7 +1446,7 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
     }
     match request.op.as_str() {
         "probe" => Ok(
-            json!({"protocol_version":1,"platform":"macos","architecture":std::env::consts::ARCH,"accessibility":{"state":if unsafe { AXIsProcessTrusted() } {"granted"} else {"denied"}},"screen_capture":{"state":if CGPreflightScreenCaptureAccess() {"granted"} else {"denied"},"backend":"screencapturekit","scope":"window"},"external_input":{"implementation":"bounded_hid_counter","hardware_qualification":"not_tested","synthetic_sources":"unclassified","continuous":false,"stored_data":"counters_only"},"qualification":"not_tested"}),
+            json!({"protocol_version":1,"action_readback":true,"sensitive_action_hint":true,"platform":"macos","architecture":std::env::consts::ARCH,"accessibility":{"state":if unsafe { AXIsProcessTrusted() } {"granted"} else {"denied"}},"screen_capture":{"state":if CGPreflightScreenCaptureAccess() {"granted"} else {"denied"},"backend":"screencapturekit","scope":"window","pre_encode_password_masking":true},"ocr":{"backend":"vision","state":if VisionOcrEngine::is_available() {"available"} else {"unavailable"}},"external_input":{"implementation":"bounded_hid_counter","hardware_qualification":"not_tested","synthetic_sources":"unclassified","continuous":false,"stored_data":"counters_only"},"qualification":"not_tested"}),
         ),
         "attach" => {
             let attach = request
@@ -1061,37 +1490,20 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
             }
             let expected = request
                 .window
+                .as_ref()
                 .ok_or_else(|| err("invalid_request", "Window required"))?;
-            // One flow owns the order of the reads (desktop_core::capture_flow):
-            // two enumerations, two tree walks and exactly one image, which is
-            // the image returned.
-            let bracketed = observe_bracketed(
+            let mut observation = observe_requested(
                 &mut LiveSource {
                     pid: expected.pid,
                     window_id: expected.window_id,
                 },
-                &expected.process_identity,
+                &VisionOcrEngine,
+                &request,
             )?;
             pointer_motion |= input_guard::check_semantic(&input_stamp)?
                 == input_guard::Interference::PointerMotion;
-            let complete = bracketed.complete;
-            let observation = Observation {
-                observation_id: String::new(),
-                epoch: 0,
-                captured_at_ms: bracketed.captured_at_ms,
-                tree_at_ms: bracketed.tree_at_ms,
-                window: bracketed.window,
-                nodes: bracketed.nodes,
-                screenshot: bracketed.screenshot,
-                complete,
-                pointer_motion,
-                input_stamp: Some(input_stamp),
-                truncated_reason: if complete {
-                    None
-                } else {
-                    Some("node_or_depth_limit".into())
-                },
-            };
+            observation.input_stamp = Some(input_stamp);
+            observation.pointer_motion = pointer_motion;
             serde_json::to_value(observation)
                 .map_err(|e| DesktopError::new("serialization", e.to_string()))
         }
@@ -1117,18 +1529,20 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
             let expected_state = request
                 .expected_state
                 .ok_or_else(|| err("invalid_request", "Expected observation state required"))?;
-            let receipt = match target {
+            request.mode.admit(&target)?;
+            let mut receipt = match &target {
                 ResolvedTarget::Semantic { node } => act(
                     &window,
-                    &node,
+                    node,
                     &action,
                     &expected_state,
                     &expected_nodes,
                     &expected_input,
+                    request.mode,
                 )?,
                 ResolvedTarget::Visual { visual } => visual_act(
                     &window,
-                    &visual,
+                    visual,
                     &request
                         .visual_anchor
                         .ok_or_else(|| err("invalid_request", "Visual anchor required"))?,
@@ -1136,13 +1550,83 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                     &expected_state,
                     &expected_nodes,
                     &expected_input,
+                    request.mode,
                 )?,
             };
+            read_back(
+                &mut LiveSource {
+                    pid: window.pid,
+                    window_id: window.window_id,
+                },
+                &window,
+                &expected_nodes,
+                &target,
+                &action,
+                elapsed_ms(started),
+                &mut receipt,
+            );
             serde_json::to_value(receipt)
                 .map_err(|e| DesktopError::new("serialization", e.to_string()))
         }
         _ => Err(err("unknown_operation", "Unknown native helper operation")),
     }
+}
+
+fn macos_enigo_modifier(token: &str) -> Result<Key> {
+    match token {
+        "ctrl" => Ok(Key::Control),
+        "alt" => Ok(Key::Option),
+        "shift" => Ok(Key::Shift),
+        "meta" => Ok(Key::Meta),
+        _ => Err(err(
+            "invalid_action",
+            "Unsupported key chord modifier token",
+        )),
+    }
+}
+
+/// The key of a token, and whether it takes shift on this keyboard.
+fn macos_enigo_key(token: &str) -> Result<(Key, bool)> {
+    if let [character] = token.as_bytes() {
+        let CharacterKey { code, shift } = crate::keyboard::keycode(char::from(*character))
+            .ok_or_else(|| {
+                err(
+                    "keyboard_mapping_unavailable",
+                    "The current keyboard layout has no key for this chord",
+                )
+            })?;
+        return Ok((Key::Other(u32::from(code)), shift));
+    }
+    let key = match token {
+        "enter" => Key::Return,
+        "tab" => Key::Tab,
+        "escape" => Key::Escape,
+        "space" => Key::Space,
+        "backspace" => Key::Backspace,
+        "delete" => Key::Delete,
+        "up" => Key::UpArrow,
+        "down" => Key::DownArrow,
+        "left" => Key::LeftArrow,
+        "right" => Key::RightArrow,
+        "home" => Key::Home,
+        "end" => Key::End,
+        "page_up" => Key::PageUp,
+        "page_down" => Key::PageDown,
+        "f1" => Key::F1,
+        "f2" => Key::F2,
+        "f3" => Key::F3,
+        "f4" => Key::F4,
+        "f5" => Key::F5,
+        "f6" => Key::F6,
+        "f7" => Key::F7,
+        "f8" => Key::F8,
+        "f9" => Key::F9,
+        "f10" => Key::F10,
+        "f11" => Key::F11,
+        "f12" => Key::F12,
+        _ => return Err(err("invalid_action", "Unsupported key chord key token")),
+    };
+    Ok((key, false))
 }
 
 #[cfg(test)]

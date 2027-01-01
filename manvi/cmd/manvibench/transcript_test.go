@@ -27,25 +27,25 @@ func secretScrub(secret string) func(string) string {
 	return func(s string) string { return strings.ReplaceAll(s, secret, "[redacted]") }
 }
 
-// Transcripts are opt-in: a run without --transcripts writes no transcript
-// directory at all.
-func TestEpisodeTranscriptIsOptIn(t *testing.T) {
+// Scrubbed transcripts are enabled by default and can be explicitly disabled
+// via DisableTranscripts (--transcripts=false).
+func TestEpisodeTranscriptDefaultsOnAndCanBeDisabled(t *testing.T) {
 	out := t.TempDir()
 	tr := &episodeTranscript{log: transcriptLogQuoting(t, transcriptTestSecret), scrub: secretScrub(transcriptTestSecret)}
-	path, err := writeEpisodeTranscript(RunnerConfig{}, out, "binsearch", 0, "m", tr)
+	path, err := writeEpisodeTranscript(RunnerConfig{DisableTranscripts: true}, out, "binsearch", 0, "m", tr)
 	if err != nil {
-		t.Fatalf("writeEpisodeTranscript: %v", err)
+		t.Fatalf("writeEpisodeTranscript (disabled): %v", err)
 	}
 	if path != "" {
-		t.Fatalf("wrote %s without --transcripts", path)
+		t.Fatalf("wrote %s with DisableTranscripts=true", path)
 	}
 	if _, err := os.Stat(filepath.Join(out, transcriptDirName)); !os.IsNotExist(err) {
-		t.Fatalf("transcripts dir exists without --transcripts (stat err=%v)", err)
+		t.Fatalf("transcripts dir exists with DisableTranscripts=true (stat err=%v)", err)
 	}
 
-	path, err = writeEpisodeTranscript(RunnerConfig{Transcripts: true}, out, "binsearch", 0, "m", tr)
+	path, err = writeEpisodeTranscript(RunnerConfig{}, out, "binsearch", 0, "m", tr)
 	if err != nil || path == "" {
-		t.Fatalf("opted-in write: path=%q err=%v", path, err)
+		t.Fatalf("default write: path=%q err=%v", path, err)
 	}
 }
 

@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "serve"
+  ],
+  "summary": "Experimental `MANVI_EXP_AFFECTED_TESTS_GATE=1` (still off by default): a test command that also fails on the unchanged tree is reported as not run only when it names no failure that the unchanged tree lacks. Otherwise it stays failed and the reason names the new failures. Cargo tests run with `--no-fail-fast` for this comparison."
+}

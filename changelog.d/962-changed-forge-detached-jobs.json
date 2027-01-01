@@ -1,0 +1,9 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Commands offloaded to Forge are submitted as detached jobs with a 180 s heartbeat and their log is followed with `forge-route attach`, so a dropped connection or a restarted daemon resumes at the byte it had reached instead of losing the job. Timing out, cancelling the turn or giving up cancels the job. A long log keeps its start and its end, `forge-route`'s own `local (...)` line is the reported fallback reason, and `--priority` is passed explicitly (`gate`, or `adhoc` for the Forge part of a split command). A `forge-route` without these flags runs the job in the foreground, or the command runs locally.",
+  "pr": 962
+}

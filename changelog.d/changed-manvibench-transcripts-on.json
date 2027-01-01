@@ -1,0 +1,7 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`manvibench` writes each episode's scrubbed transcript by default (`--transcripts=false` turns it off), and with `--seed` each model request of an episode gets its own seed instead of repeating one. `scripts/local-model-server.sh` serves four requests at a time (`LOCAL_PROBE_SLOTS`), each with the whole `LOCAL_PROBE_CTX`."
+}

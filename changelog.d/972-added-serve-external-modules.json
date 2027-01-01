@@ -1,0 +1,10 @@
+{
+  "kind": "added",
+  "consumers": [
+    "serve",
+    "waylode",
+    "jarvis"
+  ],
+  "summary": "`manvi serve --module /abs/module.json` (or `MANVI_SERVE_MODULES`) forwards the `<namespace>.*` operations of another program, such as `jarvis serve --listen`, over a local Unix socket. Security impact: this lets a declared program answer host requests, and be started. Nothing is started or contacted until the declaration's SHA-256 fingerprint is in the MCP authorization list; the program gets a constructed environment, must run as the same user, and cannot claim a built-in namespace. Off unless a declaration is named.",
+  "pr": 972
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "On Windows the desktop broker captures with Windows Graphics Capture where it is available, reads the accessibility tree in cached batches, leaves out values of password fields, and finds the application behind a packaged app window. On Linux the probe reports the Wayland portals and PipeWire; Wayland sessions are still refused.",
+  "pr": 980
+}

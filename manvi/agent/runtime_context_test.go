@@ -4,13 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/adaptertest"
+	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
+	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -537,4 +542,151 @@ func TestRecoverFromOverflowOnSmallWindowsLowEstimate(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReactiveOverflowCompactionFromMidStreamProviderErrors(t *testing.T) {
+	t.Run("anthropic mid-stream context-length error frame triggers compaction", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if attempts.Add(1) == 1 {
+				_, _ = io.WriteString(w, `event: message_start
+data: {"type":"message_start","message":{"usage":{"input_tokens":12000}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}
+
+event: error
+data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 15000 tokens > 8192 maximum"}}
+
+`)
+				return
+			}
+			_, _ = io.WriteString(w, `event: message_start
+data: {"type":"message_start","message":{"usage":{"input_tokens":2000}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"compacted anthropic ok"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`)
+		}))
+		t.Cleanup(srv.Close)
+
+		b := bus.New()
+		log := session.NewLog()
+		reg := tools.NewRegistry(b)
+		seedOversizedHistory(t, log, 6)
+
+		prov := anthropic.New(srv.URL, adaptertest.Secret("sk-ant-test"))
+		models := llm.NewRegistry()
+		if err := models.Register(prov); err != nil {
+			t.Fatal(err)
+		}
+		loop, err := NewLoop(Config{
+			Provider:     prov,
+			Registry:     models,
+			Model:        "claude-opus-5-5",
+			SystemPrompt: "sys",
+			MaxSteps:     4,
+		}, b, log, reg)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := loop.Run(context.Background(), userMsg("continue"))
+		if err != nil {
+			t.Fatalf("loop.Run failed: %v", err)
+		}
+		if out.Final.Text() != "compacted anthropic ok" {
+			t.Fatalf("Final = %q, want %q", out.Final.Text(), "compacted anthropic ok")
+		}
+		if got := attempts.Load(); got != 2 {
+			t.Fatalf("attempts = %d, want 2", got)
+		}
+	})
+
+	t.Run("gemini mid-stream context-length error frame triggers compaction", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if attempts.Add(1) == 1 {
+				_, _ = io.WriteString(w, `event: interaction.created
+data: {"event_type":"interaction.created","interaction":{"status":"in_progress"}}
+
+event: step.delta
+data: {"event_type":"step.delta","step":{"type":"model_output","content":[{"type":"text","text":"partial"}]}}
+
+event: error
+data: {"event_type":"error","error":{"message":"prompt is too long: 15000 tokens > 8192 maximum","code":"invalid_request"}}
+
+`)
+				return
+			}
+			_, _ = io.WriteString(w, `event: interaction.created
+data: {"event_type":"interaction.created","interaction":{"status":"in_progress"}}
+
+event: step.delta
+data: {"event_type":"step.delta","step":{"type":"model_output","content":[{"type":"text","text":"compacted gemini ok"}]}}
+
+event: interaction.completed
+data: {"event_type":"interaction.completed","interaction":{"status":"completed","usage":{"total_input_tokens":2000,"total_output_tokens":5}}}
+
+event: done
+data: [DONE]
+
+`)
+		}))
+		t.Cleanup(srv.Close)
+
+		b := bus.New()
+		log := session.NewLog()
+		reg := tools.NewRegistry(b)
+		seedOversizedHistory(t, log, 6)
+
+		prov := gemini.New(srv.URL, adaptertest.Secret("gem-key"))
+		models := llm.NewRegistry()
+		if err := models.Register(prov); err != nil {
+			t.Fatal(err)
+		}
+		loop, err := NewLoop(Config{
+			Provider:     prov,
+			Registry:     models,
+			Model:        "gemini-3.7-flash",
+			SystemPrompt: "sys",
+			MaxSteps:     4,
+		}, b, log, reg)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := loop.Run(context.Background(), userMsg("continue"))
+		if err != nil {
+			t.Fatalf("loop.Run failed: %v", err)
+		}
+		if out.Final.Text() != "compacted gemini ok" {
+			t.Fatalf("Final = %q, want %q", out.Final.Text(), "compacted gemini ok")
+		}
+		if got := attempts.Load(); got != 2 {
+			t.Fatalf("attempts = %d, want 2", got)
+		}
+	})
 }

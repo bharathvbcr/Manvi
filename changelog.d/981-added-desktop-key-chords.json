@@ -1,0 +1,10 @@
+{
+  "kind": "added",
+  "consumers": [
+    "jarvis",
+    "cli",
+    "serve"
+  ],
+  "summary": "Desktop capabilities can press key chords: a `key_chord` step names a key and its modifiers and goes to the window or the focused control. Chords that the window system takes for itself, such as Alt+Tab or Meta+R, are refused.",
+  "pr": 981
+}

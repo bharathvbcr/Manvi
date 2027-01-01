@@ -35,6 +35,42 @@ func TruncatedStream(provider, missing string) *Error {
 		0, true)
 }
 
+// StreamReadError classifies a non-EOF error returned by SSE.Next at the
+// provider decoder boundary.
+//
+// Terminal, cancellation, stall, and decode-limit errors — io.EOF,
+// context.Canceled, context.DeadlineExceeded, *ErrStalled, *ErrOversizedFrame,
+// and *ErrOversizedEvent — pass through unchanged. Any other non-EOF read error
+// (such as io.ErrUnexpectedEOF, TCP resets, or HTTP/2 stream resets) is wrapped
+// into a retryable in-stream *Error preserving the underlying error via Unwrap.
+func StreamReadError(provider string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, io.EOF) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	var stalled *ErrStalled
+	if errors.As(err, &stalled) {
+		return err
+	}
+	var oversizedFrame *ErrOversizedFrame
+	if errors.As(err, &oversizedFrame) {
+		return err
+	}
+	var oversizedEvent *ErrOversizedEvent
+	if errors.As(err, &oversizedEvent) {
+		return err
+	}
+	var te *Error
+	if errors.As(err, &te) {
+		return err
+	}
+	return &Error{Provider: provider, Err: err, inStream: true}
+}
+
 // FirstTokenBudget is the longest a stream whose idle limit is idle may wait
 // for its first output: the larger of DefaultFirstTokenTimeout and idle. It is
 // the rule NewSSEWithStall applies, exported so a read that happens before the

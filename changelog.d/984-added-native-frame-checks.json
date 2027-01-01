@@ -1,0 +1,9 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "The desktop broker checks the size, stride and length of every captured frame before reading it. The probe reports whether password fields are masked before an image is encoded.",
+  "pr": 984
+}

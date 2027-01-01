@@ -1,0 +1,5 @@
+{
+  "kind": "fixed",
+  "consumers": ["jarvis", "cli"],
+  "summary": "The X11 input guard no longer takes CapsLock or NumLock being on for a held button: `observe` and `act` were refused as `external_interaction` for as long as either lock was on."
+}

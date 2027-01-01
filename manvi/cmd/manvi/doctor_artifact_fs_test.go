@@ -23,6 +23,16 @@ func stubArtifactProbe(t *testing.T, probe treefile.FileSystemProbe, err error) 
 	probeArtifactFileSystem = func(*artifacts.Store) (treefile.FileSystemProbe, error) { return probe, err }
 }
 
+// symlink makes the link a test is about. Every test here treats a failure the
+// same way: a link that cannot be made is a test that proved nothing, so it
+// fails and does not skip.
+func symlink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("this test needs a symbolic link (on Windows, developer mode or an administrator): %v", err)
+	}
+}
+
 // reportFor is doctor's row for a store over rel below anchor.
 func reportFor(t *testing.T, anchor, rel string) string {
 	t.Helper()
@@ -100,9 +110,7 @@ func TestDoctorNeverReportsAStoreThroughALinkAsSupported(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(elsewhere, "artifacts"), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(elsewhere, filepath.Join(base, ".devcouncil")); err != nil {
-		t.Skipf("cannot make a link here: %v", err)
-	}
+	symlink(t, elsewhere, filepath.Join(base, ".devcouncil"))
 	text := reportFor(t, base, filepath.Join(".devcouncil", "artifacts"))
 	if strings.Contains(text, "supported:") || !strings.Contains(text, "REFUSED:") ||
 		strings.Contains(text, "UNDETERMINED") || strings.Contains(text, "does not exist yet") {
@@ -115,9 +123,7 @@ func TestDoctorNeverReportsAStoreThroughALinkAsSupported(t *testing.T) {
 func TestDoctorRefusesDanglingSymlinkAtOrAboveArtifactAnchor(t *testing.T) {
 	base := t.TempDir()
 	dangling := filepath.Join(base, "dangling")
-	if err := os.Symlink(filepath.Join(base, "missing-target"), dangling); err != nil {
-		t.Skipf("cannot make a symlink here: %v", err)
-	}
+	symlink(t, filepath.Join(base, "missing-target"), dangling)
 
 	for _, tc := range []struct {
 		name   string
@@ -238,9 +244,7 @@ func TestDoctorReportIncludesTheArtifactFileSystem(t *testing.T) {
 	if err := os.RemoveAll(written); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(t.TempDir(), written); err != nil {
-		t.Fatal(err)
-	}
+	symlink(t, t.TempDir(), written)
 	if text := report(); asked || !strings.Contains(text, "artifact fs     NOT PROBED: the artifact store was refused") {
 		t.Fatalf("a store that is a link was probed (%v) or not said:\n%s", asked, text)
 	}

@@ -1,0 +1,10 @@
+{
+  "kind": "added",
+  "consumers": [
+    "jarvis",
+    "cli",
+    "serve"
+  ],
+  "summary": "A `schema_version` 2 capability can declare `object`, `array` and `file` parameters (JSON up to 256 KiB, PDF up to 512 KiB), narrowed with `max_bytes` and `mime_type`, and send one as an `http_request` body. Texts inside a sensitive one are masked one by one.",
+  "pr": 979
+}

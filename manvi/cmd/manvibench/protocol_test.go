@@ -468,3 +468,13 @@ func TestManifestRunStampsExternalSuiteProvenance(t *testing.T) {
 		t.Errorf("repeat_count = %#v (%T), want 1", proto["repeat_count"], proto["repeat_count"])
 	}
 }
+
+// A router model nothing would route to must not look like a tiered run.
+func TestTaskRouterModelsAreRefusedWhenNothingRoutes(t *testing.T) {
+	t.Setenv("MANVI_EXP_TASK_ROUTER", "0")
+	for _, cfg := range []RunnerConfig{{TaskRouterLiteModel: "small"}, {TaskRouterHeavyModel: "big"}} {
+		if err := refuseUnappliedProtocolFlags(cfg, local.Name); err == nil || !strings.Contains(err.Error(), "--task-router-") {
+			t.Errorf("refuseUnappliedProtocolFlags(%+v) = %v, want a refusal", cfg, err)
+		}
+	}
+}

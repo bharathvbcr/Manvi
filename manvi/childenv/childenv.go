@@ -178,6 +178,28 @@ func gitEnv(fold bool, extra []string) []string {
 	return allowlistedEnv(gitAllowlist, nil, fold, extra)
 }
 
+// Allowlisted is exactly the names given that are set here, for a child whose
+// caller has its own list. A name on Withheld is left out whoever listed it, and
+// so is a second spelling of a name already taken. It is never nil: a nil
+// environment is how os/exec is told to pass on everything.
+func Allowlisted(names []string) []string {
+	return allowlisted(names, foldEnvNames)
+}
+
+func allowlisted(names []string, fold bool) []string {
+	seen := map[string]bool{}
+	allow := make([]string, 0, len(names))
+	for _, name := range names {
+		key := envKey(name, fold)
+		if name == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		allow = append(allow, name)
+	}
+	return withoutProviderCredentials(allowlistedEnv(allow, nil, fold, nil), fold)
+}
+
 // allowlistedEnv is the names on allow that are set here, leaving out those keep
 // refuses (nil keeps all), then extra as Git describes it.
 func allowlistedEnv(allow []string, keep func(name, value string) bool, fold bool, extra []string) []string {

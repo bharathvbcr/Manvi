@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -989,5 +990,165 @@ func TestVerifyProseAgainstWhatRan(t *testing.T) {
 				t.Errorf("flagged = %t, want %t: %+v", rep.Flagged, tc.want, rep.Violations)
 			}
 		})
+	}
+}
+
+func TestClaimVerifierPerLoopContextRoutingAndDetachedIsolation(t *testing.T) {
+	parentRoot := t.TempDir()
+	childARoot := t.TempDir()
+	childBRoot := t.TempDir()
+
+	for _, pair := range [][2]string{
+		{parentRoot, "parent.go"},
+		{childARoot, "child_a.go"},
+		{childBRoot, "child_b.go"},
+	} {
+		if err := os.WriteFile(filepath.Join(pair[0], pair[1]), []byte("package p\n"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", pair[1], err)
+		}
+	}
+
+	b := bus.New()
+	parentReg := NewRegistry(b)
+	parentCV, err := parentReg.EnableClaimVerify(parentRoot)
+	if err != nil || parentCV == nil {
+		t.Fatalf("EnableClaimVerify: cv=%v err=%v", parentCV, err)
+	}
+	if got := parentCV.WorkspaceRoot(); got != parentRoot {
+		t.Fatalf("WorkspaceRoot() = %q; want %q", got, parentRoot)
+	}
+	if err := parentReg.Register(Tool{
+		Schema: llm.ToolSchema{
+			Name:        "devcouncil_read_file",
+			InputSchema: json.RawMessage(`{"type":"object"}`),
+		},
+		ReadOnly: true,
+		Handler: func(_ context.Context, _ Call) Result {
+			return Result{Text: "ok"}
+		},
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	preCountBefore := bus.Listeners[PreExecute](b)
+	postCountBefore := bus.Listeners[PostExecute](b)
+
+	// Requirement 1: Subset and CloneEmpty do not copy claimVerifier.
+	subsetChild := parentReg.Subset(func(Tool) bool { return true })
+	if subsetChild.ClaimVerifier() != nil {
+		t.Fatal("Subset copied parent ClaimVerifier; want nil")
+	}
+	clonedChild := parentReg.CloneEmpty()
+	if clonedChild.ClaimVerifier() != nil {
+		t.Fatal("CloneEmpty copied parent ClaimVerifier; want nil")
+	}
+
+	// Context helpers handle nil ctx and round-trip values.
+	var nilCtx context.Context
+	if got := ClaimVerifierFromContext(nilCtx); got != nil {
+		t.Fatalf("ClaimVerifierFromContext(nil) = %v; want nil", got)
+	}
+	if got := ClaimVerifierFromContext(context.Background()); got != nil {
+		t.Fatalf("ClaimVerifierFromContext(bg) = %v; want nil", got)
+	}
+
+	// Detached/background call on an unattached derived child registry must never
+	// fall back to mutating the parent verifier.
+	_ = subsetChild.Run(context.Background(), Call{
+		ID:        "detached-unattached",
+		Name:      "devcouncil_read_file",
+		Arguments: json.RawMessage(`{"path":"parent.go"}`),
+	})
+	if len(parentCV.Probes()) != 0 || len(parentCV.Receipts()) != 0 {
+		t.Fatalf("unattached child detached call mutated parent verifier: probes=%d receipts=%d",
+			len(parentCV.Probes()), len(parentCV.Receipts()))
+	}
+
+	// Attach fresh child verifiers without registering duplicate bus listeners.
+	childACV, err := NewClaimVerifier(childARoot)
+	if err != nil {
+		t.Fatalf("NewClaimVerifier(childA): %v", err)
+	}
+	childBCV, err := NewClaimVerifier(childBRoot)
+	if err != nil {
+		t.Fatalf("NewClaimVerifier(childB): %v", err)
+	}
+	childAReg := parentReg.Subset(func(Tool) bool { return true })
+	childBReg := parentReg.Subset(func(Tool) bool { return true })
+	childAReg.SetClaimVerifier(childACV)
+	childBReg.SetClaimVerifier(childBCV)
+
+	if got := bus.Listeners[PreExecute](b); got != preCountBefore {
+		t.Fatalf("PreExecute listeners changed after SetClaimVerifier: got %d, want %d", got, preCountBefore)
+	}
+	if got := bus.Listeners[PostExecute](b); got != postCountBefore {
+		t.Fatalf("PostExecute listeners changed after SetClaimVerifier: got %d, want %d", got, postCountBefore)
+	}
+
+	ctxA := WithClaimVerifier(context.Background(), childACV)
+	ctxB := WithClaimVerifier(context.Background(), childBCV)
+	if ClaimVerifierFromContext(ctxA) != childACV {
+		t.Fatal("ClaimVerifierFromContext(ctxA) did not return childACV")
+	}
+	if ClaimVerifierFromContext(ctxB) != childBCV {
+		t.Fatal("ClaimVerifierFromContext(ctxB) did not return childBCV")
+	}
+
+	// Execute parent + two concurrent children simultaneously, plus a detached
+	// background call on childAReg (no WithClaimVerifier on ctx).
+	var wg sync.WaitGroup
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		_ = parentReg.Run(context.Background(), Call{
+			ID:        "p1",
+			Name:      "devcouncil_read_file",
+			Arguments: json.RawMessage(`{"path":"parent.go"}`),
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		_ = childAReg.Run(ctxA, Call{
+			ID:        "a1",
+			Name:      "devcouncil_read_file",
+			Arguments: json.RawMessage(`{"path":"child_a.go"}`),
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		// Detached call on childAReg should still route to childACV, not parentCV.
+		_ = childAReg.Run(context.Background(), Call{
+			ID:        "a2",
+			Name:      "devcouncil_read_file",
+			Arguments: json.RawMessage(`{"path":"child_a.go"}`),
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		_ = childBReg.Run(ctxB, Call{
+			ID:        "b1",
+			Name:      "devcouncil_read_file",
+			Arguments: json.RawMessage(`{"path":"child_b.go"}`),
+		})
+	}()
+	wg.Wait()
+
+	if pRecs := parentCV.Receipts(); len(pRecs) != 1 || pRecs[0].TargetPath != "parent.go" {
+		t.Fatalf("parent receipts = %+v; want 1 receipt for parent.go", pRecs)
+	}
+	if pProbes := parentCV.Probes(); len(pProbes) != 1 || pProbes[0].Path != "parent.go" || !pProbes[0].Passed {
+		t.Fatalf("parent probes = %+v; want 1 passed probe for parent.go", pProbes)
+	}
+	if aRecs := childACV.Receipts(); len(aRecs) != 2 || aRecs[0].TargetPath != "child_a.go" || aRecs[1].TargetPath != "child_a.go" {
+		t.Fatalf("childA receipts = %+v; want 2 receipts for child_a.go", aRecs)
+	}
+	if aProbes := childACV.Probes(); len(aProbes) != 2 || !aProbes[0].Passed || !aProbes[1].Passed {
+		t.Fatalf("childA probes = %+v; want 2 passed probes for child_a.go", aProbes)
+	}
+	if bRecs := childBCV.Receipts(); len(bRecs) != 1 || bRecs[0].TargetPath != "child_b.go" {
+		t.Fatalf("childB receipts = %+v; want 1 receipt for child_b.go", bRecs)
+	}
+	if bProbes := childBCV.Probes(); len(bProbes) != 1 || bProbes[0].Path != "child_b.go" || !bProbes[0].Passed {
+		t.Fatalf("childB probes = %+v; want 1 passed probe for child_b.go", bProbes)
 	}
 }

@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "jarvis"
+  ],
+  "summary": "`budget.Limits` and `budget.Provider` take an optional `PricePolicy` whose per-model prices are used to reserve and settle instead of the provider's own table. A model it does not price is refused. Without one, nothing changes.",
+  "pr": 976
+}

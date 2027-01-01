@@ -133,6 +133,40 @@ func (s *stacked) SettledCost(model string, u llm.Usage) (int64, bool) {
 	return 0, false
 }
 
+// PricePolicy is the first layer's that has one, as SettledCost is: the outermost
+// authority's prices are the ones it charges. A model any layer's policy declines
+// has no price. It is nil when no layer has a policy.
+func (s *stacked) PricePolicy() PricePolicy {
+	var policies []PricePolicy
+	for _, layer := range s.layers {
+		if pp, ok := layer.(pricePolicyProvider); ok {
+			if policy := pp.PricePolicy(); policy != nil {
+				policies = append(policies, policy)
+			}
+		}
+	}
+	if len(policies) == 0 {
+		return nil
+	}
+	return PricePolicyFunc(func(model string) (Prices, bool) {
+		first, ok := policies[0].PriceOf(model)
+		for _, policy := range policies[1:] {
+			if _, priced := policy.PriceOf(model); !priced {
+				ok = false
+			}
+		}
+		if !ok {
+			return Prices{}, false
+		}
+		return first, true
+	})
+}
+
 // Authority is the Authorizer p meters against: its Authorizer, else its
 // Ledger, else nil.
 func (p *Provider) Authority() Authorizer { return p.authorizer() }
+
+// EffectivePricePolicy is the PricePolicy p prices with, wherever it is set, or
+// nil when p uses the inner provider's own table. A caller that rebuilds p around
+// another Authorizer hands it on.
+func (p *Provider) EffectivePricePolicy() PricePolicy { return p.pricePolicy() }

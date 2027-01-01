@@ -1,0 +1,5 @@
+{
+  "kind": "fixed",
+  "consumers": ["cli", "serve"],
+  "summary": "A web fetch whose time limit has passed now fails, instead of sometimes returning an empty page as if the server had sent it."
+}

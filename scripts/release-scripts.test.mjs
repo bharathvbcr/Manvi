@@ -635,7 +635,7 @@ describe("release-consumer-gate.sh", () => {
   });
 });
 
-describe("release-publish.sh dry run with contract assets", () => {
+describe("release-publish.sh dry run and Cosign keyless signing", () => {
   const git = (cwd, ...args) =>
     execFileSync(
       "git",
@@ -643,16 +643,26 @@ describe("release-publish.sh dry run with contract assets", () => {
       { encoding: "utf8" },
     ).trim();
 
-  it("validates, checksums, records in provenance, and passes contract assets to gh release create", () => {
+  function setupPublishFixture({ unsigned = false, withGitTags = false, withSidecarGenerator = false } = {}) {
     const tag = "v0.0.5";
     const version = "0.0.5";
-    const commit = "c".repeat(40);
-    const top = temp("manvi-publish-dryrun-");
+    const top = temp("manvi-publish-");
 
     // Minimal pinned sibling checkouts so check-release.mjs runs end to end.
     const devCouncilDir = path.join(top, "DevCouncil");
     mkdirSync(path.join(devCouncilDir, "backend", "contracts"), { recursive: true });
     writeFileSync(path.join(devCouncilDir, "backend", "contracts", "README.md"), "# contracts\n");
+    if (withSidecarGenerator) {
+      mkdirSync(path.join(devCouncilDir, "scripts"), { recursive: true });
+      writeFileSync(
+        path.join(devCouncilDir, "scripts", "generate-sidecar-manifest.mjs"),
+        `import { writeFileSync } from "node:fs";
+const idx = process.argv.indexOf("--out");
+if (idx < 0 || !process.argv[idx + 1]) process.exit(2);
+writeFileSync(process.argv[idx + 1], JSON.stringify({ signed: true }) + "\\n");
+`,
+      );
+    }
     git(devCouncilDir, "init", "--quiet");
     git(devCouncilDir, "add", "-A");
     git(devCouncilDir, "commit", "--quiet", "-m", "pin");
@@ -675,7 +685,7 @@ describe("release-publish.sh dry run with contract assets", () => {
     mkdirSync(path.join(root, "manvi"), { recursive: true });
     mkdirSync(path.join(root, "dist"), { recursive: true });
 
-    for (const wf of ["release.yml", "verify.yml", "rollback-release.yml"]) {
+    for (const wf of ["release.yml", "verify.yml", "nightly-verify.yml", "rollback-release.yml"]) {
       copyFileSync(path.join(REPO_ROOT, ".github", "workflows", wf), path.join(root, ".github", "workflows", wf));
     }
     for (const script of [
@@ -723,10 +733,20 @@ describe("release-publish.sh dry run with contract assets", () => {
       `## [${version}] - 2026-12-19\n\n- Shipped ${tag}.\n`;
     writeFileSync(path.join(root, "CHANGELOG.md"), renderChangelog(baseChangelog, []));
 
+    let commit = "c".repeat(40);
+    if (withGitTags) {
+      git(root, "init", "--quiet");
+      git(root, "add", "-A");
+      git(root, "commit", "--quiet", "-m", "release");
+      commit = git(root, "rev-parse", "HEAD");
+      git(root, "tag", tag);
+      git(root, "tag", `manvi/${tag}`);
+    }
+
     // Stage all expected binaries and their CycloneDX SBOMs.
     const dist = path.join(root, "dist");
-    const binaries = expectedBinaries(tag);
-    const sboms = expectedSboms(tag);
+    const binaries = expectedBinaries(tag, { unsigned });
+    const sboms = expectedSboms(tag, { unsigned });
     binaries.forEach((name, i) => {
       const body = Buffer.from(`binary-payload:${name}\n`);
       writeFileSync(path.join(dist, name), body);
@@ -752,13 +772,75 @@ describe("release-publish.sh dry run with contract assets", () => {
     const tarballSha = sha(readFileSync(path.join(dist, tarballName)));
     const schemaSha = sha(schemaBytes);
 
+    return { top, root, dist, tag, version, commit, binaries, sboms, tarballName, tarballSha, schemaSha };
+  }
+
+  function makeFakeBin(dir, { cosignBehavior = "sign", ghViewExists = false } = {}) {
+    const bin = path.join(dir, "fake-bin");
+    mkdirSync(bin, { recursive: true });
+    const cosignLog = path.join(dir, "cosign.log");
+    const ghLog = path.join(dir, "gh.log");
+    writeFileSync(cosignLog, "");
+    writeFileSync(ghLog, "");
+
+    if (cosignBehavior !== "absent") {
+      const cosignScript =
+        cosignBehavior === "fail"
+          ? `#!/usr/bin/env bash
+echo "$*" >> "$COSIGN_LOG"
+echo "cosign failed unexpectedly" >&2
+exit 1
+`
+          : `#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "$COSIGN_LOG"
+bundle=""
+prev=""
+for arg in "$@"; do
+  if [[ "$prev" == "--bundle" ]]; then bundle="$arg"; fi
+  prev="$arg"
+done
+if [[ -n "$bundle" ]]; then
+  printf '{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json","target":"%s"}\\n' "\${!#}" > "$bundle"
+fi
+`;
+      const cosignPath = path.join(bin, "cosign");
+      writeFileSync(cosignPath, cosignScript);
+      chmodSync(cosignPath, 0o755);
+    }
+
+    const ghPath = path.join(bin, "gh");
+    writeFileSync(
+      ghPath,
+      `#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "$GH_LOG"
+if [[ "$1" == "release" && "$2" == "view" ]]; then
+  exit ${ghViewExists ? 0 : 1}
+fi
+exit 0
+`,
+    );
+    chmodSync(ghPath, 0o755);
+
+    return { bin, cosignLog, ghLog };
+  }
+
+  it("validates, checksums, records in provenance, skips Cosign signing on dry run, and passes contract assets to gh release create", () => {
+    const { top, root, dist, tag, commit, binaries, sboms, tarballName, tarballSha, schemaSha } = setupPublishFixture();
+    // Place a failing cosign on PATH to prove dry runs never invoke cosign.
+    const { bin, cosignLog } = makeFakeBin(top, { cosignBehavior: "fail" });
+
     const publish = spawnSync("bash", [path.join(root, "scripts", "release-publish.sh")], {
       encoding: "utf8",
       env: {
         ...process.env,
+        PATH: `${bin}:${process.env.PATH}`,
+        COSIGN_LOG: cosignLog,
         // Set on pull_request runs. The fixture is not a checkout, so there is no
         // base to diff, and a release is not published from a pull request.
         GITHUB_BASE_REF: "",
+        GH_REPO: "bharathvbcr/Manvi",
         RELEASE_TAG: tag,
         RELEASE_COMMIT: commit,
         RELEASE_DRY_RUN: "1",
@@ -786,9 +868,162 @@ describe("release-publish.sh dry run with contract assets", () => {
     const notes = readFileSync(path.join(dist, "RELEASE_NOTES.md"), "utf8");
     assert.match(notes, /manvi-contracts-0\.0\.5\.tgz/);
     assert.match(notes, /serve\.ops\.schema\.json/);
+    assert.match(notes, /cosign verify-blob --bundle SHA256SUMS\.bundle/);
+    assert.match(notes, /cosign verify-blob --bundle PROVENANCE\.json\.bundle/);
+    assert.match(notes, /--certificate-identity "https:\/\/github\.com\/bharathvbcr\/Manvi\/\.github\/workflows\/release\.yml@refs\/tags\/v0\.0\.5"/);
+    assert.match(notes, /--certificate-oidc-issuer "https:\/\/token\.actions\.githubusercontent\.com"/);
 
+    assert.equal(readFileSync(cosignLog, "utf8").trim(), "", "cosign must not run during RELEASE_DRY_RUN=1");
+    assert.equal(existsSync(path.join(dist, "SHA256SUMS.bundle")), false);
+    assert.equal(existsSync(path.join(dist, "PROVENANCE.json.bundle")), false);
+    assert.match(publish.stdout, /dry run: skipping Cosign keyless signing/);
     assert.match(publish.stdout, /dry run, would run: gh release create v0\.0\.5/);
     assert.ok(publish.stdout.includes(`dist/${tarballName}`), publish.stdout);
     assert.ok(publish.stdout.includes("dist/serve.ops.schema.json"), publish.stdout);
+    assert.ok(!publish.stdout.includes("SHA256SUMS.bundle"), publish.stdout);
+    assert.ok(!publish.stdout.includes("PROVENANCE.json.bundle"), publish.stdout);
+  });
+
+  it("skips Cosign keyless signing when RELEASE_UNSIGNED=1", () => {
+    const { top, root, dist, tag, commit } = setupPublishFixture({ unsigned: true });
+    const { bin, cosignLog } = makeFakeBin(top, { cosignBehavior: "fail" });
+
+    const publish = spawnSync("bash", [path.join(root, "scripts", "release-publish.sh")], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: `${bin}:${process.env.PATH}`,
+        COSIGN_LOG: cosignLog,
+        GITHUB_BASE_REF: "",
+        GH_REPO: "bharathvbcr/Manvi",
+        RELEASE_TAG: tag,
+        RELEASE_COMMIT: commit,
+        RELEASE_DRY_RUN: "0",
+        RELEASE_UNSIGNED: "1",
+        GITHUB_REPOSITORY: "bharathvbcr/Manvi",
+        GITHUB_WORKFLOW_REF: "bharathvbcr/Manvi/.github/workflows/release.yml@refs/tags/v0.0.5",
+        GITHUB_RUN_ID: "42",
+        GITHUB_RUN_ATTEMPT: "1",
+        RUST_TOOLCHAIN: "1.100.0",
+      },
+    });
+    // Non-dry-run without git tags stops at check-release --require-head; re-test with git tags and fake gh.
+    assert.equal(publish.status, 1);
+
+    const tagged = setupPublishFixture({ unsigned: true, withGitTags: true });
+    const taggedBin = makeFakeBin(tagged.top, { cosignBehavior: "fail" });
+    const unsignedRun = spawnSync("bash", [path.join(tagged.root, "scripts", "release-publish.sh")], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: `${taggedBin.bin}:${process.env.PATH}`,
+        COSIGN_LOG: taggedBin.cosignLog,
+        GH_LOG: taggedBin.ghLog,
+        GITHUB_BASE_REF: "",
+        GH_REPO: "bharathvbcr/Manvi",
+        RELEASE_TAG: tagged.tag,
+        RELEASE_COMMIT: tagged.commit,
+        RELEASE_DRY_RUN: "0",
+        RELEASE_UNSIGNED: "1",
+        GITHUB_REPOSITORY: "bharathvbcr/Manvi",
+        GITHUB_WORKFLOW_REF: "bharathvbcr/Manvi/.github/workflows/release.yml@refs/tags/v0.0.5",
+        GITHUB_RUN_ID: "42",
+        GITHUB_RUN_ATTEMPT: "1",
+        RUST_TOOLCHAIN: "1.100.0",
+      },
+    });
+    assert.equal(unsignedRun.status, 0, `stdout:\n${unsignedRun.stdout}\nstderr:\n${unsignedRun.stderr}`);
+    assert.equal(readFileSync(taggedBin.cosignLog, "utf8").trim(), "", "cosign must not run when RELEASE_UNSIGNED=1");
+    assert.equal(existsSync(path.join(tagged.dist, "SHA256SUMS.bundle")), false);
+    assert.equal(existsSync(path.join(tagged.dist, "PROVENANCE.json.bundle")), false);
+    assert.match(unsignedRun.stdout, /unsigned release: skipping Cosign keyless signing/);
+    const notes = readFileSync(path.join(tagged.dist, "RELEASE_NOTES.md"), "utf8");
+    assert.match(notes, /Cosign keyless signature bundles.*skipped for unsigned runs/);
+  });
+
+  it("signs SHA256SUMS and PROVENANCE.json with Cosign keyless bundles and uploads them on non-dry-run publish", () => {
+    for (const ghViewExists of [false, true]) {
+      const { top, root, dist, tag, commit } = setupPublishFixture({
+        withGitTags: true,
+        withSidecarGenerator: true,
+      });
+      const { bin, cosignLog, ghLog } = makeFakeBin(top, { cosignBehavior: "sign", ghViewExists });
+
+      const publish = spawnSync("bash", [path.join(root, "scripts", "release-publish.sh")], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH}`,
+          COSIGN_LOG: cosignLog,
+          GH_LOG: ghLog,
+          GITHUB_BASE_REF: "",
+          GH_REPO: "bharathvbcr/Manvi",
+          RELEASE_TAG: tag,
+          RELEASE_COMMIT: commit,
+          RELEASE_DRY_RUN: "0",
+          RELEASE_UNSIGNED: "0",
+          WAYLODE_RELEASE_MANIFEST_SIGNING_KEY: "test-key",
+          GITHUB_REPOSITORY: "bharathvbcr/Manvi",
+          GITHUB_WORKFLOW_REF: "bharathvbcr/Manvi/.github/workflows/release.yml@refs/tags/v0.0.5",
+          GITHUB_RUN_ID: "42",
+          GITHUB_RUN_ATTEMPT: "1",
+          RUST_TOOLCHAIN: "1.100.0",
+          VERIFY_RUN_URL: "https://github.com/bharathvbcr/Manvi/actions/runs/10",
+          WAYLODE_RUN_URL: "https://github.com/bharathvbcr/GitPulse/actions/runs/20",
+          VANI_RUN_URL: "https://github.com/bharathvbcr/Vani/actions/runs/30",
+        },
+      });
+      assert.equal(publish.status, 0, `ghViewExists=${ghViewExists}\nstdout:\n${publish.stdout}\nstderr:\n${publish.stderr}`);
+
+      const cosignCalls = readFileSync(cosignLog, "utf8").trim().split("\n").filter(Boolean);
+      assert.deepEqual(cosignCalls, [
+        "sign-blob --yes --bundle dist/SHA256SUMS.bundle dist/SHA256SUMS",
+        "sign-blob --yes --bundle dist/PROVENANCE.json.bundle dist/PROVENANCE.json",
+      ]);
+      assert.equal(existsSync(path.join(dist, "SHA256SUMS.bundle")), true);
+      assert.equal(existsSync(path.join(dist, "PROVENANCE.json.bundle")), true);
+      assert.equal(existsSync(path.join(dist, "waylode-sidecar-manifest.json")), true);
+
+      const ghCalls = readFileSync(ghLog, "utf8").trim().split("\n").filter(Boolean);
+      const uploadCmd = ghViewExists
+        ? ghCalls.find((c) => c.startsWith(`release upload ${tag} `))
+        : ghCalls.find((c) => c.startsWith(`release create ${tag} `));
+      assert.ok(uploadCmd, `expected gh release ${ghViewExists ? "upload" : "create"} call, got:\n${ghCalls.join("\n")}`);
+      assert.ok(uploadCmd.includes("dist/SHA256SUMS.bundle"), uploadCmd);
+      assert.ok(uploadCmd.includes("dist/PROVENANCE.json.bundle"), uploadCmd);
+      assert.ok(uploadCmd.includes("dist/waylode-sidecar-manifest.json"), uploadCmd);
+    }
+  });
+
+  it("fails before publishing when cosign fails on a non-dry-run publish", () => {
+    const { top, root, tag, commit } = setupPublishFixture({
+      withGitTags: true,
+      withSidecarGenerator: true,
+    });
+    const { bin, cosignLog, ghLog } = makeFakeBin(top, { cosignBehavior: "fail" });
+
+    const publish = spawnSync("bash", [path.join(root, "scripts", "release-publish.sh")], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: `${bin}:${process.env.PATH}`,
+        COSIGN_LOG: cosignLog,
+        GH_LOG: ghLog,
+        GITHUB_BASE_REF: "",
+        GH_REPO: "bharathvbcr/Manvi",
+        RELEASE_TAG: tag,
+        RELEASE_COMMIT: commit,
+        RELEASE_DRY_RUN: "0",
+        RELEASE_UNSIGNED: "0",
+        WAYLODE_RELEASE_MANIFEST_SIGNING_KEY: "test-key",
+        GITHUB_REPOSITORY: "bharathvbcr/Manvi",
+        GITHUB_WORKFLOW_REF: "bharathvbcr/Manvi/.github/workflows/release.yml@refs/tags/v0.0.5",
+        GITHUB_RUN_ID: "42",
+        GITHUB_RUN_ATTEMPT: "1",
+        RUST_TOOLCHAIN: "1.100.0",
+      },
+    });
+    assert.notEqual(publish.status, 0);
+    assert.equal(readFileSync(ghLog, "utf8").trim(), "", "gh must not be invoked when cosign fails");
   });
 });

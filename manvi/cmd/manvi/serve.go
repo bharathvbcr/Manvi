@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +23,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
@@ -98,6 +101,11 @@ serve.status lists no schedules, and a saved schedule is neither run nor changed
 and does not hold the server up. The terminal interface passes it when it starts
 its own server. It needs --listen and is refused when --posture host is also
 given.
+
+--allow-verification-exec explicitly opts in to executing sandboxed affected
+tests and configured required repository checks during work.review.pr (including
+auto-fix verification). Off by default so untrusted pull-request code is never
+executed unless the operator opts in.
 `
 
 // serveCommand runs the stdio server until stdin closes or the process is
@@ -120,8 +128,24 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 	// that only took the default.
 	hostPostureNamed := false
 	schedules := false
+	allowVerificationExec := false
 	workbenchDB := ""
 	legacyWorkbenchCRUD := false
+	var moduleDeclPaths []string
+	if rawModules := strings.TrimSpace(os.Getenv("MANVI_SERVE_MODULES")); rawModules != "" {
+		for _, p := range filepath.SplitList(rawModules) {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			if !filepath.IsAbs(p) || strings.ContainsRune(p, '\x00') {
+				return fmt.Errorf("MANVI_SERVE_MODULES needs absolute module declaration paths")
+			}
+			moduleDeclPaths = append(moduleDeclPaths, filepath.Clean(p))
+		}
+	}
+	var approvalPubKeys []ed25519.PublicKey
+	approvalNonceLedger := ""
 	memguardSocket := strings.TrimSpace(os.Getenv("MANVI_MEMGUARD_SOCKET"))
 	if memguardSocket != "" {
 		// The variable gets the same check as --memguard-socket: a relative
@@ -179,6 +203,8 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 			}
 		case clidocs.ServeFlagSchedules.Flag():
 			schedules = true
+		case clidocs.ServeFlagAllowVerificationExec.Flag():
+			allowVerificationExec = true
 		case clidocs.ServeFlagWorkbenchDB.Flag():
 			if workbenchDB != "" {
 				return fmt.Errorf("--workbench-db must be supplied only once")
@@ -202,6 +228,34 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 				return fmt.Errorf("--memguard-socket needs an absolute unix socket path")
 			}
 			memguardSocket = filepath.Clean(args[i])
+		case clidocs.ServeFlagModule.Flag():
+			if i+1 >= len(args) {
+				return fmt.Errorf("--module needs an absolute external module declaration path")
+			}
+			i++
+			if !filepath.IsAbs(args[i]) || strings.ContainsRune(args[i], '\x00') {
+				return fmt.Errorf("--module needs an absolute external module declaration path")
+			}
+			moduleDeclPaths = append(moduleDeclPaths, filepath.Clean(args[i]))
+		case clidocs.ServeFlagApprovalPublicKey.Flag():
+			if i+1 >= len(args) {
+				return fmt.Errorf("--approval-public-key needs a base64 or hex Ed25519 public key")
+			}
+			i++
+			pub, err := parseApprovalPublicKey(args[i])
+			if err != nil {
+				return fmt.Errorf("--approval-public-key: %w", err)
+			}
+			approvalPubKeys = append(approvalPubKeys, pub)
+		case clidocs.ServeFlagApprovalNonceLedger.Flag():
+			if i+1 >= len(args) {
+				return fmt.Errorf("--approval-nonce-ledger needs a file path")
+			}
+			i++
+			if !filepath.IsAbs(args[i]) || strings.ContainsRune(args[i], '\x00') {
+				return fmt.Errorf("--approval-nonce-ledger needs an absolute file path")
+			}
+			approvalNonceLedger = filepath.Clean(args[i])
 		default:
 			nextIdx, handled, herr := applyHostResourceFlag(args, i, &hostResourceCfg)
 			if herr != nil {
@@ -261,12 +315,25 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 				"passthrough operations and is scheduled for removal; migrate to the dcstore CLI "+
 				"or in-process dc-store.\n")
 	}
+	if allowVerificationExec {
+		_, _ = fmt.Fprintf(notes,
+			"manvi serve: --allow-verification-exec enabled; work.review.pr may execute "+
+				"sandboxed affected tests and required repository checks.\n")
+	}
 
 	// SIGINT and SIGTERM end the server as cleanly as a closed stdin. Without
 	// this a host that kills the sidecar leaves a half-written line on the
 	// wire, which the host then reports as a protocol error against itself.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM) //nolint:gocritic // CLI serve entry point originates the signal-bound root context
 	defer stop()
+
+	// Opened before anything that would have to be stopped again when a module
+	// is refused.
+	external, closeExternal, err := openExternalModules(ctx, notes, moduleDeclPaths)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = closeExternal() }()
 
 	var hostRPC *serve.HostRPC
 	var creditAuthProvider func() serve.RelayCreditAuthorizer
@@ -303,8 +370,7 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 	// the sidecar in a scratch directory. WarmDevmapPool reuses one bounded
 	// `devmap mcp` stdio session per canonical root (`P0.3`).
 	mapProgram := component("MANVI_MAP_BINARY", "devmap")
-	devmapPool := serve.NewWarmDevmapPool(mapProgram.Path)
-	devmapPool.Chosen = mapProgram.Chosen
+	devmapPool := serve.NewWarmDevmapPoolComponent(mapProgram)
 	defer func() { _ = devmapPool.Close() }()
 	forRoot := func(ctx context.Context, root string) serve.DevmapClient { return devmapPool.ForRoot(ctx, root) }
 	resolver := serveHarnessResolver(reg)
@@ -321,6 +387,7 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 	}
 	requireRedactBinary, allowBuiltinRedaction := prReviewRedactionConfig(
 		os.Getenv("MANVI_PR_REVIEW_PROVIDER"),
+		os.Getenv("MANVI_LLM_PROVIDER_DEFAULT"),
 		os.Getenv("MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION"),
 	)
 	if allowBuiltinRedaction {
@@ -340,11 +407,14 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 		VerifierBinary:        verifierProgram.Path,
 		VerifierChosen:        verifierProgram.Chosen,
 		VerifierRejected:      verifierProgram.Rejected,
+		VerifierRefused:       verifierProgram.Refused,
 		RedactBinary:          redactBin,
 		RequireRedactBinary:   requireRedactBinary,
 		AllowBuiltinRedaction: allowBuiltinRedaction,
 		GrepBinary:            grepProgram.Path,
 		GrepChosen:            grepProgram.Chosen,
+		GrepRefused:           grepProgram.Refused,
+		AllowVerificationExec: allowVerificationExec,
 		Scrubber:              prReviewScrubber,
 		ArmScrubber:           armScrubber,
 		NewSessionLog:         newSessionLog,
@@ -493,12 +563,13 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 		critic := newServeCritic(reg)
 		critic.egress.Program = egressProgram
 		verify, err = serve.NewVerifyRunner(serve.VerifyDeps{
-			Client:         client,
-			Critic:         critic,
-			Command:        operatorVerifyCommand(),
-			VerifierBinary: verifierProgram.Path,
-			VerifierChosen: verifierProgram.Chosen,
-			CoverageFile:   os.Getenv("MANVI_COVERAGE"),
+			Client:          client,
+			Critic:          critic,
+			Command:         operatorVerifyCommand(),
+			VerifierBinary:  verifierProgram.Path,
+			VerifierChosen:  verifierProgram.Chosen,
+			VerifierRefused: verifierProgram.Refused,
+			CoverageFile:    os.Getenv("MANVI_COVERAGE"),
 			Devmap: func(ctx context.Context, worktree string) serve.DevmapClient {
 				return devmapPool.ForRoot(ctx, worktree)
 			},
@@ -562,19 +633,36 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 		// The operations stay registered so that a caller is told why.
 		modules = append(modules, serve.ScheduleModule{})
 	}
+	// Last, so that a clash with a built-in operation is refused as the module's.
+	modules = append(modules, external...)
+	var ticketVerifier *policy.TicketVerifier
+	var nonceLedgerPath string
+	if len(approvalPubKeys) > 0 {
+		nonceLedgerPath, err = approvalNonceLedgerPath(approvalNonceLedger, os.Getenv("MANVI_STATE_DIR"))
+		if err != nil {
+			return err
+		}
+		ledger, err := policy.NewNonceLedger(nonceLedgerPath)
+		if err != nil {
+			return fmt.Errorf("init approval nonce ledger: %w", err)
+		}
+		ticketVerifier = policy.NewTicketVerifier(approvalPubKeys, ledger)
+	}
 	options := serve.Options{
-		HardRules:       hardRules,
-		HardRulesOrigin: string(hardOrigin),
-		AllowNeighbors:  neighbors,
-		AllowSameDir:    sameDir,
-		Posture:         posture,
-		PostureTier:     harnessPosture,
-		WeakenedFlags:   weakened,
-		Subsystems:      devmapPool.SubsystemsForRoot,
-		Modules:         modules,
-		Diagnostics:     notes,
-		HostRPC:         hostRPC,
-		ResourceSteward: resourceSteward,
+		HardRules:               hardRules,
+		HardRulesOrigin:         string(hardOrigin),
+		AllowNeighbors:          neighbors,
+		AllowSameDir:            sameDir,
+		Posture:                 posture,
+		PostureTier:             harnessPosture,
+		WeakenedFlags:           weakened,
+		Subsystems:              devmapPool.SubsystemsForRoot,
+		Modules:                 modules,
+		Diagnostics:             notes,
+		HostRPC:                 hostRPC,
+		ResourceSteward:         resourceSteward,
+		ApprovalTicketVerifier:  ticketVerifier,
+		ApprovalNonceLedgerPath: nonceLedgerPath,
 	}
 	var closeOnce sync.Once
 	var runnersClosed bool
@@ -605,6 +693,7 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 			if client != nil {
 				client.Close()
 			}
+			closeErr = errors.Join(closeErr, closeExternal())
 		})
 		return closeErr
 	}
@@ -635,6 +724,41 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 	// After Shutdown, so the drain sees anything the drain logged.
 	_, _ = gussetcheck.DrainLogs(notes)
 	return err
+}
+
+// openExternalModules loads every declared external module. The function it
+// returns closes them all, and may be called more than once.
+func openExternalModules(ctx context.Context, notes io.Writer, declPaths []string) ([]serve.Module, func() error, error) {
+	var proxies []*serve.ExternalModuleProxy
+	closeAll := func() error {
+		var err error
+		for _, p := range proxies {
+			err = errors.Join(err, p.Close())
+		}
+		return err
+	}
+	if len(declPaths) == 0 {
+		return nil, closeAll, nil
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return nil, nil, fmt.Errorf("external modules: %w", err)
+	}
+	var modules []serve.Module
+	for _, path := range declPaths {
+		decl, err := serve.LoadExternalModuleDecl(path)
+		if err != nil {
+			return nil, nil, errors.Join(err, closeAll())
+		}
+		proxy, err := serve.OpenExternalModuleProxy(ctx, cwd, decl, notes)
+		if err != nil {
+			return nil, nil, errors.Join(err, closeAll())
+		}
+		proxies = append(proxies, proxy)
+		modules = append(modules, proxy)
+		_, _ = fmt.Fprintf(notes, "manvi serve: loaded external module %q (namespace %s, %d ops)\n", decl.Name, decl.Namespace, len(proxy.Operations()))
+	}
+	return modules, closeAll, nil
 }
 
 // takeSocketFlags removes --listen, --attach, and --idle-exit, with their
@@ -875,12 +999,15 @@ func workbenchEnhancementConfiguration(ctx context.Context, notes io.Writer, reg
 }
 
 // prReviewProviderFactory builds the provider `work.review.pr` sends a pull
-// request to, as MANVI_PR_REVIEW_PROVIDER selects it: unset or "bedrock" is
-// Amazon Bedrock, built by the review op itself exactly as with no selection;
-// "anthropic" is the Anthropic API under the operator's key; "local" is the
-// configured local model server, which the op accepts only on loopback. The
-// harness's default provider (`manvi use`, llm.default_provider) is never
-// read here: where pull request content goes is chosen for this op alone.
+// request to, resolving MANVI_PR_REVIEW_PROVIDER first and falling back to
+// MANVI_LLM_PROVIDER_DEFAULT when MANVI_PR_REVIEW_PROVIDER is blank: when both
+// are blank (or explicit "bedrock"), Amazon Bedrock is used via the review op
+// itself; "anthropic" is the Anthropic API under the operator's key; "local" is
+// the configured local model server, which the op accepts only on loopback.
+// Settings-file llm.default_provider (`manvi use`) is not read here, though
+// headless operators who set MANVI_LLM_PROVIDER_DEFAULT without
+// MANVI_PR_REVIEW_PROVIDER will route PR reviews to that default provider
+// instead of Bedrock unless they explicitly set MANVI_PR_REVIEW_PROVIDER=bedrock.
 // Any other value is refused, wrapping serve.ErrPRReviewProviderNotAllowed.
 // The provider keeps whatever metering buildProvider put around it; the op
 // adds its per-review envelope inside that authority.
@@ -903,19 +1030,21 @@ func prReviewProviderFactory(reg *flags.Registry, scrubber *credentials.Scrubber
 	})
 }
 
-// prReviewProviderChoice reads MANVI_PR_REVIEW_PROVIDER's value: blank is
+// prReviewProviderChoice reads the effective PR review provider value: blank is
 // bedrock, and only bedrock, anthropic and local are accepted.
 func prReviewProviderChoice(raw string) (string, error) {
 	return prreview.ProviderChoice(raw)
 }
 
 // prReviewRedactionConfig returns (requireRedactBinary, allowBuiltinRedaction)
-// for PRReviewDeps. Non-local providers default to requiring dcredact (fail
-// closed) unless MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION is explicitly set.
-// Local loopback providers may run without dcredact unless MANVI_REDACT_BINARY
-// is explicitly configured.
-func prReviewRedactionConfig(providerEnv, allowBuiltinEnv string) (requireBinary, allowBuiltin bool) {
-	return prreview.RedactionConfig(providerEnv, allowBuiltinEnv)
+// for PRReviewDeps using the same MANVI_PR_REVIEW_PROVIDER ->
+// MANVI_LLM_PROVIDER_DEFAULT -> bedrock fallback as prReviewProviderFactory.
+// Non-local providers default to requiring dcredact (fail closed) unless
+// MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION is explicitly set. Local loopback
+// providers may run without dcredact unless MANVI_REDACT_BINARY is explicitly
+// configured.
+func prReviewRedactionConfig(providerEnv, defaultProviderEnv, allowBuiltinEnv string) (requireBinary, allowBuiltin bool) {
+	return prreview.RedactionConfig(providerEnv, defaultProviderEnv, allowBuiltinEnv)
 }
 
 // scanGapSource opens the verification store a repository keeps under its own
@@ -1096,4 +1225,40 @@ func loadPRReviewSigningKeyFromEnv() (string, ed25519.PrivateKey, error) {
 		return "", nil, fmt.Errorf("%s: key_id %q is reserved for ephemeral keys", prReviewSigningKeyFileEnv, keyID)
 	}
 	return keyID, privKey, nil
+}
+
+// approvalNonceLedgerPath says where used approval tickets are recorded: the
+// flag, else an absolute MANVI_STATE_DIR. With neither there is nowhere a
+// restarted server would look, and it would accept a ticket that was already
+// used, so trusting a key without one is refused at start. A relative state
+// directory does not count: it is inside whichever folder the host started in,
+// where the agent the tickets restrain can delete it.
+func approvalNonceLedgerPath(flag, stateDir string) (string, error) {
+	if flag != "" {
+		return flag, nil
+	}
+	if stateDir = strings.TrimSpace(stateDir); filepath.IsAbs(stateDir) {
+		return filepath.Join(stateDir, "approval-nonces.json"), nil
+	}
+	return "", errors.New("--approval-public-key needs --approval-nonce-ledger PATH, or an absolute MANVI_STATE_DIR, to record used tickets across restarts")
+}
+
+// parseApprovalPublicKey decodes a 32-byte Ed25519 public key from standard
+// base64, raw base64, or 64-character hex.
+func parseApprovalPublicKey(raw string) (ed25519.PublicKey, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, fmt.Errorf("empty Ed25519 public key")
+	}
+	if len(s) == ed25519.PublicKeySize*2 {
+		if b, err := hex.DecodeString(s); err == nil && len(b) == ed25519.PublicKeySize {
+			return ed25519.PublicKey(b), nil
+		}
+	}
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding} {
+		if b, err := enc.DecodeString(s); err == nil && len(b) == ed25519.PublicKeySize {
+			return ed25519.PublicKey(b), nil
+		}
+	}
+	return nil, fmt.Errorf("expected 32-byte Ed25519 public key encoded as base64 or hex")
 }

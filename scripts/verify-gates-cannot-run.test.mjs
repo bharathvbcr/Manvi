@@ -15,6 +15,7 @@ import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { compare, parseVerdict } from "./check-verify-gaps.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const VERIFY = readFileSync(path.join(HERE, "..", "verify.sh"), "utf8").split("\n");
@@ -87,7 +88,38 @@ case "$1" in
     [ "\${GO_TIDY:-ok}" = diff ] && { echo "-	golang.org/x/sys v0.1.0"; exit 1; }
     exit 0 ;;
   tool) echo "total:	(statements)	91.0%"; exit \${GO_COVER_STATUS:-0} ;;
-  build|vet) [ "\${GO_BUILD:-ok}" = fail ] && { echo "undefined: workflow.Removed" >&2; exit 1; }; exit 0 ;;
+  build|vet)
+    [ "\${GO_BUILD:-ok}" = fail ] && { echo "undefined: workflow.Removed" >&2; exit 1; }
+    # check-consumers.sh runs what it builds, so a binary it asks for by name
+    # has to exist: one that listens on a socket, and one that refuses the
+    # module until it is trusted and then answers four requests.
+    while [ $# -gt 1 ]; do [ "$1" = -o ] && break; shift; done
+    case "\${2##*/}" in
+      jarvis) cat >"$2" <<'JARVIS'
+#!/usr/bin/env bash
+if [ "$2" = -h ]; then [ "\${JARVIS_LIVE:-ok}" = none ] || echo "  -idle-exit duration"; exit 0; fi
+[ "\${JARVIS_LIVE:-ok}" = fail ] && { echo "listen: refused" >&2; exit 1; }
+exec python3 -c 'import signal, socket, sys
+s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(); signal.pause()' "$3"
+JARVIS
+      ;;
+      manvi) cat >"$2" <<'MANVI'
+#!/usr/bin/env bash
+if [ -z "\${MANVI_MCP_TRUST:-}" ] && [ "\${MANVI_LIVE:-ok}" != trusting ]; then
+  printf 'untrusted module sha256:%064d\n' 0 >&2; exit 1
+fi
+refusal=E_AGENT_REFUSED; [ "\${MANVI_LIVE:-ok}" = admits ] && refusal=E_BAD_PARAMS
+cat >/dev/null
+echo '{"id":"1","ok":true,"result":{"ops":["jarvis.catalog.list","jarvis.doctor"]}}'
+echo '{"id":"2","ok":true,"result":{"entries":[]}}'
+echo '{"id":"3","ok":true,"result":{"job_id":"j"}}'
+echo '{"id":"4","ok":false,"error":{"code":"'$refusal'"}}'
+MANVI
+      ;;
+      *) exit 0 ;;
+    esac
+    chmod +x "$2"
+    exit 0 ;;
   run)
     [ "\${GO_DOCGEN:-ok}" = 127 ] && exit 127
     [ "\${GO_DOCGEN:-ok}" = differ ] && { echo "docgen: 1 file(s) out of date" >&2; exit 1; }
@@ -508,12 +540,56 @@ test("consumers: a Jarvis on a newer Go patch than Manvi's floor passes", () => 
   assert.equal(run.status, 0, run.out);
 });
 
+// manvi requires DevCouncil, so its floor may be below manvi's and not above it.
+test("consumers: DevCouncil, which manvi requires, may declare a lower Go and not a higher one", () => {
+  for (const [goVersion, ok] of [["1.26.9", true], [MANVI_GO_VERSION, true], ["1.27.99", false]]) {
+    const dir = mkdtempSync(path.join(tmpdir(), "gate-devcouncil-"));
+    mkdirSync(path.join(dir, "backend", "go_orchestrator"), { recursive: true });
+    writeFileSync(path.join(dir, "backend", "go_orchestrator", "go.mod"), `module example.com/dc\n\ngo ${goVersion}\n`);
+    const run = runGate([SEGMENTS.consumers], ["go"], { MANVI_CONSUMER_JARVIS: fakeJarvis(), MANVI_CONSUMER_DEVCOUNCIL: dir });
+    assert.equal(run.status === 0, ok, run.out);
+    if (!ok) assert.match(run.out, /above the go \S+ of manvi\/go\.mod/);
+  }
+});
+
 test("consumers: control — a Jarvis that builds and vets passes and says what it covered", () => {
-  const run = runGate([SEGMENTS.consumers], ["go"], { MANVI_CONSUMER_JARVIS: fakeJarvis() });
+  const jarvis = fakeJarvis();
+  mkdirSync(path.join(jarvis, "plugins", "jarvis"), { recursive: true });
+  writeFileSync(path.join(jarvis, "plugins", "jarvis", "mcp.json"), "{}\n");
+  const run = runGate([SEGMENTS.consumers], ["go"], { MANVI_CONSUMER_JARVIS: jarvis });
   assert.equal(run.status, 0, run.out);
   assert.match(run.out, /covered: Jarvis builds and vets/);
   assert.match(run.out, /PASS all gates/);
 });
+
+// Building and vetting still pass, so the step is not a failure; the two live
+// checks it left out are gates that did not run, and CI excuses neither.
+test("consumers: a Jarvis with nothing to run live names both live checks as gates that did not run", () => {
+  const run = runGate([SEGMENTS.consumers], ["go"], { MANVI_CONSUMER_JARVIS: fakeJarvis(), JARVIS_LIVE: "none" });
+  assert.equal(run.status, 0, run.out);
+  assert.match(run.out, /covered: Jarvis builds and vets/);
+  assertNotAPass(run, "no live Jarvis check");
+  const { gaps } = parseVerdict(run.out);
+  assert.equal(gaps.length, 2, run.out);
+  assert.match(gaps[0], /plugins\/jarvis\/mcp\.json.*live MCP smoke test did not run/);
+  assert.match(gaps[1], /serve --listen.*live proxy check did not run/);
+  const expected = JSON.parse(readFileSync(path.join(HERE, "verify-expected-gaps.json"), "utf8"));
+  for (const os of ["ubuntu-latest", "macos-latest"]) {
+    assert.deepEqual(compare({ gaps, skips: [] }, expected, os, "default", "checks").unexpectedGaps, gaps, os);
+  }
+});
+
+for (const [env, named, desc] of [
+  [{ JARVIS_LIVE: "fail" }, /jarvis serve --listen exited early/, "a Jarvis that does not start"],
+  [{ MANVI_LIVE: "trusting" }, /expected untrusted external module declaration to be refused/, "a module accepted without trust"],
+  [{ MANVI_LIVE: "admits" }, /jarvis\.inputs\.get not refused/, "an operation agents may not call, not refused as one"],
+]) {
+  test(`consumers: ${desc} fails the gate`, () => {
+    const run = runGate([SEGMENTS.consumers], ["go"], { MANVI_CONSUMER_JARVIS: fakeJarvis(), ...env });
+    assert.notEqual(run.status, 0, run.out);
+    assert.match(run.out, named);
+  });
+}
 
 // verify.sh discards a bench suite's output when it passes, so a claim the suite
 // could not check (stress_test.py's C6 fork denial under bwrap) would vanish

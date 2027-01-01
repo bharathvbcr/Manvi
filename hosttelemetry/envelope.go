@@ -8,11 +8,19 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // SchemaVersion is the current canonical version for state.json, status.json,
 // and cachedProbe JSON envelopes shared across memguard, Manvi, and forge-sched.
 const SchemaVersion = 1
+
+// MaxCrossHostClockSkew is the maximum forward clock skew tolerated for a
+// timestamp produced on another host (for example Forge's status.updated
+// compared against a Mac reader's local clock). Local-host timestamps
+// (state.json sampled_at_unix_ms and probe cache fetched_at) remain strict at
+// zero skew.
+const MaxCrossHostClockSkew = 5 * time.Second
 
 // Canonical envelope kinds for cross-repository JSON contracts.
 const (
@@ -82,15 +90,32 @@ func MarshalEnvelope(src EnvelopeTarget, expectedKind string) ([]byte, error) {
 	return json.Marshal(src, json.Deterministic(true))
 }
 
-// DecodeEnvelope strictly decodes JSON bytes into dst using encoding/json/v2
-// with RejectUnknownMembers(true), then validates that schema_version equals
+// DecodeEnvelope decodes JSON bytes into dst using encoding/json/v2, ignoring
+// unknown additive JSON members so older v1 readers remain forward-compatible
+// with newer v1 producers, while strictly validating that schema_version equals
 // SchemaVersion and kind equals expectedKind (when non-empty).
 func DecodeEnvelope(data []byte, expectedKind string, dst EnvelopeTarget) error {
+	return decodeEnvelope(data, expectedKind, dst, false)
+}
+
+// DecodeEnvelopeStrict decodes JSON bytes into dst using encoding/json/v2 with
+// RejectUnknownMembers(true), then validates that schema_version equals
+// SchemaVersion and kind equals expectedKind (when non-empty). Use this in
+// contract fixture and golden-file tests so CI detects misspelled keys.
+func DecodeEnvelopeStrict(data []byte, expectedKind string, dst EnvelopeTarget) error {
+	return decodeEnvelope(data, expectedKind, dst, true)
+}
+
+func decodeEnvelope(data []byte, expectedKind string, dst EnvelopeTarget, rejectUnknown bool) error {
 	if dst == nil {
 		return errors.New("hosttelemetry: nil decode target")
 	}
-	if err := json.Unmarshal(data, dst, json.RejectUnknownMembers(true)); err != nil {
-		if isUnknownMemberErr(err) {
+	var opts []json.Options
+	if rejectUnknown {
+		opts = append(opts, json.RejectUnknownMembers(true))
+	}
+	if err := json.Unmarshal(data, dst, opts...); err != nil {
+		if rejectUnknown && isUnknownMemberErr(err) {
 			return fmt.Errorf("%w: %w", ErrUnknownField, err)
 		}
 		return err
@@ -114,6 +139,28 @@ func isUnknownMemberErr(err error) bool {
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "unknown object member name") || strings.Contains(msg, "unknown field")
+}
+
+// CheckRemoteTimestamp validates a timestamp produced on another host against
+// the local reader's clock now. It returns a wrapped ErrFutureTimestamp when ts
+// exceeds now by more than MaxCrossHostClockSkew. If now is zero, time.Now() is
+// used; a zero ts is ignored so callers can report missing timestamps directly.
+func CheckRemoteTimestamp(ts, now time.Time) error {
+	return checkTimestampSkew(ts, now, MaxCrossHostClockSkew)
+}
+
+// checkTimestampSkew is CheckRemoteTimestamp with the caller's own allowance.
+func checkTimestampSkew(ts, now time.Time, maxSkew time.Duration) error {
+	if ts.IsZero() {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if ts.After(now.Add(maxSkew)) {
+		return fmt.Errorf("%w: remote timestamp %s is after now %s (max skew %s)", ErrFutureTimestamp, ts.UTC().Format(time.RFC3339Nano), now.UTC().Format(time.RFC3339Nano), maxSkew)
+	}
+	return nil
 }
 
 // ReadTrustedFile opens path without following a final symlink, verifies via

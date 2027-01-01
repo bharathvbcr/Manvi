@@ -136,6 +136,18 @@ func (s *supervisedSession) ContinueTurn(ctx context.Context, message string) er
 	return s.inner.ContinueTurn(ctx, s.applyResourceDirectives(message))
 }
 
+type maviModelSetter interface {
+	SetModel(ctx context.Context, model string) (string, error)
+}
+
+func (s *supervisedSession) SetModel(ctx context.Context, model string) (string, error) {
+	setter, ok := s.inner.(maviModelSetter)
+	if !ok {
+		return "", errors.New("this provider session does not support live model switching")
+	}
+	return setter.SetModel(ctx, model)
+}
+
 // applyResourceDirectives prepends active host throttle guidance to the prompt
 // or follow-up message delivered to the underlying provider session. Because
 // this runs inside supervisedSession rather than claimContinuation, stored
@@ -272,6 +284,15 @@ func canonicalReasonKeys(reasons []string) []string {
 	return out
 }
 
+func hasNewReasonKey(current, previous []string) bool {
+	for _, k := range current {
+		if !slices.Contains(previous, k) {
+			return true
+		}
+	}
+	return false
+}
+
 // checkMidTurnAdvisory inspects the steward for a mid-turn tier escalation (or
 // newly added cause while elevated/severe), refreshes SupervisorTelemetry, and
 // returns a non-terminal advisory event when one should be emitted.
@@ -295,14 +316,15 @@ func (s *supervisedSession) checkMidTurnAdvisory() (codingagent.Event, bool) {
 	prevRank := s.lastNotifiedTier.Rank()
 	curRank := dirs.Tier.Rank()
 	escalated := curRank > prevRank
-	causesChanged := curRank == prevRank && !slices.Equal(keys, s.lastNotifiedReasonKey)
+	newCauseAdded := curRank == prevRank && hasNewReasonKey(keys, s.lastNotifiedReasonKey)
 
-	// Always track the latest tier and cause set so de-escalation resets the
-	// threshold and a later re-escalation emits again.
+	// Always track the latest tier and cause set so de-escalation or partial
+	// recovery resets the baseline and a later re-escalation or returning cause
+	// emits again.
 	s.lastNotifiedTier = dirs.Tier
 	s.lastNotifiedReasonKey = keys
 
-	if !escalated && !causesChanged {
+	if !escalated && !newCauseAdded {
 		return codingagent.Event{}, false
 	}
 

@@ -1,0 +1,3 @@
+{"name":"cal_dedup_order","kind":"python","hidden":"hidden_test.py",
+ "protect":["test_dedup.py"],"timeout":60,
+ "blurb":"fix order-preserving deduplication with optional case-insensitive matching"}

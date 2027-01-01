@@ -9,7 +9,8 @@
     "holder": "manvi:verify",
     "pid": 4242,
     "wait": true,
-    "timeout_sec": 600
+    "timeout_sec": 600,
+    "ttl_sec": 60
   },
   "acquire_grant_response": {
     "v": 1,
@@ -33,6 +34,32 @@
     "v": 1,
     "ok": false,
     "error": "queue full",
+    "code": 75
+  },
+  "renew_request": {
+    "v": 1,
+    "op": "renew",
+    "id": "lease-20261215-120000-1",
+    "ttl_sec": 60
+  },
+  "renew_response": {
+    "v": 1,
+    "ok": true,
+    "lease": {
+      "id": "lease-20261215-120000-1",
+      "class": "heavy",
+      "slot": "heavy-1",
+      "holder": "manvi:verify",
+      "pid": 4242,
+      "uid": 501,
+      "tier": "clear",
+      "acquired_at": "2026-12-15T12:00:00Z"
+    }
+  },
+  "renew_refused_response": {
+    "v": 1,
+    "ok": false,
+    "error": "unknown lease \"lease-20261215-120000-1\"",
     "code": 75
   },
   "release_request": {

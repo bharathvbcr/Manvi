@@ -86,6 +86,7 @@ type Server struct {
 	// than the discovery TTL. See probeAdapters.
 	probes     probeAdapters
 	subsystems func(root string) policy.SubsystemMap
+	matcher    policy.Matcher
 	graphCache subsystemCache
 	router     *Router
 	configErr  error
@@ -101,6 +102,13 @@ type Server struct {
 	// persistence remains owned by the host (policy-bundle-state.json).
 	bundleMu     sync.RWMutex
 	activeBundle *appliedPolicyBundle
+
+	// ticketVerifier verifies single-use Ed25519 human approval tickets for
+	// remote pull-request writes. Nil means no approval keys are trusted.
+	ticketVerifier *policy.TicketVerifier
+	// ticketLedgerPath is the file behind its nonce ledger, or empty when the
+	// ledger lives in memory.
+	ticketLedgerPath string
 
 	// resourceSteward serves cached host.resources.status and
 	// host.resources.directives inline. ownedSteward is true when Server created
@@ -170,6 +178,13 @@ type Options struct {
 	// runners. When nil, the server adopts a module's steward if present or
 	// creates a default embedded steward.
 	ResourceSteward *HostResourceSteward
+	// ApprovalTicketVerifier optionally configures the Ed25519 single-use
+	// approval ticket verifier used to admit human-confirmed PR writes.
+	ApprovalTicketVerifier *policy.TicketVerifier
+	// ApprovalNonceLedgerPath is the file behind the verifier's nonce ledger.
+	// Set it whenever the ledger is a file: another process may use the same one,
+	// and the server then locks it around each ticket, at this path with ".lock".
+	ApprovalNonceLedgerPath string
 }
 
 // New builds a Server.
@@ -202,6 +217,8 @@ func New(w io.Writer, opts Options) *Server {
 		diagnostics:      opts.Diagnostics,
 		hostRPC:          opts.HostRPC,
 		resourceSteward:  opts.ResourceSteward,
+		ticketVerifier:   opts.ApprovalTicketVerifier,
+		ticketLedgerPath: opts.ApprovalNonceLedgerPath,
 	}
 	router := &Router{handlers: map[string]Handler{}, meta: map[string]OpMeta{}}
 	registerBuiltins := []func(*Router) error{
@@ -212,7 +229,9 @@ func New(w io.Writer, opts Options) *Server {
 			return RegisterTyped[FileCheckParams, policy.Decision](r, OpPolicyCheckFile, func(_ context.Context, p FileCheckParams) (policy.Decision, *Error) { return s.checkFile(p) }, WithResultName("PolicyDecision"))
 		},
 		func(r *Router) error {
-			return RegisterTyped[CommandCheckParams, policy.Decision](r, OpPolicyCheckCommand, func(_ context.Context, p CommandCheckParams) (policy.Decision, *Error) { return s.checkCommand(p) }, WithResultName("PolicyDecision"))
+			return RegisterTyped[CommandCheckParams, policy.Decision](r, OpPolicyCheckCommand, func(ctx context.Context, p CommandCheckParams) (policy.Decision, *Error) {
+				return s.checkCommand(ctx, p)
+			}, WithResultName("PolicyDecision"))
 		},
 		func(r *Router) error {
 			return RegisterTyped[GovernanceStatusParams, GovernanceSummary](r, OpGovernanceStatus, func(_ context.Context, p GovernanceStatusParams) (GovernanceSummary, *Error) {

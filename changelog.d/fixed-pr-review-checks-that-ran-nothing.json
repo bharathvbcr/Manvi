@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Pull request review: an affected-test command that exits 0 without running a Go, Rust, pytest or `node --test` test is reported as not run instead of passed, and an auto-fix is not verified by one."
+}

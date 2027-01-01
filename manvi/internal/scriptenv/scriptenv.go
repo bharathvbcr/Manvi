@@ -41,6 +41,11 @@ var Names = []string{
 	// check-consumers.sh: the sibling checkouts it builds against this tree.
 	"MANVI_CONSUMER_DEVCOUNCIL",
 	"MANVI_CONSUMER_GITPULSE",
+	"MANVI_SMOKE_JARVIS_ROOT",
+	// nightly-verify.yml and go-race-shard.sh: one shard of the race run.
+	"MANVI_RACE_JSON_DIR",
+	"MANVI_RACE_PACKAGES_FILE",
+	"MANVI_RACE_TIMEOUT",
 	// coherence-replay-ci.sh: this checkout, for forge-sched's replay script.
 	"MANVI_DIR",
 
@@ -52,12 +57,14 @@ var Names = []string{
 	"MANVI_HOST_RESOURCE_STATE_FILE",          // cmd/manvi/serve_host_resource.go
 	"MANVI_MEMGUARD_SOCKET",                   // cmd/manvi/serve.go
 	"MANVI_SERVE_SOCKET",                      // cmd/manvi/serve_client.go
+	"MANVI_SERVE_MODULES",                     // cmd/manvi/serve.go
 	"MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION", // cmd/manvi/serve.go
 	"MANVI_PR_REVIEW_ALLOW_EGRESS",            // cmd/manvi/review.go
 	"MANVI_PR_REVIEW_PROVIDER",                // cmd/manvi/serve.go
 	"MANVI_PR_REVIEW_SIGNING_KEY_FILE",        // cmd/manvi/serve.go
 	"MANVI_REVIEW_PROGRESS_FILE",              // cmd/manvi/review_progress.go
 	"MANVI_LABS_PROXY_SOCKET",                 // cmd/manvibench/protocol.go
+	"MANVI_FORGE_MAX_WAIT_ETA",                // serve/forge_status.go
 	"MANVI_FORGE_OFFLOAD",                     // devcouncil/forge_offload.go
 	"MANVI_FORGE_OFFLOAD_SSH_AGENT",           // devcouncil/forge_offload.go
 	"MANVI_FORGE_OFFLOAD_TIMEOUT",             // devcouncil/forge_offload.go

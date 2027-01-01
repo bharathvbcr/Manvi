@@ -141,6 +141,37 @@
         }
       }
     },
+    "validity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "total_episodes", "usable_episodes", "passed_episodes", "aggregate_pass_rate", "max_steps_cap_count", "max_steps_cap_share", "n_cut_off", "timeout_count"],
+      "properties": {
+        "status": { "type": "string", "enum": ["valid", "degraded", "invalid"] },
+        "total_episodes": { "type": "integer", "minimum": 0 },
+        "usable_episodes": { "type": "integer", "minimum": 0 },
+        "passed_episodes": { "type": "integer", "minimum": 0 },
+        "aggregate_pass_rate": { "type": "number", "minimum": 0, "maximum": 1 },
+        "max_steps_cap_count": { "type": "integer", "minimum": 0 },
+        "max_steps_cap_share": { "type": "number", "minimum": 0, "maximum": 1 },
+        "n_cut_off": { "type": "integer", "minimum": 0 },
+        "timeout_count": { "type": "integer", "minimum": 0 },
+        "wall_slowdown_ratio": { "type": "number", "minimum": 0 },
+        "transcripts_enabled": { "type": "boolean" },
+        "flags": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["code", "severity", "detail"],
+            "properties": {
+              "code": { "type": "string", "minLength": 1 },
+              "severity": { "type": "string", "enum": ["warning", "error"] },
+              "detail": { "type": "string", "minLength": 1 }
+            }
+          }
+        }
+      }
+    },
     "notes": {
       "type": "array",
       "items": { "type": "string" }

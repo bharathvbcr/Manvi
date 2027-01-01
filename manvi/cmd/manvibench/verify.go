@@ -15,6 +15,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/internal/proctree"
 )
 
 const maxVerifyOutputBytes = 4 << 20 // 4 MiB cap on verifier JSON stdout/stderr
@@ -167,10 +168,11 @@ func VerifyTaskCommand(
 		return VerifyResult{}, fmt.Errorf("verify_command stderr pipe: %w", err)
 	}
 	started := time.Now()
-	if err := cmd.Start(); err != nil {
+	tree, err := proctree.Start(cmd)
+	if err != nil {
 		return VerifyResult{}, fmt.Errorf("start verify_command %q: %w", argv[0], err)
 	}
-	pid := cmd.Process.Pid
+	defer tree.Close()
 
 	var stdoutBuf, stderrBuf bytes.Buffer
 	outDone := make(chan struct{})
@@ -182,7 +184,7 @@ func VerifyTaskCommand(
 	<-outDone
 
 	waitErr := cmd.Wait()
-	proc.KillGroup(pid)
+	tree.Kill()
 
 	exitCode := 0
 	if errors.Is(vCtx.Err(), context.DeadlineExceeded) {

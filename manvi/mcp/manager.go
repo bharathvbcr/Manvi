@@ -113,6 +113,16 @@ type TrustEntry struct {
 // not pinning that program's contents.
 func Fingerprint(cfg ServerConfig) string { return fingerprint(cfg, true) }
 
+// CheckTrust verifies that cfg is authorized in the operator's SHA-256
+// fingerprint trust store (MANVI_MCP_TRUST, MANVI_MCP_TRUST_FILE, or the user's
+// mcp-trust.json outside repoRoot). It fails closed with an operator-facing
+// error containing the declaration's computed fingerprint when unauthorized.
+func CheckTrust(repoRoot string, cfg ServerConfig) error {
+	m := NewManager(repoRoot)
+	cfg.Origin = OriginWorkspace
+	return m.authorize(cfg)
+}
+
 // legacyFingerprint is the fingerprint under the rule before it began to cover
 // timeout_seconds and a cwd that decides what runs: the fingerprint an operator
 // who approved a declaration before then has in their authorization list.

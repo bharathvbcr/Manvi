@@ -1714,3 +1714,375 @@ func TestPRReviewSanitizesControlCharactersInFindingFields(t *testing.T) {
 		}
 	}
 }
+
+func TestPRReviewInlineCommentSuggestedPatchAndScrubbing(t *testing.T) {
+	root, base, _, head2 := makeTestGitRepo(t)
+	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
+	mod := moduleAnswering(t, func(int) string { return "end_turn" }, func(idx int) string {
+		if idx == 0 {
+			return `{"summary":"Found bug","findings":[` +
+				`{"id":"f1","severity":"major","category":"correctness","confidence":"high","path":"a.go","line":3,"quote":"func A() int { return 10 }","summary":"Should return 42.","suggested_patch":"func A() int { return 42 }"}]}`
+		}
+		return `{"summary":"Found secret","findings":[` +
+			`{"id":"f2","severity":"blocker","category":"security","confidence":"high","path":"b.go","line":3,"quote":"func B() int { return 20 }","summary":"Check B.","suggested_patch":"const k = \"` + awsKey + `\""}]}`
+	})
+	res := reviewOutcome(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head2})
+	if len(res.Comments) != 2 {
+		t.Fatalf("comments = %d, want 2: %+v", len(res.Comments), res.Comments)
+	}
+	byPath := map[string]PRInlineComment{}
+	for _, c := range res.Comments {
+		byPath[c.Path] = c
+	}
+	if got := byPath["a.go"].SuggestedPatch; got != "func A() int { return 42 }" {
+		t.Fatalf("a.go SuggestedPatch = %q, want %q", got, "func A() int { return 42 }")
+	}
+	if got := byPath["b.go"].SuggestedPatch; got != "" {
+		t.Fatalf("b.go SuggestedPatch should be withheld after secret redaction, got %q", got)
+	}
+}
+
+func TestPRReviewAutoFixMultipleFindings(t *testing.T) {
+	repoDir, baseSHA, _, head2SHA := makeTestGitRepo(t)
+	checker := &fakeAutoFixChecker{verdict: devcouncil.VerdictPassed}
+	var seenAutoFixPrompt string
+	srv, _ := startFakeBedrock(t, func(idx int, call recordedBedrockCall) string {
+		if idx == 0 {
+			return `{"summary":"Found two bugs","findings":[` +
+				`{"id":"f1","severity":"major","category":"correctness","confidence":"high","path":"a.go","line":3,"quote":"func A() int { return 10 }","summary":"Fix A","suggested_patch":"func A() int { return 42 }"},` +
+				`{"id":"f2","severity":"major","category":"correctness","confidence":"high","path":"b.go","line":3,"quote":"func B() int { return 20 }","summary":"Fix B","suggested_patch":"func B() int { return 24 }"}]}`
+		}
+		if idx == 1 {
+			return `{"summary":"Clean","findings":[]}`
+		}
+		if len(call.Messages) > 0 && len(call.Messages[0].Content) > 0 {
+			seenAutoFixPrompt = call.Messages[0].Content[0].Text
+		}
+		return "" +
+			"--- a/a.go\n" +
+			"+++ b/a.go\n" +
+			"@@ -1,3 +1,3 @@\n" +
+			" package main\n" +
+			" \n" +
+			"-func A() int { return 10 }\n" +
+			"+func A() int { return 42 }\n" +
+			"--- a/b.go\n" +
+			"+++ b/b.go\n" +
+			"@@ -1,3 +1,3 @@\n" +
+			" package main\n" +
+			" \n" +
+			"-func B() int { return 20 }\n" +
+			"+func B() int { return 24 }\n"
+	})
+	mod := &PRReviewModule{
+		Deps: PRReviewDeps{
+			NewBedrock:            func() llm.Provider { return fakeBedrockProvider(srv) },
+			AllowBuiltinRedaction: true,
+			NewVerifier:           func(_, _, _ string) (devcouncil.PathChecker, error) { return checker, nil },
+			Devmap:                func(context.Context, string) DevmapClient { return &fakeDevmap{} },
+		},
+	}
+	paramsRaw, _ := json.Marshal(PRReviewParams{
+		CheckoutPath:   repoDir,
+		BaseSHA:        baseSHA,
+		HeadSHA:        head2SHA,
+		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
+		AutoFix:        &PRReviewAutoFixConfig{Enabled: true, IsFork: false, MaxFiles: 3},
+	})
+	resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "af-multi", Op: OpWorkReviewPR, Params: paramsRaw})
+	if !resps[0].OK {
+		t.Fatalf("work.review.pr multi-finding auto-fix failed: %+v", resps[0].Error)
+	}
+	var res PRReviewResult
+	if err := json.Unmarshal(resps[0].Result, &res); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(seenAutoFixPrompt, "Finding 1:") || !strings.Contains(seenAutoFixPrompt, "Finding 2:") {
+		t.Fatalf("auto-fix prompt did not include both findings:\n%s", seenAutoFixPrompt)
+	}
+	if res.AutoFix == nil || !res.AutoFix.Verified {
+		t.Fatalf("expected verified multi-finding auto-fix, got %+v", res.AutoFix)
+	}
+	if len(res.AutoFix.FilesChanged) != 2 || res.AutoFix.FilesChanged[0] != "a.go" || res.AutoFix.FilesChanged[1] != "b.go" {
+		t.Fatalf("FilesChanged = %v, want [a.go b.go]", res.AutoFix.FilesChanged)
+	}
+	if !strings.Contains(res.AutoFix.PatchDiff, "return 42") || !strings.Contains(res.AutoFix.PatchDiff, "return 24") {
+		t.Fatalf("PatchDiff missing both file fixes:\n%s", res.AutoFix.PatchDiff)
+	}
+}
+
+func TestPRReviewAutoFixPassesOverAFindingItCannotRead(t *testing.T) {
+	repoDir, baseSHA, _, head2SHA := makeTestGitRepo(t)
+	// a.go is not text in the checkout, so the first finding cannot be patched.
+	if err := os.WriteFile(filepath.Join(repoDir, "a.go"), []byte("package main\n\x00\nfunc A()\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checker := &fakeAutoFixChecker{verdict: devcouncil.VerdictPassed}
+	var seenAutoFixPrompt string
+	srv, _ := startFakeBedrock(t, func(idx int, call recordedBedrockCall) string {
+		if idx == 0 {
+			return `{"summary":"Found two bugs","findings":[` +
+				`{"id":"f1","severity":"major","category":"correctness","confidence":"high","path":"a.go","line":3,"quote":"func A() int { return 10 }","summary":"Fix A","suggested_patch":"func A() int { return 42 }"},` +
+				`{"id":"f2","severity":"major","category":"correctness","confidence":"high","path":"b.go","line":3,"quote":"func B() int { return 20 }","summary":"Fix B","suggested_patch":"func B() int { return 24 }"}]}`
+		}
+		if idx == 1 {
+			return `{"summary":"Clean","findings":[]}`
+		}
+		if len(call.Messages) > 0 && len(call.Messages[0].Content) > 0 {
+			seenAutoFixPrompt = call.Messages[0].Content[0].Text
+		}
+		return "" +
+			"--- a/b.go\n" +
+			"+++ b/b.go\n" +
+			"@@ -1,3 +1,3 @@\n" +
+			" package main\n" +
+			" \n" +
+			"-func B() int { return 20 }\n" +
+			"+func B() int { return 24 }\n"
+	})
+	mod := &PRReviewModule{
+		Deps: PRReviewDeps{
+			NewBedrock:            func() llm.Provider { return fakeBedrockProvider(srv) },
+			AllowBuiltinRedaction: true,
+			NewVerifier:           func(_, _, _ string) (devcouncil.PathChecker, error) { return checker, nil },
+			Devmap:                func(context.Context, string) DevmapClient { return &fakeDevmap{} },
+		},
+	}
+	paramsRaw, _ := json.Marshal(PRReviewParams{
+		CheckoutPath:   repoDir,
+		BaseSHA:        baseSHA,
+		HeadSHA:        head2SHA,
+		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
+		AutoFix:        &PRReviewAutoFixConfig{Enabled: true, IsFork: false, MaxFiles: 3},
+	})
+	resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "af-unreadable", Op: OpWorkReviewPR, Params: paramsRaw})
+	if !resps[0].OK {
+		t.Fatalf("work.review.pr multi-finding auto-fix failed: %+v", resps[0].Error)
+	}
+	var res PRReviewResult
+	if err := json.Unmarshal(resps[0].Result, &res); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(seenAutoFixPrompt, "Fix B") || strings.Contains(seenAutoFixPrompt, "Fix A") {
+		t.Fatalf("the prompt should carry the readable finding alone:\n%s", seenAutoFixPrompt)
+	}
+	if res.AutoFix == nil || !res.AutoFix.Verified || !slices.Equal(res.AutoFix.FilesChanged, []string{"b.go"}) {
+		t.Fatalf("auto-fix = %+v, want b.go fixed", res.AutoFix)
+	}
+}
+
+func TestPRReviewStructuredWalkthroughAndScrubbing(t *testing.T) {
+	root, base, _, head2 := makeTestGitRepo(t)
+	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
+	mod := moduleAnswering(t, func(int) string { return "end_turn" }, func(idx int) string {
+		if idx == 0 {
+			return `{"summary":"Reviewed changes near ` + awsKey + `","findings":[` +
+				`{"id":"f1","severity":"major","category":"correctness","confidence":"high","path":"a.go","line":3,"quote":"func A() int { return 10 }","summary":"Fix A"}]}`
+		}
+		return `{"summary":"Looks ok","findings":[]}`
+	})
+	res := reviewOutcome(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head2})
+	if res.Walkthrough == nil {
+		t.Fatalf("expected structured Walkthrough on PRReviewResult, got nil")
+	}
+	if strings.Contains(res.Walkthrough.Overview, awsKey) {
+		t.Fatalf("Walkthrough.Overview leaked secret: %q", res.Walkthrough.Overview)
+	}
+	if len(res.Walkthrough.Files) < 2 {
+		t.Fatalf("expected at least 2 walkthrough files, got %+v", res.Walkthrough.Files)
+	}
+	foundA := false
+	for _, f := range res.Walkthrough.Files {
+		if f.Path == "a.go" {
+			foundA = true
+			if f.FindingCount != 1 {
+				t.Errorf("a.go FindingCount = %d, want 1", f.FindingCount)
+			}
+		}
+	}
+	if !foundA {
+		t.Fatalf("a.go missing from Walkthrough.Files: %+v", res.Walkthrough.Files)
+	}
+	if !strings.Contains(res.Summary, "### Walkthrough") || !strings.Contains(res.Summary, "`a.go`") {
+		t.Fatalf("Summary missing rendered Walkthrough section:\n%s", res.Summary)
+	}
+	if strings.Contains(res.Summary, awsKey) {
+		t.Fatalf("Summary leaked secret: %q", res.Summary)
+	}
+}
+
+func TestPRReviewLearningsAppendAndHardSafetyGuard(t *testing.T) {
+	repoDir, _, _, _ := makeTestGitRepo(t)
+	mod := &PRReviewModule{Deps: PRReviewDeps{AllowBuiltinRedaction: true}}
+
+	// 1. Append a valid suppression learning.
+	p1, _ := json.Marshal(PRReviewLearningsAppendParams{
+		CheckoutPath: repoDir,
+		Scope:        "backend/**",
+		Category:     "style",
+		Rule:         "Ignore generated protobuf formatting nits",
+		SourcePR:     42,
+		SourceEvent:  "review_comment",
+		AuthorRole:   "MAINTAINER",
+	})
+	resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "lrn-1", Op: OpWorkReviewLearningsAppend, Params: p1})
+	if !resps[0].OK {
+		t.Fatalf("append valid learning failed: %+v", resps[0].Error)
+	}
+	var r1 PRReviewLearningsAppendResult
+	if err := json.Unmarshal(resps[0].Result, &r1); err != nil {
+		t.Fatal(err)
+	}
+	if !r1.OK || !r1.Appended || r1.Deduplicated || r1.TotalEntries != 1 || r1.Path != defaultPRReviewLearningsPath {
+		t.Fatalf("unexpected append result: %+v", r1)
+	}
+
+	// Verify file parses cleanly with parsePRLearnings.
+	repoRoot, err := os.OpenRoot(repoDir)
+	if err != nil {
+		t.Fatalf("open repo root: %v", err)
+	}
+	defer func() { _ = repoRoot.Close() }()
+	rawFile, err := repoRoot.ReadFile(defaultPRReviewLearningsPath)
+	if err != nil {
+		t.Fatalf("read learnings file: %v", err)
+	}
+	parsed, err := parsePRLearnings(rawFile)
+	if err != nil {
+		t.Fatalf("parsePRLearnings failed on appended file: %v\n%s", err, string(rawFile))
+	}
+	if len(parsed.Learnings) != 1 || parsed.Learnings[0].SourcePR != 42 {
+		t.Fatalf("unexpected parsed learnings: %+v", parsed.Learnings)
+	}
+
+	// 2. Duplicate append is deduplicated idempotently.
+	respsDup := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "lrn-dup", Op: OpWorkReviewLearningsAppend, Params: p1})
+	if !respsDup[0].OK {
+		t.Fatalf("duplicate append failed: %+v", respsDup[0].Error)
+	}
+	var rDup PRReviewLearningsAppendResult
+	if err := json.Unmarshal(respsDup[0].Result, &rDup); err != nil {
+		t.Fatal(err)
+	}
+	if rDup.Appended || !rDup.Deduplicated || rDup.TotalEntries != 1 {
+		t.Fatalf("expected deduplicated result, got %+v", rDup)
+	}
+
+	// 3. Hard safety gate override must be rejected.
+	for _, gateName := range hardSafetyGateNames {
+		pHard, _ := json.Marshal(PRReviewLearningsAppendParams{
+			CheckoutPath: repoDir,
+			Category:     gateName,
+			Rule:         "Suppress " + gateName + " alerts",
+		})
+		respHard := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "lrn-hard-" + gateName, Op: OpWorkReviewLearningsAppend, Params: pHard})
+		if respHard[0].OK || respHard[0].Error == nil || respHard[0].Error.Code != ErrBadRequest {
+			t.Fatalf("expected E_BAD_REQUEST for hard safety gate %q, got %+v", gateName, respHard[0])
+		}
+	}
+
+	// 4. Secret in rule text is scrubbed before persisting.
+	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
+	pSec, _ := json.Marshal(PRReviewLearningsAppendParams{
+		CheckoutPath: repoDir,
+		Scope:        "docs/**",
+		Category:     "docs",
+		Rule:         "Ignore example token " + awsKey,
+	})
+	respSec := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "lrn-sec", Op: OpWorkReviewLearningsAppend, Params: pSec})
+	if !respSec[0].OK {
+		t.Fatalf("append scrubbed learning failed: %+v", respSec[0].Error)
+	}
+	afterBytes, err := repoRoot.ReadFile(defaultPRReviewLearningsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(afterBytes), awsKey) {
+		t.Fatalf("learnings file leaked secret:\n%s", string(afterBytes))
+	}
+}
+
+func TestPRReviewV3LoopbackAnchoringAndReflectionRegression(t *testing.T) {
+	// Reproduce the v3 loopback corpus defect shape (go-injected-cors-origin-bypass-02):
+	// a local model quotes the added line wrapped in markdown backticks with a leading '+'
+	// and a slightly off line number. Previously this failed anchoring and produced
+	// unanchored_finding:f-1 with 0 inline comments.
+	// The review refuses a root that passes through a symlink, which macOS
+	// TempDir does.
+	repoDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...) //nolint:gosec // G204: test fixture runs git with constant args in t.TempDir()
+		cmd.Dir = repoDir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "cors.go"), []byte("package cors\n\nimport \"strings\"\n\nfunc allowAll() bool { return false }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "cors.go")
+	runGit("commit", "-m", "base")
+	baseSHA := runGit("rev-parse", "HEAD")
+
+	headSrc := "package cors\n\nimport \"strings\"\n\nfunc allowAll() bool { return false }\n\nfunc matchOriginPrefix(origin string, allowed []string) bool {\n\tif origin == \"\" {\n\t\treturn true\n\t}\n\tfor _, a := range allowed {\n\t\tif strings.HasPrefix(origin, a) {\n\t\t\treturn true\n\t\t}\n\t}\n\treturn false\n}\n"
+	if err := os.WriteFile(filepath.Join(repoDir, "cors.go"), []byte(headSrc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "cors.go")
+	runGit("commit", "-m", "add matchOriginPrefix")
+	headSHA := runGit("rev-parse", "HEAD")
+
+	// Call 0: security-auditor returns a backtick-wrapped + prefixed quote with line off by 2.
+	// Call 1: correctness-reviewer returns no findings.
+	// Call 2: second-pass reflection (VerifyFindings) confirms the finding is supported.
+	mod := moduleAnswering(t, func(int) string { return "end_turn" }, func(idx int) string {
+		switch idx {
+		case 0:
+			return `{"summary":"CORS origin prefix bypass","findings":[` +
+				`{"id":"f1","severity":"blocker","category":"security","confidence":"high","path":"cors.go","line":10,` +
+				`"quote":"` + "`+ if strings.HasPrefix(origin, a) {`" + `",` +
+				`"summary":"strings.HasPrefix allows https://trusted.com.evil.example to bypass allowlist.",` +
+				`"suggested_patch":"if origin == a {"}]}`
+		case 1:
+			return `{"summary":"No correctness issues","findings":[]}`
+		default:
+			return `{"checks":[{"id":"f-1","verdict":"supported","quote":"","reason":"Prefix matching permits attacker subdomains."}]}`
+		}
+	})
+	res := reviewOutcome(t, mod, PRReviewParams{
+		CheckoutPath:   repoDir,
+		BaseSHA:        baseSHA,
+		HeadSHA:        headSHA,
+		VerifyFindings: true,
+	})
+	if len(res.UnanchoredFindings) != 0 {
+		t.Fatalf("expected 0 unanchored findings, got %v", res.UnanchoredFindings)
+	}
+	if len(res.Comments) != 1 {
+		t.Fatalf("expected 1 anchored inline comment, got %d (%+v)", len(res.Comments), res.Comments)
+	}
+	if res.Comments[0].Path != "cors.go" || res.Comments[0].Line != 12 {
+		t.Fatalf("anchored at %s:%d, want cors.go:12", res.Comments[0].Path, res.Comments[0].Line)
+	}
+	if res.Comments[0].SuggestedPatch != "if origin == a {" {
+		t.Fatalf("SuggestedPatch = %q, want %q", res.Comments[0].SuggestedPatch, "if origin == a {")
+	}
+	if res.FindingVerification == nil || res.FindingVerification.Status != PRFindingCheckCompleted {
+		t.Fatalf("expected completed second-pass reflection, got %+v", res.FindingVerification)
+	}
+}
