@@ -961,6 +961,10 @@ func (t tierTable) inactiveOverrides() []string {
 // is what an operator reads to find the line to change, and the refusal says
 // which line that is.
 func showTiers(out io.Writer, reg *flags.Registry) error {
+	return showTiersForSurface(out, reg, surfaceShell)
+}
+
+func showTiersForSurface(out io.Writer, reg *flags.Registry, from surface) error {
 	provider, _, err := reg.String(flags.LLMDefaultProvider)
 	if err != nil {
 		return err
@@ -969,7 +973,7 @@ func showTiers(out io.Writer, reg *flags.Registry) error {
 	if checkErr != nil && table.Rows == nil {
 		return checkErr
 	}
-	if err := writeTierTable(out, table); err != nil {
+	if err := writeTierTableForSurface(out, table, from); err != nil {
 		return err
 	}
 	return checkErr
@@ -978,6 +982,10 @@ func showTiers(out io.Writer, reg *flags.Registry) error {
 // writeTierTable prints one row per tier. A refusal is not repeated here: the
 // command returns it, and the dispatcher prints it once, on stderr.
 func writeTierTable(out io.Writer, table tierTable) error {
+	return writeTierTableForSurface(out, table, surfaceShell)
+}
+
+func writeTierTableForSurface(out io.Writer, table tierTable, from surface) error {
 	var b strings.Builder
 	switch {
 	case table.Active:
@@ -1019,8 +1027,8 @@ func writeTierTable(out io.Writer, table tierTable) error {
 	}
 	if table.applies() {
 		fmt.Fprintf(&b, "\nMANVI_MODEL beats the main tier's model and %s its effort. A tier is set with %s*, "+
-			"in %s, or with 'manvi flags set'; never from the repository's config.yaml.\n",
-			flags.LLMEffort, flags.EnvKey(tierPrefix), userConfigHint())
+			"in %s, or with '%s set'; never from the repository's config.yaml.\n",
+			flags.LLMEffort, flags.EnvKey(tierPrefix), userConfigHint(), commandInvocation("flags", from))
 	}
 	_, err := io.WriteString(out, b.String())
 	return err

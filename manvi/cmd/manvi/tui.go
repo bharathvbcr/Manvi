@@ -1823,7 +1823,7 @@ var hostSlashCommands = sync.OnceValue(func() []hostSlashCommand {
 				Detail:    "Inspect configuration, store reachability, and weakened gates.",
 			},
 			handler: func(ctx context.Context, env commandEnv, _ []string) (string, error) {
-				return "", doctor(ctx, env.out, env.host.reg)
+				return "", doctorForSurface(ctx, env.out, env.host.reg, surfaceSession)
 			},
 		},
 		{
@@ -1895,7 +1895,7 @@ var hostSlashCommands = sync.OnceValue(func() []hostSlashCommand {
 				Detail:  "Discover local model servers and what models they serve.",
 			},
 			handler: func(ctx context.Context, env commandEnv, args []string) (string, error) {
-				return "", showLocal(ctx, env.out, env.host.reg, args)
+				return "", showLocalForSurface(ctx, env.out, env.host.reg, args, surfaceSession)
 			},
 		},
 		{
@@ -1918,7 +1918,7 @@ var hostSlashCommands = sync.OnceValue(func() []hostSlashCommand {
 				Detail:    "Show which model each agent tier runs, and where each value came from.",
 			},
 			handler: func(_ context.Context, env commandEnv, _ []string) (string, error) {
-				return "", showTiers(env.out, env.host.reg)
+				return "", showTiersForSurface(env.out, env.host.reg, surfaceSession)
 			},
 		},
 		{
@@ -1961,7 +1961,7 @@ var hostSlashCommands = sync.OnceValue(func() []hostSlashCommand {
 				Detail:  "Report open GitHub issues, newest activity first.",
 			},
 			handler: func(ctx context.Context, env commandEnv, args []string) (string, error) {
-				return "", runQuickAction(ctx, env.out, projectRoot(), env.name, args, osQuickCommandRunner{})
+				return "", runQuickActionForSurface(ctx, env.out, projectRoot(), env.name, args, osQuickCommandRunner{}, surfaceSession)
 			},
 		},
 		{
@@ -1985,12 +1985,12 @@ var hostSlashCommands = sync.OnceValue(func() []hostSlashCommand {
 			},
 			handler: func(ctx context.Context, env commandEnv, args []string) (string, error) {
 				if env.name == "leases" {
-					return "", lease(ctx, env.out, append([]string{"list"}, args...))
+					return "", leaseForSurface(ctx, env.out, append([]string{"list"}, args...), surfaceSession)
 				}
 				if len(args) == 0 {
-					return "", lease(ctx, env.out, []string{"list"})
+					return "", leaseForSurface(ctx, env.out, []string{"list"}, surfaceSession)
 				}
-				return "", lease(ctx, env.out, args)
+				return "", leaseForSurface(ctx, env.out, args, surfaceSession)
 			},
 		},
 		{
@@ -2003,7 +2003,7 @@ var hostSlashCommands = sync.OnceValue(func() []hostSlashCommand {
 			handler: func(ctx context.Context, env commandEnv, args []string) (string, error) {
 				// The session's own gate, so what this reports is what will
 				// actually decide the session's next write.
-				err := check(ctx, env.out, env.session.gate, args)
+				err := checkForSurface(ctx, env.out, env.session.gate, args, surfaceSession)
 				if errors.Is(err, errCheckBlocked) || errors.Is(err, errCheckHardBlocked) {
 					// A block is this command's answer, not its failure. On the CLI
 					// it is a non-zero exit status because a script has nothing else
@@ -2024,7 +2024,7 @@ var hostSlashCommands = sync.OnceValue(func() []hostSlashCommand {
 				Mutating: true,
 			},
 			handler: func(ctx context.Context, env commandEnv, args []string) (string, error) {
-				return "", allow(ctx, env.out, env.session.gate, args)
+				return "", allowForSurface(ctx, env.out, env.session.gate, args, surfaceSession)
 			},
 		},
 		{
@@ -2061,7 +2061,7 @@ var hostSlashCommands = sync.OnceValue(func() []hostSlashCommand {
 				Detail:  "Test a real live request against a provider.",
 			},
 			handler: func(ctx context.Context, env commandEnv, args []string) (string, error) {
-				return "", probe(ctx, env.out, env.host.reg, args)
+				return "", probeForSurface(ctx, env.out, env.host.reg, args, surfaceSession)
 			},
 		},
 		{
@@ -2144,23 +2144,20 @@ func handleIdleQuickActionSlashCommand(ctx context.Context, env commandEnv, args
 	if busy := env.host.busyElsewhere(env.sessionID); len(busy) > 0 {
 		return "", fmt.Errorf("/%s needs every session idle; active sessions: %s", env.name, strings.Join(busy, ", "))
 	}
-	return "", runQuickAction(ctx, env.out, projectRoot(), env.name, args, osQuickCommandRunner{})
-}
-
-// slashCommandCLIAliases maps TUI slash-command aliases to their canonical
-// clidocs command name so `--help` resolves usage without falling through to
-// execution.
-var slashCommandCLIAliases = map[string]string{
-	"leases": "lease",
+	return "", runQuickActionForSurface(ctx, env.out, projectRoot(), env.name, args, osQuickCommandRunner{}, surfaceSession)
 }
 
 func (h *harnessHost) formatSlashCommandUsage(name string) string {
-	docName := name
-	if canonical, ok := slashCommandCLIAliases[name]; ok {
-		docName = canonical
-	}
-	if lines := clidocs.FormatCommandUsage(docName); lines != "" {
-		return "usage:\n" + lines
+	if entry, ok := hostSlashCommandsByName()[name]; ok {
+		spec := entry.spec
+		line := "  /" + spec.Name
+		if spec.Args != "" {
+			line += " " + spec.Args
+		}
+		if spec.Summary != "" {
+			line += "  " + spec.Summary
+		}
+		return "usage:\n" + line + "\n"
 	}
 	for _, spec := range h.Commands() {
 		if spec.Name == name {
@@ -2195,11 +2192,9 @@ func (h *harnessHost) runCommand(ctx context.Context, s *tuiSession, sessionID, 
 	}
 	if entry.spec.ArgPolicy == tui.ArgsNone {
 		if _, cli := clidocs.LookupCommand(name); !cli && len(fields) > 0 {
-			// requireNoArgs points at 'manvi NAME --help', which only a command
-			// the CLI also has can answer.
 			return "", fmt.Errorf("/%s takes no arguments", name)
 		}
-		if err := requireNoArgs(name, fields); err != nil {
+		if err := requireNoArgsForSurface(name, fields, surfaceSession); err != nil {
 			return "", err
 		}
 	}

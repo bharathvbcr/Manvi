@@ -500,8 +500,8 @@ func TestSlashLeasesHelpPrintsUsageWithoutListingLeases(t *testing.T) {
 			t.Fatalf("/leases %s failed: %v (output=%q)", flag, err, out.String())
 		}
 		got := out.String()
-		if !strings.Contains(got, "usage:") || !strings.Contains(got, "manvi lease list") {
-			t.Fatalf("/leases %s printed %q, want lease usage text", flag, got)
+		if !strings.Contains(got, "usage:") || !strings.Contains(got, "/lease [list|acquire|release]") || strings.Contains(got, "manvi lease") {
+			t.Fatalf("/leases %s printed %q, want concise /lease usage text", flag, got)
 		}
 	}
 
@@ -540,8 +540,8 @@ func TestArgsNoneHostCommandsRejectUnexpectedArgsAndAnswerHelp(t *testing.T) {
 			if err == nil {
 				t.Fatalf("/%s --bogus succeeded (output=%q), want error", name, out.String())
 			}
-			if !strings.Contains(err.Error(), `unknown option "--bogus"`) || !strings.Contains(err.Error(), "manvi "+name+" --help") {
-				t.Errorf("/%s --bogus err = %q, want requireNoArgs unknown option error", name, err.Error())
+			if !strings.Contains(err.Error(), `unknown option "--bogus"`) || !strings.Contains(err.Error(), "/"+name+" --help") || strings.Contains(err.Error(), "manvi "+name) {
+				t.Errorf("/%s --bogus err = %q, want surface-aware unknown option error", name, err.Error())
 			}
 		})
 
@@ -551,8 +551,8 @@ func TestArgsNoneHostCommandsRejectUnexpectedArgsAndAnswerHelp(t *testing.T) {
 			if err == nil {
 				t.Fatalf("/%s extra succeeded (output=%q), want error", name, out.String())
 			}
-			if !strings.Contains(err.Error(), `unexpected argument "extra"`) || !strings.Contains(err.Error(), "manvi "+name+" --help") {
-				t.Errorf("/%s extra err = %q, want requireNoArgs unexpected argument error", name, err.Error())
+			if !strings.Contains(err.Error(), `unexpected argument "extra"`) || !strings.Contains(err.Error(), "/"+name+" --help") || strings.Contains(err.Error(), "manvi "+name) {
+				t.Errorf("/%s extra err = %q, want surface-aware unexpected argument error", name, err.Error())
 			}
 		})
 

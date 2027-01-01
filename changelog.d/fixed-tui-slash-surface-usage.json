@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "TUI slash commands (/doctor, /flags, /local, /use, /tiers, /pull, /push, /issues, /lease, /check, /allow, /probe) now emit concise /<cmd> usage, argument errors, and next-step hints instead of multi-line manvi CLI usage walls while keeping CLI shell output unchanged."
+}

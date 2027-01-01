@@ -1,7 +1,6 @@
 package main
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -25,18 +24,26 @@ func flagsCommand(out io.Writer, reg *flags.Registry, args []string, from surfac
 	if helpRequested(args) {
 		// Before 'set', so 'flags set --help' is answered rather than refused
 		// for want of a KEY.
-		_, err := fmt.Fprintln(out, flagsUsage)
+		usage := flagsUsage
+		if from == surfaceSession {
+			usage = flagsSessionUsage
+		}
+		_, err := fmt.Fprintln(out, usage)
 		return "", err
 	}
 	if len(args) > 0 && args[0] == "set" {
 		return setFlag(out, reg, args[1:], from)
 	}
-	return "", showFlags(out, reg, args)
+	return "", showFlagsForSurface(out, reg, args, from)
 }
 
 const flagsUsage = `usage:
   manvi flags [--all]            List the settings in force, where each came from, and who may move it
   manvi flags set KEY VALUE      Move one setting for this process (a face session only; it is not saved)`
+
+const flagsSessionUsage = `usage:
+  /flags [--all]                 List the settings in force, where each came from, and who may move it
+  /flags set KEY VALUE           Move one setting for this session (it is not saved)`
 
 // surface is who is running the command, because "what happens next" has
 // different true answers for each.
@@ -62,8 +69,9 @@ const (
 // off its own write gate has no write gate" rule intact now that the seam is
 // reachable at all.
 func setFlag(out io.Writer, reg *flags.Registry, args []string, from surface) (string, error) {
+	cmd := commandInvocation("flags", from)
 	if len(args) < 2 {
-		return "", errors.New("usage: manvi flags set KEY VALUE   (manvi flags --all lists every key)")
+		return "", fmt.Errorf("usage: %s set KEY VALUE   (%s --all lists every key)", cmd, cmd)
 	}
 	if len(args) > 2 {
 		// Refused rather than joined or ignored. A value with a space in it is
@@ -75,7 +83,7 @@ func setFlag(out io.Writer, reg *flags.Registry, args []string, from surface) (s
 
 	def, ok := reg.Def(key)
 	if !ok {
-		return "", fmt.Errorf("unknown setting %q — run 'manvi flags --all' for the catalogue%s", key, nearestFlag(reg, key))
+		return "", fmt.Errorf("unknown setting %q — run '%s --all' for the catalogue%s", key, cmd, nearestFlag(reg, key))
 	}
 	before, err := reg.Lookup(key)
 	if err != nil {
@@ -240,18 +248,26 @@ func userConfigKeys() map[string]bool {
 }
 
 func parseShowFlagsArgs(args []string) (bool, error) {
-	parsed, err := parseStrictArgs("flags", args, []string{"--all"}, nil)
+	return parseShowFlagsArgsForSurface(args, surfaceShell)
+}
+
+func parseShowFlagsArgsForSurface(args []string, from surface) (bool, error) {
+	parsed, err := parseStrictArgsForSurface("flags", args, []string{"--all"}, nil, from)
 	if err != nil {
 		return false, err
 	}
 	if len(parsed.positional) > 0 {
-		return false, unexpectedArgError("flags", parsed.positional[0])
+		return false, unexpectedArgErrorForSurface("flags", parsed.positional[0], from)
 	}
 	return parsed.bools["--all"], nil
 }
 
 func showFlags(out io.Writer, reg *flags.Registry, args []string) error {
-	all, err := parseShowFlagsArgs(args)
+	return showFlagsForSurface(out, reg, args, surfaceShell)
+}
+
+func showFlagsForSurface(out io.Writer, reg *flags.Registry, args []string, from surface) error {
+	all, err := parseShowFlagsArgsForSurface(args, from)
 	if err != nil {
 		return err
 	}
@@ -286,8 +302,12 @@ func showFlags(out io.Writer, reg *flags.Registry, args []string) error {
 	if !all {
 		_, _ = fmt.Fprintln(out, "\n(showing safety flags and anything moved off its default; --all for everything)")
 	}
+	setHint := "flags set KEY VALUE"
+	if from == surfaceSession {
+		setHint = "/flags set KEY VALUE"
+	}
 	_, _ = fmt.Fprintln(out, "\n! = safety flag: moving it is reported on every run that used it")
-	_, _ = fmt.Fprintln(out, "the last column is who may move it: 'human' means 'flags set KEY VALUE' from here, "+
-		"'startup' means it is fixed for the life of this process")
+	_, _ = fmt.Fprintf(out, "the last column is who may move it: 'human' means '%s' from here, "+
+		"'startup' means it is fixed for the life of this process\n", setHint)
 	return nil
 }
