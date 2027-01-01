@@ -507,6 +507,48 @@ func TestExtendedGroupsSorted(t *testing.T) {
 	}
 }
 
+func TestRegisterRejectsExtendedCoreTool(t *testing.T) {
+	r := NewRegistry(bus.New())
+	noop := func(context.Context, Call) Result { return Result{Text: "ok"} }
+
+	err := r.Register(Tool{
+		Schema:   llm.ToolSchema{Name: "extended_core", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		Group:    GroupCore,
+		Extended: true,
+		Handler:  noop,
+	})
+	if err == nil {
+		t.Fatal("Register accepted an Extended tool in GroupCore, want error")
+	}
+	if _, ok := r.Schema("extended_core"); ok {
+		t.Fatal("rejected Extended GroupCore tool must not be stored in registry")
+	}
+	if slices.Contains(r.ExtendedGroups(), GroupCore) {
+		t.Fatalf("ExtendedGroups() leaked %q: %v", GroupCore, r.ExtendedGroups())
+	}
+
+	// Non-extended GroupCore and extended non-core tools remain valid.
+	if err := r.Register(Tool{
+		Schema:   llm.ToolSchema{Name: "core_bootstrap", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		Group:    GroupCore,
+		Extended: false,
+		Handler:  noop,
+	}); err != nil {
+		t.Fatalf("Register non-extended GroupCore tool failed: %v", err)
+	}
+	if err := r.Register(Tool{
+		Schema:   llm.ToolSchema{Name: "git_extended", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		Group:    GroupGit,
+		Extended: true,
+		Handler:  noop,
+	}); err != nil {
+		t.Fatalf("Register extended GroupGit tool failed: %v", err)
+	}
+	if got, want := r.ExtendedGroups(), []string{GroupGit}; !slices.Equal(got, want) {
+		t.Fatalf("ExtendedGroups() = %v, want %v", got, want)
+	}
+}
+
 // An Offer reaches the handler through the pipeline, and CanActivate holds only
 // for a tool the step does not offer, when the activation tool is itself offered
 // and the loop says activating that tool widens the next request.

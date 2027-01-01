@@ -27,8 +27,6 @@ func profileTestRegistry(t *testing.T) *Registry {
 	mustReg(Tool{Schema: llm.ToolSchema{Name: "z_write"}, Group: GroupCore})
 	mustReg(Tool{Schema: llm.ToolSchema{Name: SearchToolName}, Group: GroupCore, ReadOnly: true, Discovery: true})
 	mustReg(Tool{Schema: llm.ToolSchema{Name: ActivateToolName}, Group: GroupCore, ReadOnly: true, Discovery: true})
-	// Extended tool marked GroupCore to verify the old !Extended || GroupCore leak is fixed.
-	mustReg(Tool{Schema: llm.ToolSchema{Name: "a_core_extended"}, Group: GroupCore, Extended: true})
 	// Extended tools whose names sort BEFORE the bootstrap tools ("a_...", "b_...") to prove
 	// ActiveSchemas appends them rather than reshuffling the bootstrap prefix.
 	mustReg(Tool{Schema: llm.ToolSchema{Name: "a_git_status"}, Group: GroupGit, Extended: true, ReadOnly: true})
@@ -57,17 +55,34 @@ func TestInitialActivePredicateDoesNotLeakExtendedCoreTools(t *testing.T) {
 		t.Fatalf("minimal initial schemas = %v, want %v", got, want)
 	}
 
-	// Registering another Extended tool in GroupCore while dynamic mode is on must not activate it.
+	// Registering an Extended tool in GroupCore while dynamic mode is on must be rejected
+	// and never leak into ActiveSchemas or ExtendedGroups.
 	if err := r.Register(Tool{
 		Schema:   llm.ToolSchema{Name: "late_core_extended"},
 		Group:    GroupCore,
 		Extended: true,
 		Handler:  func(context.Context, Call) Result { return Result{Text: "ok"} },
+	}); err == nil {
+		t.Fatal("Register accepted late extended tool in GroupCore, want error")
+	}
+	if slices.Contains(schemaNamesOf(r.ActiveSchemas()), "late_core_extended") {
+		t.Fatal("rejected extended tool in GroupCore leaked into active set")
+	}
+	if slices.Contains(r.ExtendedGroups(), GroupCore) {
+		t.Fatalf("ExtendedGroups() leaked %q: %v", GroupCore, r.ExtendedGroups())
+	}
+
+	// Registering a late Extended tool in a non-core group while dynamic mode is on must not activate it.
+	if err := r.Register(Tool{
+		Schema:   llm.ToolSchema{Name: "late_task_extended"},
+		Group:    GroupTask,
+		Extended: true,
+		Handler:  func(context.Context, Call) Result { return Result{Text: "ok"} },
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if slices.Contains(schemaNamesOf(r.ActiveSchemas()), "late_core_extended") {
-		t.Fatal("late extended tool in GroupCore leaked into active set")
+	if slices.Contains(schemaNamesOf(r.ActiveSchemas()), "late_task_extended") {
+		t.Fatal("late extended tool in GroupTask leaked into active set")
 	}
 }
 
@@ -206,7 +221,7 @@ func TestSyncToolProfileIsIdempotentAndHandlesMidSessionSwitches(t *testing.T) {
 	if slices.Contains(fullNames, SearchToolName) || slices.Contains(fullNames, ActivateToolName) {
 		t.Fatalf("ProfileFull must omit discovery tools, got %v", fullNames)
 	}
-	if !slices.Contains(fullNames, "a_art_write") || !slices.Contains(fullNames, "a_core_extended") {
+	if !slices.Contains(fullNames, "a_art_write") || !slices.Contains(fullNames, "a_sub_spawn") {
 		t.Fatalf("ProfileFull missing extended tools: %v", fullNames)
 	}
 

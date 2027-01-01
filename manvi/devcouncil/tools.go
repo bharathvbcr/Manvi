@@ -486,7 +486,6 @@ func (r *Registry) Tools() []tools.Tool {
 			ReadOnly: true,
 			Group:    tools.GroupCore,
 			Handler:  r.policyCheckCommand,
-			Extended: true,
 		}),
 		{
 			Schema: schema("devcouncil_read_file",
