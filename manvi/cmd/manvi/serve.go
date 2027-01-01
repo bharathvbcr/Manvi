@@ -399,6 +399,7 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 	if err != nil {
 		return err
 	}
+	build := currentBuild()
 	verifierProgram := component("MANVI_VERIFY_BINARY", "dcverify")
 	grepProgram := component("MANVI_GREP_BINARY", "dcgrep")
 	prReviewMod, prReviewCleanup, err := prreview.NewModule(prreview.ModuleConfig{
@@ -421,6 +422,8 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 		SessionStore:          session.NewStore(reviewSessionsDir()),
 		SigningKeyID:          prReviewKeyID,
 		SigningKey:            prReviewPrivKey,
+		BuildVersion:          build.Version,
+		BuildCommit:           build.Revision,
 	})
 	if err != nil {
 		return err

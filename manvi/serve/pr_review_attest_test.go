@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/lappi"
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 )
 
 // The verdict and gate outcome are signed with the record's key and bound to
@@ -221,5 +223,103 @@ func TestPRReviewAttestationValidAfterScrubbingSecretsInAttestedFields(t *testin
 	}
 	if res.Attestation.LappiFirstPassSHA256 != wantLappiDigest {
 		t.Fatalf("LappiFirstPassSHA256 = %q, want %q", res.Attestation.LappiFirstPassSHA256, wantLappiDigest)
+	}
+}
+
+// TestPRReviewAttestationSignsProvenanceAndDetectsTampering verifies that
+// PRReviewResult, PRReviewProviderInfo, and PRReviewAttestation carry
+// manvi_version, manvi_commit, resolved_endpoint, and models_used, and that
+// mutating any single provenance field breaks Ed25519 signature verification.
+func TestPRReviewAttestationSignsProvenanceAndDetectsTampering(t *testing.T) {
+	root, base, _, head := makeTestGitRepo(t)
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const wantVersion = "v0.9.1-test"
+	const wantCommit = "0123456789abcdef0123456789abcdef01234567"
+	const wantEndpoint = "http://127.0.0.1:18080/v1"
+	const wantModel = "qwen2.5-coder:32b"
+
+	prov := &stubBYOKProvider{
+		name:    "local",
+		model:   wantModel,
+		baseURL: wantEndpoint + "/?token=secret#frag",
+		reply:   `{"summary":"clean","findings":[]}`,
+	}
+	mod := &PRReviewModule{
+		Deps: PRReviewDeps{
+			NewProvider: func(_ context.Context) (llm.Provider, string, error) {
+				return prov, wantModel, nil
+			},
+			SigningKeyID: "pinned-provenance-key",
+			SigningKey:   priv,
+			BuildVersion: wantVersion,
+			BuildCommit:  wantCommit,
+		},
+		noGateRigor: true,
+	}
+
+	res := runReview(t, mod, PRReviewParams{
+		CheckoutPath: root,
+		BaseSHA:      base,
+		HeadSHA:      head,
+		Repository:   "o/r",
+		PullNumber:   42,
+	})
+	if res.Attestation == nil || res.PRGate == nil || res.Provider == nil {
+		t.Fatalf("expected Attestation, PRGate, and Provider to be populated")
+	}
+
+	// Verify result and provider carry canonical provenance without query/fragment secrets.
+	if res.ManviVersion != wantVersion {
+		t.Fatalf("res.ManviVersion = %q, want %q", res.ManviVersion, wantVersion)
+	}
+	if res.ManviCommit != wantCommit {
+		t.Fatalf("res.ManviCommit = %q, want %q", res.ManviCommit, wantCommit)
+	}
+	if res.Provider.Name != "local" || res.Provider.EndpointClass != PRReviewEndpointLoopback {
+		t.Fatalf("res.Provider = %+v, want local/loopback", res.Provider)
+	}
+	if res.Provider.ResolvedEndpoint != wantEndpoint {
+		t.Fatalf("res.Provider.ResolvedEndpoint = %q, want %q", res.Provider.ResolvedEndpoint, wantEndpoint)
+	}
+	if len(res.Provider.ModelsUsed) != 1 || res.Provider.ModelsUsed[0] != wantModel {
+		t.Fatalf("res.Provider.ModelsUsed = %v, want [%q]", res.Provider.ModelsUsed, wantModel)
+	}
+
+	// Verify attestation matches result and verifies cleanly.
+	a, gate, recSig := *res.Attestation, *res.PRGate, res.ReviewRecord.Signature
+	if a.ManviVersion != wantVersion || a.ManviCommit != wantCommit ||
+		a.ProviderName != "local" || a.EndpointClass != PRReviewEndpointLoopback ||
+		a.ResolvedEndpoint != wantEndpoint || len(a.ModelsUsed) != 1 || a.ModelsUsed[0] != wantModel {
+		t.Fatalf("attestation provenance mismatch: %+v", a)
+	}
+	if err := VerifyPRReviewAttestation(a, recSig, gate, pub); err != nil {
+		t.Fatalf("untouched provenance attestation failed verification: %v", err)
+	}
+
+	// Altering any single provenance field must fail signature verification.
+	mutations := []struct {
+		name   string
+		mutate func(*PRReviewAttestation)
+	}{
+		{"manvi_version", func(x *PRReviewAttestation) { x.ManviVersion = "v9.9.9" }},
+		{"manvi_commit", func(x *PRReviewAttestation) { x.ManviCommit = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" }},
+		{"provider_name", func(x *PRReviewAttestation) { x.ProviderName = "anthropic" }},
+		{"endpoint_class", func(x *PRReviewAttestation) { x.EndpointClass = PRReviewEndpointAnthropicAPI }},
+		{"resolved_endpoint", func(x *PRReviewAttestation) { x.ResolvedEndpoint = "http://127.0.0.1:9999/v1" }},
+		{"models_used_changed", func(x *PRReviewAttestation) { x.ModelsUsed = []string{"other-model:70b"} }},
+		{"models_used_cleared", func(x *PRReviewAttestation) { x.ModelsUsed = nil }},
+	}
+	for _, tc := range mutations {
+		t.Run("tamper_"+tc.name, func(t *testing.T) {
+			tampered := a
+			tampered.ModelsUsed = append([]string(nil), a.ModelsUsed...)
+			tc.mutate(&tampered)
+			if err := VerifyPRReviewAttestation(tampered, recSig, gate, pub); err == nil {
+				t.Fatalf("attestation verified after tampering with %s", tc.name)
+			}
+		})
 	}
 }

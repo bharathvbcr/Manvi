@@ -360,6 +360,9 @@ func creditExhausted(err error) bool {
 // Name identifies the adapter.
 func (a *Adapter) Name() string { return Name }
 
+// BaseURL returns the resolved Anthropic API host root this adapter sends requests to.
+func (a *Adapter) BaseURL() string { return hostRoot(a.baseURL) }
+
 // Capability describes a model this adapter serves.
 func (a *Adapter) Capability(model string) (llm.Capability, bool) { return Capability(model) }
 

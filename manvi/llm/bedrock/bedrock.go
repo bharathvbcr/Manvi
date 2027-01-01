@@ -416,6 +416,9 @@ func (a *Adapter) Name() string { return Name }
 // Region returns the configured AWS region.
 func (a *Adapter) Region() string { return a.region }
 
+// BaseURL returns the resolved Bedrock Runtime endpoint URL this adapter sends requests to.
+func (a *Adapter) BaseURL() string { return a.endpoint }
+
 // Capability returns the capability descriptor for model.
 func (a *Adapter) Capability(model string) (llm.Capability, bool) {
 	return Capability(model)

@@ -223,6 +223,8 @@ type ModuleConfig struct {
 	AllowVerificationExec bool
 	SigningKeyID          string
 	SigningKey            ed25519.PrivateKey
+	BuildVersion          string
+	BuildCommit           string
 	BudgetKey             *[32]byte
 	Timeout               time.Duration
 	Now                   func() time.Time
@@ -316,6 +318,8 @@ func NewModule(cfg ModuleConfig) (*serve.PRReviewModule, func(), error) {
 			AllowVerificationExec: cfg.AllowVerificationExec,
 			SigningKeyID:          cfg.SigningKeyID,
 			SigningKey:            cfg.SigningKey,
+			BuildVersion:          cfg.BuildVersion,
+			BuildCommit:           cfg.BuildCommit,
 			BudgetKey:             cfg.BudgetKey,
 			Timeout:               cfg.Timeout,
 			Now:                   cfg.Now,
