@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Pull request review: required checks now honor their exit-status contract even when the affected-tests gate is enabled, so compile-only checks such as `cargo test --no-run` and `go test -c ./...` pass when they exit 0 instead of being marked not run."
+}

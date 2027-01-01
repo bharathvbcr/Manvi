@@ -279,7 +279,7 @@ func defaultPRVerifyCmdRunnerForRoot(root string) PRVerifyCmdRunner {
 // may read what an earlier build left in an ignored directory, and their exit
 // status is the answer: `cargo test --no-run` passes when it exits 0.
 func requiredCheckRunnerForRoot(root string) PRVerifyCmdRunner {
-	return containedVerifyRunner(root, verifyRunOptions{testsMustRun: affectedTestsGateOn(), showBuildOutputs: true})
+	return containedVerifyRunner(root, verifyRunOptions{showBuildOutputs: true})
 }
 
 // verifyRunOptions is how an affected test and a required check differ.
