@@ -8,9 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	sessstore "github.com/bharathvbcr/Manvi/manvi/session"
@@ -136,9 +139,12 @@ type SessionApprovalsDecideResult struct {
 type SessionTurnExecutor func(ctx context.Context, sched sessstore.Schedule, approver ui.Approver) error
 
 type activeScheduleRun struct {
-	sched  sessstore.Schedule
-	cancel context.CancelFunc
-	done   chan struct{}
+	sched       sessstore.Schedule
+	ctx         context.Context
+	cancel      context.CancelFunc
+	done        chan struct{}
+	holdingSlot atomic.Bool
+	queued      bool
 }
 
 type parkedApproval struct {
@@ -147,33 +153,64 @@ type parkedApproval struct {
 	done  chan struct{}
 }
 
+type storeFileStat struct {
+	exists  bool
+	size    int64
+	modTime int64
+}
+
+type storeSnapshot struct {
+	db  storeFileStat
+	wal storeFileStat
+}
+
+const (
+	defaultMaxWorkers         = 4
+	defaultMaxParkedApprovals = 32
+	defaultStoreWatchInterval = 500 * time.Millisecond
+	scheduleIdlePollInterval  = 30 * time.Second
+	scheduleMaxTimerSleep     = 30 * time.Second
+)
+
 // ScheduleRunner wakes due session.Store schedules inside `manvi serve --listen`
 // even when no TUI client is connected, and parks gated tool approvals
 // fail-closed until an operator attaches and decides them.
 type ScheduleRunner struct {
-	store    *sessstore.Store
-	exec     SessionTurnExecutor
-	log      io.Writer
-	now      func() time.Time
-	wakeCh   chan struct{}
-	stopOnce sync.Once
-	cancel   context.CancelFunc
+	store              *sessstore.Store
+	exec               SessionTurnExecutor
+	log                io.Writer
+	now                func() time.Time
+	maxWorkers         int
+	maxParkedApprovals int
+	storeWatchInterval time.Duration
+	slots              chan struct{}
+	wakeCh             chan struct{}
+	stopCh             chan struct{}
+	stopOnce           sync.Once
+	cancel             context.CancelFunc
 
-	mu        sync.Mutex
-	started   bool
-	closed    bool
-	active    map[string]*activeScheduleRun
-	approvals map[string]*parkedApproval
-	runWG     sync.WaitGroup
-	loopDone  chan struct{}
+	mu            sync.Mutex
+	started       bool
+	closed        bool
+	active        map[string]*activeScheduleRun
+	approvals     map[string]*parkedApproval
+	sessionBusy   map[string]bool
+	sessionQueues map[string][]*activeScheduleRun
+	readyQueue    []*activeScheduleRun
+	runWG         sync.WaitGroup
+	loopDone      chan struct{}
+	watchDone     chan struct{}
 }
 
 // ScheduleRunnerConfig configures NewScheduleRunner.
 type ScheduleRunnerConfig struct {
-	Store *sessstore.Store
-	Exec  SessionTurnExecutor
-	Log   io.Writer
-	Now   func() time.Time
+	Store              *sessstore.Store
+	Exec               SessionTurnExecutor
+	Log                io.Writer
+	Now                func() time.Time
+	MaxWorkers         int
+	MaxParkedApprovals int
+	StoreWatchInterval time.Duration
 }
 
 // NewScheduleRunner constructs a ScheduleRunner backed by cfg.Store.
@@ -187,19 +224,39 @@ func NewScheduleRunner(cfg ScheduleRunnerConfig) (*ScheduleRunner, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	maxWorkers := cfg.MaxWorkers
+	if maxWorkers <= 0 {
+		maxWorkers = defaultMaxWorkers
+	}
+	maxParked := cfg.MaxParkedApprovals
+	if maxParked <= 0 {
+		maxParked = defaultMaxParkedApprovals
+	}
+	watchInterval := cfg.StoreWatchInterval
+	if watchInterval <= 0 {
+		watchInterval = defaultStoreWatchInterval
+	}
 	return &ScheduleRunner{
-		store:     cfg.Store,
-		exec:      cfg.Exec,
-		log:       cfg.Log,
-		now:       cfg.Now,
-		wakeCh:    make(chan struct{}, 1),
-		active:    map[string]*activeScheduleRun{},
-		approvals: map[string]*parkedApproval{},
-		loopDone:  make(chan struct{}),
+		store:              cfg.Store,
+		exec:               cfg.Exec,
+		log:                cfg.Log,
+		now:                cfg.Now,
+		maxWorkers:         maxWorkers,
+		maxParkedApprovals: maxParked,
+		storeWatchInterval: watchInterval,
+		slots:              make(chan struct{}, maxWorkers),
+		wakeCh:             make(chan struct{}, 1),
+		stopCh:             make(chan struct{}),
+		active:             map[string]*activeScheduleRun{},
+		approvals:          map[string]*parkedApproval{},
+		sessionBusy:        map[string]bool{},
+		sessionQueues:      map[string][]*activeScheduleRun{},
+		loopDone:           make(chan struct{}),
+		watchDone:          make(chan struct{}),
 	}, nil
 }
 
-// Start begins the background timer loop. Safe to call once.
+// Start begins the background timer loop and store monitor. Safe to call once.
 func (r *ScheduleRunner) Start(parent context.Context) error {
 	if r == nil {
 		return nil
@@ -220,13 +277,15 @@ func (r *ScheduleRunner) Start(parent context.Context) error {
 		r.logf("recovered %d interrupted scheduled session(s) from previous run", n)
 	}
 
+	initialSnap := r.snapshotStoreFiles()
+	go r.watchStoreLoop(ctx, initialSnap)
 	go r.dispatchLoop(ctx)
 	r.poke()
 	return nil
 }
 
-// Close stops the dispatcher, cancels active scheduled turns and parked
-// approvals (failing closed), and waits for goroutines to finish.
+// Close stops the dispatcher and store monitor, cancels active scheduled turns
+// and parked approvals (failing closed), and waits for goroutines to finish.
 func (r *ScheduleRunner) Close() error {
 	if r == nil {
 		return nil
@@ -234,8 +293,10 @@ func (r *ScheduleRunner) Close() error {
 	r.stopOnce.Do(func() {
 		r.mu.Lock()
 		r.closed = true
+		close(r.stopCh)
 		started := r.started
 		cancel := r.cancel
+		queued := r.drainQueuedLocked()
 		runs := make([]*activeScheduleRun, 0, len(r.active))
 		for _, run := range r.active {
 			runs = append(runs, run)
@@ -247,6 +308,10 @@ func (r *ScheduleRunner) Close() error {
 		r.approvals = map[string]*parkedApproval{}
 		r.mu.Unlock()
 
+		for _, run := range queued {
+			run.cancel()
+			close(run.done)
+		}
 		for _, p := range parked {
 			select {
 			case p.reply <- ui.Decision{Allow: false, Reason: "daemon shutting down before operator approval"}:
@@ -262,6 +327,7 @@ func (r *ScheduleRunner) Close() error {
 		}
 		if started {
 			<-r.loopDone
+			<-r.watchDone
 		}
 		r.runWG.Wait()
 	})
@@ -331,7 +397,9 @@ func (r *ScheduleRunner) StopAll(ctx context.Context, wait time.Duration) (stopp
 		return nil, nil
 	}
 	r.mu.Lock()
-	runs := make([]*activeScheduleRun, 0, len(r.active))
+	queued := r.drainQueuedLocked()
+	runs := make([]*activeScheduleRun, 0, len(r.active)+len(queued))
+	runs = append(runs, queued...)
 	for _, run := range r.active {
 		runs = append(runs, run)
 	}
@@ -341,6 +409,11 @@ func (r *ScheduleRunner) StopAll(ctx context.Context, wait time.Duration) (stopp
 	}
 	r.approvals = map[string]*parkedApproval{}
 	r.mu.Unlock()
+
+	for _, run := range queued {
+		run.cancel()
+		close(run.done)
+	}
 
 	for _, p := range parked {
 		select {
@@ -453,9 +526,16 @@ func (r *ScheduleRunner) Cancel(ctx context.Context, id string) (SessionSchedule
 		}
 		return SessionScheduleCancelResult{}, &Error{Code: ErrStoreError, Message: err.Error()}
 	}
-	// Cancel live run & parked approval if currently executing.
+	// Cancel live run & parked approval if currently executing or queued.
 	r.mu.Lock()
 	run := r.active[updated.ID]
+	var removedQueued *activeScheduleRun
+	if run != nil && run.queued {
+		if r.removeQueuedLocked(run) {
+			removedQueued = run
+			run = nil
+		}
+	}
 	var toDeny []*parkedApproval
 	for aid, p := range r.approvals {
 		if p.info.ScheduleID == updated.ID {
@@ -464,6 +544,10 @@ func (r *ScheduleRunner) Cancel(ctx context.Context, id string) (SessionSchedule
 		}
 	}
 	r.mu.Unlock()
+	if removedQueued != nil {
+		removedQueued.cancel()
+		close(removedQueued.done)
+	}
 	for _, p := range toDeny {
 		select {
 		case p.reply <- ui.Decision{Allow: false, Reason: "scheduled session was cancelled"}:
@@ -590,14 +674,32 @@ func (r *ScheduleRunner) parkApproval(ctx context.Context, sched sessstore.Sched
 		r.mu.Unlock()
 		return ui.Decision{Allow: false, Reason: "daemon is shutting down; failing closed"}, nil
 	}
+	if len(r.approvals) >= r.maxParkedApprovals {
+		r.mu.Unlock()
+		return ui.Decision{Allow: false, Reason: "too many parked approvals; failing closed"}, nil
+	}
+	run := r.active[sched.ID]
 	r.approvals[aid] = entry
 	r.mu.Unlock()
 
 	statusCtx := context.WithoutCancel(ctx)
 	_, _ = r.store.UpdateScheduleStatus(statusCtx, sched.ID, sessstore.ScheduleApprovalWaiting, "", aid)
 
+	// Release our execution slot while waiting for operator approval so other
+	// due schedules can run without starvation.
+	releasedSlot := run != nil && run.holdingSlot.CompareAndSwap(true, false)
+	if releasedSlot {
+		r.releaseSlot()
+	}
+
 	select {
 	case dec := <-entry.reply:
+		if releasedSlot {
+			if err := r.acquireSlot(ctx); err != nil {
+				return ui.Decision{Allow: false, Reason: "unattended scheduled turn cancelled while waiting for execution slot"}, nil
+			}
+			run.holdingSlot.Store(true)
+		}
 		// Restore status to running while the turn continues.
 		_, _ = r.store.UpdateScheduleStatus(statusCtx, sched.ID, sessstore.ScheduleRunning, "", "")
 		return dec, nil
@@ -615,6 +717,106 @@ func (r *ScheduleRunner) poke() {
 	select {
 	case r.wakeCh <- struct{}{}:
 	default:
+	}
+}
+
+func (r *ScheduleRunner) freeSlots() int {
+	free := r.maxWorkers - len(r.slots)
+	if free < 0 {
+		return 0
+	}
+	return free
+}
+
+func (r *ScheduleRunner) tryAcquireSlot() bool {
+	select {
+	case r.slots <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *ScheduleRunner) acquireSlot(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-r.stopCh:
+		return context.Canceled
+	default:
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-r.stopCh:
+		return context.Canceled
+	case r.slots <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			r.releaseSlot()
+			return err
+		}
+		select {
+		case <-r.stopCh:
+			r.releaseSlot()
+			return context.Canceled
+		default:
+		}
+		return nil
+	}
+}
+
+func (r *ScheduleRunner) releaseSlot() {
+	select {
+	case <-r.slots:
+	default:
+	}
+	r.poke()
+}
+
+func statStoreFile(path string) storeFileStat {
+	info, err := os.Stat(path)
+	if err != nil {
+		return storeFileStat{}
+	}
+	return storeFileStat{
+		exists:  true,
+		size:    info.Size(),
+		modTime: info.ModTime().UnixNano(),
+	}
+}
+
+func (r *ScheduleRunner) snapshotStoreFiles() storeSnapshot {
+	dir := strings.TrimSpace(r.store.Dir())
+	if dir == "" {
+		return storeSnapshot{}
+	}
+	dbPath := filepath.Join(dir, "sessions.sqlite")
+	return storeSnapshot{
+		db:  statStoreFile(dbPath),
+		wal: statStoreFile(dbPath + "-wal"),
+	}
+}
+
+func (r *ScheduleRunner) watchStoreLoop(ctx context.Context, prev storeSnapshot) {
+	defer close(r.watchDone)
+	if strings.TrimSpace(r.store.Dir()) == "" {
+		<-ctx.Done()
+		return
+	}
+	ticker := time.NewTicker(r.storeWatchInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			cur := r.snapshotStoreFiles()
+			if cur != prev {
+				prev = cur
+				r.poke()
+			}
+		}
 	}
 }
 
@@ -641,31 +843,39 @@ func (r *ScheduleRunner) dispatchLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		r.launchReady()
+
+		var claimed []sessstore.Schedule
 		now := r.now().UTC()
-		claimed, err := r.store.ClaimDueSchedules(ctx, now, 4)
-		if err != nil && ctx.Err() == nil {
-			r.logf("claim due schedules: %v", err)
-		}
-		for _, sched := range claimed {
-			r.launch(ctx, sched)
+		if free := r.freeSlots(); free > 0 {
+			var err error
+			claimed, err = r.store.ClaimDueSchedules(ctx, now, free)
+			if err != nil && ctx.Err() == nil {
+				r.logf("claim due schedules: %v", err)
+			}
+			for _, sched := range claimed {
+				r.enqueueOrLaunch(ctx, sched)
+			}
 		}
 
-		nextWait := r.nextWakeDelay(ctx, now)
 		stopTimer()
 		var timerCh <-chan time.Time
-		if nextWait > 0 {
-			timer = time.NewTimer(nextWait)
-			timerCh = timer.C
-		} else if nextWait == 0 {
-			// More is due than one claim took: go again while claims make
-			// progress.
-			if len(claimed) > 0 {
-				continue
+		if r.freeSlots() > 0 {
+			nextWait := r.nextWakeDelay(ctx, now)
+			if nextWait > 0 {
+				timer = time.NewTimer(nextWait)
+				timerCh = timer.C
+			} else if nextWait == 0 {
+				// More is due than one claim took: go again while claims make
+				// progress.
+				if len(claimed) > 0 {
+					continue
+				}
+				// Due but not claimable (a failed or missed claim): wait, so the
+				// loop cannot spin on it.
+				timer = time.NewTimer(scheduleRetryDelay)
+				timerCh = timer.C
 			}
-			// Due but not claimable (a failed or missed claim): wait, so the
-			// loop cannot spin on it.
-			timer = time.NewTimer(scheduleRetryDelay)
-			timerCh = timer.C
 		}
 
 		select {
@@ -678,13 +888,14 @@ func (r *ScheduleRunner) dispatchLoop(ctx context.Context) {
 }
 
 // nextWakeDelay returns the duration until the earliest pending schedule,
-// 0 if one is already due, or -1 if no pending schedules exist.
+// 0 if one is already due, or scheduleIdlePollInterval when no pending
+// schedules exist so missed store file events still recover.
 func (r *ScheduleRunner) nextWakeDelay(ctx context.Context, now time.Time) time.Duration {
 	pending, err := r.store.ListSchedules(ctx, sessstore.ScheduleFilter{
 		Statuses: []sessstore.ScheduleStatus{sessstore.SchedulePending},
 	})
 	if err != nil || len(pending) == 0 {
-		return -1
+		return scheduleIdlePollInterval
 	}
 	d := pending[0].RunAt.Sub(now)
 	if d <= 0 {
@@ -692,16 +903,39 @@ func (r *ScheduleRunner) nextWakeDelay(ctx context.Context, now time.Time) time.
 	}
 	// Cap single timer sleep at 30s so clock jumps or external SQLite writes
 	// from a TUI process are still picked up promptly.
-	if d > 30*time.Second {
-		return 30 * time.Second
+	if d > scheduleMaxTimerSleep {
+		return scheduleMaxTimerSleep
 	}
 	return d
 }
 
-func (r *ScheduleRunner) launch(ctx context.Context, sched sessstore.Schedule) {
+func (r *ScheduleRunner) launchReady() {
+	for {
+		r.mu.Lock()
+		if r.closed || len(r.readyQueue) == 0 {
+			r.mu.Unlock()
+			return
+		}
+		if !r.tryAcquireSlot() {
+			r.mu.Unlock()
+			return
+		}
+		run := r.readyQueue[0]
+		r.readyQueue = r.readyQueue[1:]
+		run.queued = false
+		run.holdingSlot.Store(true)
+		r.runWG.Add(1)
+		r.mu.Unlock()
+
+		go r.executeRun(run)
+	}
+}
+
+func (r *ScheduleRunner) enqueueOrLaunch(ctx context.Context, sched sessstore.Schedule) {
 	runCtx, cancel := context.WithCancel(ctx)
 	run := &activeScheduleRun{
 		sched:  sched,
+		ctx:    runCtx,
 		cancel: cancel,
 		done:   make(chan struct{}),
 	}
@@ -712,36 +946,136 @@ func (r *ScheduleRunner) launch(ctx context.Context, sched sessstore.Schedule) {
 		return
 	}
 	r.active[sched.ID] = run
+	if r.sessionBusy[sched.SessionID] {
+		run.queued = true
+		r.sessionQueues[sched.SessionID] = append(r.sessionQueues[sched.SessionID], run)
+		r.mu.Unlock()
+		return
+	}
+	r.sessionBusy[sched.SessionID] = true
+	if !r.tryAcquireSlot() {
+		run.queued = true
+		r.readyQueue = append(r.readyQueue, run)
+		r.mu.Unlock()
+		return
+	}
+	run.holdingSlot.Store(true)
 	r.runWG.Add(1)
 	r.mu.Unlock()
 
-	go func() {
-		defer r.runWG.Done()
-		defer close(run.done)
-		defer cancel()
-		defer func() {
-			r.mu.Lock()
-			delete(r.active, sched.ID)
-			r.mu.Unlock()
-		}()
+	go r.executeRun(run)
+}
 
-		statusCtx := context.WithoutCancel(runCtx)
-		if r.exec == nil {
-			_, _ = r.store.UpdateScheduleStatus(statusCtx, sched.ID, sessstore.ScheduleFailed, "no scheduled turn executor configured", "")
-			return
-		}
-		err := r.exec(runCtx, sched, daemonApprover{runner: r, sched: sched})
-		if err != nil {
-			// Preserve cancelled status if explicitly cancelled.
-			cur, getErr := r.store.GetSchedule(statusCtx, sched.ID)
-			if getErr == nil && cur.Status == sessstore.ScheduleCancelled {
-				return
+func (r *ScheduleRunner) executeRun(run *activeScheduleRun) {
+	defer r.runWG.Done()
+	defer close(run.done)
+	defer run.cancel()
+	defer func() {
+		released := run.holdingSlot.CompareAndSwap(true, false)
+
+		r.mu.Lock()
+		delete(r.active, run.sched.ID)
+		sid := run.sched.SessionID
+		promoted := false
+		if q := r.sessionQueues[sid]; len(q) > 0 {
+			next := q[0]
+			if len(q) == 1 {
+				delete(r.sessionQueues, sid)
+			} else {
+				r.sessionQueues[sid] = q[1:]
 			}
-			_, _ = r.store.UpdateScheduleStatus(statusCtx, sched.ID, sessstore.ScheduleFailed, err.Error(), "")
+			if !r.closed {
+				r.readyQueue = append(r.readyQueue, next)
+				promoted = true
+			}
+		} else {
+			delete(r.sessionBusy, sid)
+		}
+		r.mu.Unlock()
+
+		if released {
+			r.releaseSlot()
+		} else if promoted {
+			r.poke()
+		}
+	}()
+
+	statusCtx := context.WithoutCancel(run.ctx)
+	if r.exec == nil {
+		_, _ = r.store.UpdateScheduleStatus(statusCtx, run.sched.ID, sessstore.ScheduleFailed, "no scheduled turn executor configured", "")
+		return
+	}
+	err := r.exec(run.ctx, run.sched, daemonApprover{runner: r, sched: run.sched})
+	if err != nil {
+		// Preserve cancelled status if explicitly cancelled.
+		cur, getErr := r.store.GetSchedule(statusCtx, run.sched.ID)
+		if getErr == nil && cur.Status == sessstore.ScheduleCancelled {
 			return
 		}
-		_, _ = r.store.UpdateScheduleStatus(statusCtx, sched.ID, sessstore.ScheduleCompleted, "", "")
-	}()
+		_, _ = r.store.UpdateScheduleStatus(statusCtx, run.sched.ID, sessstore.ScheduleFailed, err.Error(), "")
+		return
+	}
+	_, _ = r.store.UpdateScheduleStatus(statusCtx, run.sched.ID, sessstore.ScheduleCompleted, "", "")
+}
+
+func (r *ScheduleRunner) removeQueuedLocked(target *activeScheduleRun) bool {
+	for i, item := range r.readyQueue {
+		if item == target {
+			r.readyQueue = append(r.readyQueue[:i], r.readyQueue[i+1:]...)
+			delete(r.active, target.sched.ID)
+			target.queued = false
+			sid := target.sched.SessionID
+			if q := r.sessionQueues[sid]; len(q) > 0 {
+				next := q[0]
+				if len(q) == 1 {
+					delete(r.sessionQueues, sid)
+				} else {
+					r.sessionQueues[sid] = q[1:]
+				}
+				r.readyQueue = append(r.readyQueue, next)
+			} else {
+				delete(r.sessionBusy, sid)
+			}
+			return true
+		}
+	}
+	sid := target.sched.SessionID
+	if q := r.sessionQueues[sid]; len(q) > 0 {
+		for i, item := range q {
+			if item == target {
+				q = append(q[:i], q[i+1:]...)
+				if len(q) == 0 {
+					delete(r.sessionQueues, sid)
+				} else {
+					r.sessionQueues[sid] = q
+				}
+				delete(r.active, target.sched.ID)
+				target.queued = false
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (r *ScheduleRunner) drainQueuedLocked() []*activeScheduleRun {
+	var removed []*activeScheduleRun
+	for _, run := range r.readyQueue {
+		delete(r.active, run.sched.ID)
+		delete(r.sessionBusy, run.sched.SessionID)
+		run.queued = false
+		removed = append(removed, run)
+	}
+	r.readyQueue = nil
+	for sid, q := range r.sessionQueues {
+		for _, run := range q {
+			delete(r.active, run.sched.ID)
+			run.queued = false
+			removed = append(removed, run)
+		}
+		delete(r.sessionQueues, sid)
+	}
+	return removed
 }
 
 func (r *ScheduleRunner) logf(format string, args ...any) {
