@@ -376,9 +376,12 @@ func run(out, notes io.Writer, args []string) error {
 	args, yolo := takeYolo(args)
 	args, _ = takeAllowUnlockedCredentials(args)
 
-	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
+	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help") {
 		_, _ = fmt.Fprint(out, usage())
 		return nil
+	}
+	if len(args) > 0 && args[0] == "help" {
+		return runHelp(out, notes, yolo, args[1:])
 	}
 
 	// Alongside help, and for the same reason it is here rather than in the
@@ -432,6 +435,47 @@ func run(out, notes io.Writer, args []string) error {
 	}
 
 	return dispatchCommand(env, args)
+}
+
+func runHelp(out, notes io.Writer, yolo bool, args []string) error {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		_, _ = fmt.Fprint(out, usage())
+		return nil
+	}
+	target := args[0]
+	switch target {
+	case "version", "--version":
+		if handled, err := defaultHelp(out, target, []string{"--help"}); handled || err != nil {
+			return err
+		}
+		_, err := fmt.Fprint(out, usage())
+		return err
+	case "logs":
+		return logsCommand(out, []string{"--help"})
+	case "tools":
+		if lines := clidocs.FormatCommandUsage("tools"); lines != "" {
+			_, err := fmt.Fprint(out, "usage:\n"+lines)
+			return err
+		}
+		_, err := fmt.Fprint(out, usage())
+		return err
+	case "account":
+		if code := anthropicaccount.RunMain("manvi account", accountVersion(), []string{"--help"}, out, notes); code != 0 {
+			return fmt.Errorf("account help exited %d", code)
+		}
+		return nil
+	default:
+		helpArgs := []string{target, "--help"}
+		env := &dispatchEnv{
+			ctx:      context.Background(), // CLI entry point originates the root context
+			out:      out,
+			notes:    notes,
+			yolo:     yolo,
+			fullArgs: helpArgs,
+			lazyBoot: true,
+		}
+		return dispatchCommand(env, helpArgs)
+	}
 }
 
 // --- configuration ---

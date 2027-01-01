@@ -256,3 +256,103 @@ func TestSkippedSubcommandHelpUnderBadConfigAndStaleEnv(t *testing.T) {
 		})
 	}
 }
+
+func TestTopLevelHelpSubcommandRouting(t *testing.T) {
+	unsetEnvForTest(t, "MANVI_HARNESS_INIT_ENABLED")
+
+	t.Run("top-level usage forms", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"help"},
+			{"help", "-h"},
+			{"help", "--help"},
+			{"help", "help"},
+			{"-h"},
+			{"--help"},
+		} {
+			var out, notes bytes.Buffer
+			if st := exitStatus(&out, &notes, args); st != 0 {
+				t.Fatalf("manvi %s exited %d (stdout=%q stderr=%q)", strings.Join(args, " "), st, out.String(), notes.String())
+			}
+			if notes.Len() != 0 {
+				t.Errorf("manvi %s wrote unexpected stderr: %q", strings.Join(args, " "), notes.String())
+			}
+			if out.String() != usage() {
+				t.Errorf("manvi %s did not print top-level usage", strings.Join(args, " "))
+			}
+		}
+	})
+
+	t.Run("routes subcommand help without scaffolding", func(t *testing.T) {
+		root := gitWorkTree(t)
+		t.Chdir(root)
+		before := readGitignore(t, root)
+		t.Setenv("DEVHARNESS_MODEL", "foo")
+		t.Setenv("MANVI_CONFIG", "/nonexistent")
+
+		cases := []struct {
+			subcmd string
+			want   string
+		}{
+			{subcmd: "serve", want: serveUsage},
+			{subcmd: "review", want: reviewUsage},
+			{subcmd: "logs", want: logsUsage},
+			{subcmd: "version", want: "manvi version, --version"},
+			{subcmd: "--version", want: "manvi version, --version"},
+			{subcmd: "tools", want: "manvi tools [--json]"},
+			{subcmd: "run", want: runUsage},
+			{subcmd: "account", want: "manvi account exec"},
+		}
+
+		for _, tc := range cases {
+			var out, notes bytes.Buffer
+			if st := exitStatus(&out, &notes, []string{"help", tc.subcmd}); st != 0 {
+				t.Fatalf("manvi help %s exited %d (stdout=%q stderr=%q)", tc.subcmd, st, out.String(), notes.String())
+			}
+			if notes.Len() != 0 {
+				t.Errorf("manvi help %s wrote unexpected stderr: %q", tc.subcmd, notes.String())
+			}
+			if !strings.Contains(out.String(), tc.want) {
+				t.Errorf("manvi help %s stdout did not contain %q:\n%s", tc.subcmd, tc.want, out.String())
+			}
+			if out.String() == usage() {
+				t.Errorf("manvi help %s printed top-level usage instead of subcommand help", tc.subcmd)
+			}
+		}
+
+		if _, err := os.Stat(filepath.Join(root, ".devcouncil")); !os.IsNotExist(err) {
+			t.Errorf("manvi help <subcommand> created .devcouncil")
+		}
+		if after := readGitignore(t, root); !bytes.Equal(before, after) {
+			t.Errorf("manvi help <subcommand> modified .gitignore")
+		}
+	})
+
+	t.Run("rejects unknown and hidden internal commands", func(t *testing.T) {
+		for _, target := range []string{
+			"nonexistent",
+			localWorkerCommand,
+			sandbox.InternalSandboxExecSubcommand,
+		} {
+			var out, notes bytes.Buffer
+			if st := exitStatus(&out, &notes, []string{"help", target}); st == 0 {
+				t.Fatalf("manvi help %s exited 0, want non-zero (stdout=%q stderr=%q)", target, out.String(), notes.String())
+			}
+			if out.Len() != 0 {
+				t.Errorf("manvi help %s wrote unexpected stdout: %q", target, out.String())
+			}
+			if !strings.Contains(notes.String(), "unknown command") {
+				t.Errorf("manvi help %s stderr = %q, want unknown command error", target, notes.String())
+			}
+		}
+	})
+
+	t.Run("tools --help remains refused while help tools succeeds", func(t *testing.T) {
+		var out, notes bytes.Buffer
+		if st := exitStatus(&out, &notes, []string{"tools", "--help"}); st == 0 {
+			t.Fatalf("manvi tools --help exited 0, want non-zero refusal (stdout=%q stderr=%q)", out.String(), notes.String())
+		}
+		if out.Len() != 0 {
+			t.Errorf("manvi tools --help wrote unexpected stdout: %q", out.String())
+		}
+	})
+}
