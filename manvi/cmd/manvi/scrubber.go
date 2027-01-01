@@ -8,6 +8,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock/awsprofile"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
+	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
 // This file is the one place a credential scrubber is armed.
@@ -25,9 +26,27 @@ import (
 var githubTokenEnv = []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
 
 var (
-	mcpSecretsMu sync.Mutex
-	mcpSecrets   []*mcp.Manager
+	mcpSecretsMu            sync.Mutex
+	mcpSecrets              []*mcp.Manager
+	externalModuleSecretsMu sync.Mutex
+	externalModuleSecrets   []*serve.ExternalModuleProxy
 )
+
+// trackExternalModuleSecrets records an external serve module proxy whose
+// forwarded environment every scrubber must watch.
+func trackExternalModuleSecrets(proxy *serve.ExternalModuleProxy) {
+	if proxy == nil {
+		return
+	}
+	externalModuleSecretsMu.Lock()
+	defer externalModuleSecretsMu.Unlock()
+	for _, existing := range externalModuleSecrets {
+		if existing == proxy {
+			return
+		}
+	}
+	externalModuleSecrets = append(externalModuleSecrets, proxy)
+}
 
 // trackMCPSecrets records a manager whose forwarded environment every scrubber
 // must watch. Tracked for the life of the process, because a scrubber built
@@ -80,6 +99,14 @@ func armScrubber(s *credentials.Scrubber, r *credentials.Resolver) {
 	for _, mgr := range managers {
 		for _, value := range mgr.SecretValues() {
 			s.WatchValue(strings.TrimSpace(value), "mcp")
+		}
+	}
+	externalModuleSecretsMu.Lock()
+	proxies := append([]*serve.ExternalModuleProxy(nil), externalModuleSecrets...)
+	externalModuleSecretsMu.Unlock()
+	for _, proxy := range proxies {
+		for _, value := range proxy.SecretValues() {
+			s.WatchValue(strings.TrimSpace(value), "external-module")
 		}
 	}
 }

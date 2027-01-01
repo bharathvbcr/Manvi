@@ -2,6 +2,7 @@ package serve
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 )
 
@@ -141,10 +143,121 @@ func ValidateExternalModuleDecl(decl ExternalModuleDecl) error {
 			return fmt.Errorf("external module %q: env %s is reserved", decl.Name, k)
 		}
 	}
+	for _, k := range decl.EnvPassthrough {
+		if !validExternalEnvKey(k) {
+			return fmt.Errorf("external module %q: env_passthrough variable %q is not a valid identifier", decl.Name, k)
+		}
+	}
 	if decl.TimeoutSeconds < 0 {
 		return fmt.Errorf("external module %q: timeout_seconds must be non-negative", decl.Name)
 	}
 	return nil
+}
+
+func validExternalEnvKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func externalModuleSecretValues(decl ExternalModuleDecl) []string {
+	var values []string
+	for _, v := range decl.Env {
+		if v != "" {
+			values = append(values, v)
+		}
+	}
+	for _, k := range decl.EnvPassthrough {
+		if v, ok := os.LookupEnv(k); ok && v != "" {
+			values = append(values, v)
+		}
+	}
+	return values
+}
+
+func armExternalModuleScrubber(s *credentials.Scrubber, decl ExternalModuleDecl) {
+	if s == nil {
+		return
+	}
+	for _, v := range externalModuleSecretValues(decl) {
+		s.WatchValue(strings.TrimSpace(v), "external-module")
+	}
+}
+
+const maxScrubLineBytes = 64 << 10
+
+type scrubbingWriter struct {
+	mu       sync.Mutex
+	dst      io.Writer
+	scrubber *credentials.Scrubber
+	decl     ExternalModuleDecl
+	buf      []byte
+}
+
+func newScrubbingWriter(dst io.Writer, scrubber *credentials.Scrubber, decl ExternalModuleDecl) *scrubbingWriter {
+	if dst == nil {
+		dst = io.Discard
+	}
+	return &scrubbingWriter{dst: dst, scrubber: scrubber, decl: decl}
+}
+
+func (w *scrubbingWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.buf = append(w.buf, p...)
+	for {
+		idx := bytes.IndexByte(w.buf, '\n')
+		if idx >= 0 {
+			line := string(w.buf[:idx+1])
+			w.buf = w.buf[idx+1:]
+			if err := w.emitLocked(line); err != nil {
+				return len(p), err
+			}
+			continue
+		}
+		if len(w.buf) >= maxScrubLineBytes {
+			chunk := string(w.buf)
+			w.buf = nil
+			if err := w.emitLocked(chunk); err != nil {
+				return len(p), err
+			}
+		}
+		break
+	}
+	return len(p), nil
+}
+
+func (w *scrubbingWriter) Flush() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.buf) == 0 {
+		return nil
+	}
+	chunk := string(w.buf)
+	w.buf = nil
+	return w.emitLocked(chunk)
+}
+
+func (w *scrubbingWriter) emitLocked(text string) error {
+	armExternalModuleScrubber(w.scrubber, w.decl)
+	cleaned := text
+	if w.scrubber != nil {
+		cleaned = w.scrubber.Clean(text)
+	}
+	_, err := io.WriteString(w.dst, cleaned)
+	return err
 }
 
 // ExternalModuleTrustConfig converts decl into the canonical mcp.ServerConfig
@@ -188,13 +301,15 @@ func ExternalModuleFingerprint(decl ExternalModuleDecl) string {
 // `<namespace>.*` operations to a trust-verified external Unix-socket host
 // plane (such as `jarvis serve --listen`).
 type ExternalModuleProxy struct {
-	decl    ExternalModuleDecl
-	ops     []string
-	conn    *net.UnixConn
-	cmd     *spawnedModule
-	log     io.Writer
-	callTO  time.Duration
-	writeMu sync.Mutex
+	decl     ExternalModuleDecl
+	ops      []string
+	conn     *net.UnixConn
+	cmd      *spawnedModule
+	log      io.Writer
+	scrubber *credentials.Scrubber
+	scrubMu  sync.Mutex
+	callTO   time.Duration
+	writeMu  sync.Mutex
 
 	mu        sync.Mutex
 	pending   map[string]chan Response
@@ -203,6 +318,38 @@ type ExternalModuleProxy struct {
 	seq       atomic.Uint64
 	done      chan struct{}
 	closeOnce sync.Once
+}
+
+// SecretValues returns every non-empty value this proxy would hand to a spawned
+// module process through its declared Env or EnvPassthrough variables.
+func (p *ExternalModuleProxy) SecretValues() []string {
+	if p == nil {
+		return nil
+	}
+	return externalModuleSecretValues(p.decl)
+}
+
+func (p *ExternalModuleProxy) scrub(text string) string {
+	if p == nil || p.scrubber == nil || text == "" {
+		return text
+	}
+	p.scrubMu.Lock()
+	defer p.scrubMu.Unlock()
+	armExternalModuleScrubber(p.scrubber, p.decl)
+	return p.scrubber.Clean(text)
+}
+
+func (p *ExternalModuleProxy) scrubError(e *Error) *Error {
+	if e == nil {
+		return nil
+	}
+	cleaned := p.scrub(e.Message)
+	if cleaned == e.Message {
+		return e
+	}
+	cp := *e
+	cp.Message = cleaned
+	return &cp
 }
 
 // OpenExternalModuleProxy validates decl, verifies its SHA-256 fingerprint
@@ -225,9 +372,17 @@ func OpenExternalModuleProxy(ctx context.Context, repoRoot string, decl External
 		return nil, fmt.Errorf("external module %q trust verification failed: %w", decl.Name, err)
 	}
 
+	scrubber := credentials.NewScrubber()
+	armExternalModuleScrubber(scrubber, decl)
+	stderrLog := newScrubbingWriter(log, scrubber, decl)
+
 	sockPath := filepath.Clean(decl.Socket)
-	conn, cmd, err := connectOrSpawnExternal(ctx, decl, sockPath, log)
+	conn, cmd, err := connectOrSpawnExternal(ctx, decl, sockPath, stderrLog)
 	if err != nil {
+		cleaned := scrubber.Clean(err.Error())
+		if cleaned != err.Error() {
+			return nil, fmt.Errorf("external module %q: %s", decl.Name, cleaned)
+		}
 		return nil, fmt.Errorf("external module %q: %w", decl.Name, err)
 	}
 
@@ -248,13 +403,14 @@ func OpenExternalModuleProxy(ctx context.Context, repoRoot string, decl External
 		callTO = time.Duration(decl.TimeoutSeconds) * time.Second
 	}
 	p := &ExternalModuleProxy{
-		decl:    decl,
-		conn:    conn,
-		cmd:     cmd,
-		log:     log,
-		callTO:  callTO,
-		pending: make(map[string]chan Response),
-		done:    make(chan struct{}),
+		decl:     decl,
+		conn:     conn,
+		cmd:      cmd,
+		log:      log,
+		scrubber: scrubber,
+		callTO:   callTO,
+		pending:  make(map[string]chan Response),
+		done:     make(chan struct{}),
 	}
 	go p.readLoop()
 
@@ -375,7 +531,7 @@ func (p *ExternalModuleProxy) call(ctx context.Context, op string, params json.R
 			if resp.Error == nil {
 				return nil, &Error{Code: ErrInternal, Message: fmt.Sprintf("external module %s returned ok:false without error", p.decl.Name)}
 			}
-			return nil, resp.Error
+			return nil, p.scrubError(resp.Error)
 		}
 		return resp.Result, nil
 	case <-ctx.Done():
@@ -392,7 +548,7 @@ func (p *ExternalModuleProxy) call(ctx context.Context, op string, params json.R
 // lost is the answer once the connection is gone. A proxy never reconnects, so
 // repeating the request to this process cannot succeed.
 func (p *ExternalModuleProxy) lost(err error) *Error {
-	return &Error{Code: ErrUnreachable, Message: fmt.Sprintf("external module %s: %v; restart manvi serve to load it again", p.decl.Name, err)}
+	return &Error{Code: ErrUnreachable, Message: p.scrub(fmt.Sprintf("external module %s: %v; restart manvi serve to load it again", p.decl.Name, err))}
 }
 
 // writeLine writes one whole request. A module that stops reading must not hold
@@ -479,7 +635,7 @@ func (p *ExternalModuleProxy) Close() error {
 	return closeErr
 }
 
-func connectOrSpawnExternal(ctx context.Context, decl ExternalModuleDecl, sockPath string, log io.Writer) (*net.UnixConn, *spawnedModule, error) {
+func connectOrSpawnExternal(ctx context.Context, decl ExternalModuleDecl, sockPath string, log *scrubbingWriter) (*net.UnixConn, *spawnedModule, error) {
 	if conn, err := dialUnixSocket(ctx, sockPath, time.Second); err == nil {
 		return conn, nil, nil
 	} else if decl.Command == "" {
@@ -502,6 +658,9 @@ func connectOrSpawnExternal(ctx context.Context, decl ExternalModuleDecl, sockPa
 	child := &spawnedModule{cmd: cmd, exited: make(chan struct{})}
 	go func() {
 		child.err = cmd.Wait()
+		if log != nil {
+			_ = log.Flush()
+		}
 		close(child.exited)
 	}()
 
