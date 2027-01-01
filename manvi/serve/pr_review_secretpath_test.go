@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -12,6 +13,7 @@ import (
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
+	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -277,5 +279,262 @@ func TestPRReviewRepoPathAndToolsRefuseWindowsAliasesAndDrivePaths(t *testing.T)
 	}
 	if devmapClient.calls != 0 {
 		t.Errorf("devmapClient.Advanced was invoked %d times for refused paths, want 0", devmapClient.calls)
+	}
+}
+
+func TestDevMapBlastWithholdsSecretPathsFromCollectionsAndPrompt(t *testing.T) {
+	root := t.TempDir()
+	base := "1111111111111111111111111111111111111111"
+	head := "2222222222222222222222222222222222222222"
+
+	makeBlast := func(seeds, impacted, files, tests []map[string]any) string {
+		t.Helper()
+		if seeds == nil {
+			seeds = []map[string]any{}
+		}
+		if impacted == nil {
+			impacted = []map[string]any{}
+		}
+		if files == nil {
+			files = []map[string]any{}
+		}
+		if tests == nil {
+			tests = []map[string]any{}
+		}
+		raw, err := json.Marshal(map[string]any{
+			"change":        base + ".." + head,
+			"complete":      true,
+			"changed_files": []any{},
+			"repository":    map[string]any{"root": root},
+			"seeds":         seeds,
+			"impacted":      impacted,
+			"files":         files,
+			"tests":         tests,
+			"unattributed":  []any{},
+			"unavailable":   []any{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+
+	t.Run("isSecretBlastPath catches empty FilePath with secret QualifiedName", func(t *testing.T) {
+		for _, tc := range []struct {
+			filePath, qualifiedName string
+			want                    bool
+		}{
+			{"", ".env::DB_SECRET", true},
+			{"", "certs/server.pem::CertBlock", true},
+			{"", "conf/.env.prod::ProdEnvCaller", true},
+			{"", "../.env::ParentSecret", true},
+			{".env", "pkg/safe.go::Safe", true},
+			{"deploy/id_rsa", "", true},
+			{"a.go", "a.go::PublicFunc", false},
+			{"", "a.go::PublicFunc", false},
+			{"a_test.go", "", false},
+		} {
+			if got := isSecretBlastPath(tc.filePath, tc.qualifiedName); got != tc.want {
+				t.Errorf("isSecretBlastPath(%q, %q) = %v, want %v", tc.filePath, tc.qualifiedName, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("filters seeds, impacted, files, tests, and secret QualifiedName", func(t *testing.T) {
+		blastJSON := makeBlast(
+			[]map[string]any{
+				{"file_path": "a.go", "qualified_name": "a.go::PublicFunc", "distance": 0},
+				{"file_path": ".env", "qualified_name": ".env::DB_SECRET", "distance": 0},
+				{"file_path": "wrapper.go", "qualified_name": "certs/server.pem::CertBlock", "distance": 0},
+			},
+			[]map[string]any{
+				{"file_path": "c.go", "qualified_name": "c.go::SafeCaller", "distance": 1, "confidence": 0.95},
+				{"file_path": "deploy/id_rsa", "qualified_name": "deploy/id_rsa::KeyCaller", "distance": 1, "confidence": 0.95},
+				{"file_path": "wrapper.go", "qualified_name": "conf/.env.prod::ProdEnvCaller", "distance": 1, "confidence": 0.95},
+				{"file_path": "d.go", "qualified_name": "d.go::FarSafe", "distance": 2, "confidence": 0.95},
+				{"file_path": "secrets/tls.key", "qualified_name": "secrets/tls.key::FarSecret", "distance": 2, "confidence": 0.95},
+			},
+			[]map[string]any{
+				{"path": "c.go", "nearest_distance": 1},
+				{"path": ".env", "nearest_distance": 1},
+				{"path": "deploy/id_rsa", "nearest_distance": 1},
+			},
+			[]map[string]any{
+				{"path": "a_test.go", "distance": 1},
+				{"path": ".env.test", "distance": 1},
+				{"path": "certs/test.pem", "distance": 1},
+			},
+		)
+		dm := &fakeBlastDevmap{data: blastJSON}
+		mod := &PRReviewModule{Deps: PRReviewDeps{Devmap: func(context.Context, string) DevmapClient { return dm }}}
+		view := mod.devmapImpactRunner(root, head, false)(context.Background(), base)
+
+		if view.report.Status != PRDevMapImpactUsed {
+			t.Fatalf("status = %q (reason=%q), want used", view.report.Status, view.report.Reason)
+		}
+		if !slices.Equal(view.changedSymbols, []string{"a.go::PublicFunc"}) {
+			t.Errorf("changedSymbols = %v, want [a.go::PublicFunc]", view.changedSymbols)
+		}
+		if len(view.directCallers) != 1 || view.directCallers[0].QualifiedName != "c.go::SafeCaller" {
+			t.Errorf("directCallers = %+v, want only c.go::SafeCaller", view.directCallers)
+		}
+		if !slices.Equal(view.callerFiles, []string{"c.go"}) {
+			t.Errorf("callerFiles = %v, want [c.go]", view.callerFiles)
+		}
+		if !slices.Equal(view.tests, []string{"a_test.go"}) {
+			t.Errorf("tests = %v, want [a_test.go]", view.tests)
+		}
+		if view.report.DeeperImpacted != 1 {
+			t.Errorf("DeeperImpacted = %d, want 1 (only d.go::FarSafe)", view.report.DeeperImpacted)
+		}
+		if view.report.Complete {
+			t.Errorf("Complete = true, want false when secret blast entries are withheld")
+		}
+		if view.report.CompletenessEnvelope == nil || view.report.CompletenessEnvelope.Complete {
+			t.Fatalf("CompletenessEnvelope = %+v, want non-nil with Complete=false", view.report.CompletenessEnvelope)
+		}
+		if !slices.Contains(view.report.CompletenessEnvelope.DegradedReasons, "blast_secret_path_skipped") {
+			t.Errorf("DegradedReasons = %v, want blast_secret_path_skipped", view.report.CompletenessEnvelope.DegradedReasons)
+		}
+
+		var prompt strings.Builder
+		writePRImpactSection(&prompt, view, []string{"a.go"})
+		rendered := prompt.String()
+		for _, leak := range []string{".env", "DB_SECRET", "server.pem", "CertBlock", "id_rsa", "KeyCaller", "ProdEnvCaller", "tls.key", "test.pem"} {
+			if strings.Contains(rendered, leak) {
+				t.Errorf("writePRImpactSection leaked secret token %q:\n%s", leak, rendered)
+			}
+		}
+		for _, want := range []string{"a.go::PublicFunc", "c.go::SafeCaller", "a_test.go"} {
+			if !strings.Contains(rendered, want) {
+				t.Errorf("writePRImpactSection missing ordinary entry %q:\n%s", want, rendered)
+			}
+		}
+	})
+
+	t.Run("all-secret seeds early return in addEdges does not leave raw secret directCallers", func(t *testing.T) {
+		blastJSON := makeBlast(
+			[]map[string]any{
+				{"file_path": ".env", "qualified_name": ".env::ONLY_SECRET_SEED", "distance": 0},
+			},
+			[]map[string]any{
+				{"file_path": "deploy/id_rsa", "qualified_name": "deploy/id_rsa::SecretCaller", "distance": 1, "confidence": 0.95},
+				{"file_path": "c.go", "qualified_name": "c.go::NormalCaller", "distance": 1, "confidence": 0.95},
+			},
+			[]map[string]any{
+				{"path": "deploy/id_rsa", "nearest_distance": 1},
+				{"path": "c.go", "nearest_distance": 1},
+			},
+			nil,
+		)
+		dm := &fakeBlastDevmap{data: blastJSON}
+		mod := &PRReviewModule{Deps: PRReviewDeps{Devmap: func(context.Context, string) DevmapClient { return dm }}}
+		view := mod.devmapImpactRunner(root, head, false)(context.Background(), base)
+
+		if len(view.changedSymbols) != 0 {
+			t.Errorf("changedSymbols = %v, want empty", view.changedSymbols)
+		}
+		if len(view.directCallers) != 1 || view.directCallers[0].QualifiedName != "c.go::NormalCaller" {
+			t.Errorf("directCallers = %+v, want only c.go::NormalCaller", view.directCallers)
+		}
+		if !slices.Equal(view.callerFiles, []string{"c.go"}) {
+			t.Errorf("callerFiles = %v, want [c.go]", view.callerFiles)
+		}
+		if view.report.Complete {
+			t.Errorf("Complete = true, want false")
+		}
+		if view.report.CompletenessEnvelope == nil || !slices.Contains(view.report.CompletenessEnvelope.DegradedReasons, "blast_secret_path_skipped") {
+			t.Errorf("DegradedReasons = %+v, want blast_secret_path_skipped", view.report.CompletenessEnvelope)
+		}
+	})
+
+	t.Run("neighbor query failure early return in addEdges does not leave raw secret directCallers", func(t *testing.T) {
+		blastJSON := makeBlast(
+			[]map[string]any{
+				{"file_path": "a.go", "qualified_name": "a.go::PublicFunc", "distance": 0},
+			},
+			[]map[string]any{
+				{"file_path": "certs/private.pem", "qualified_name": "certs/private.pem::LeakOnFail", "distance": 1, "confidence": 0.95},
+				{"file_path": "c.go", "qualified_name": "c.go::NormalCaller", "distance": 1, "confidence": 0.95},
+			},
+			nil,
+			nil,
+		)
+		// Returning invalid JSON for neighbors forces prNeighborEdges to record a
+		// failure with zero edges, triggering the early return in addEdges.
+		dm := &fakeBlastDevmap{
+			data:   blastJSON,
+			byKind: map[mapclient.QueryKind]string{devmapext.QueryNeighbors: "not-json"},
+		}
+		mod := &PRReviewModule{Deps: PRReviewDeps{Devmap: func(context.Context, string) DevmapClient { return dm }}}
+		view := mod.devmapImpactRunner(root, head, false)(context.Background(), base)
+
+		if len(view.directCallers) != 1 || view.directCallers[0].QualifiedName != "c.go::NormalCaller" {
+			t.Errorf("directCallers = %+v, want only c.go::NormalCaller", view.directCallers)
+		}
+		if view.report.Complete {
+			t.Errorf("Complete = true, want false")
+		}
+		if view.report.CompletenessEnvelope == nil || !slices.Contains(view.report.CompletenessEnvelope.DegradedReasons, "blast_secret_path_skipped") {
+			t.Errorf("DegradedReasons = %+v, want blast_secret_path_skipped", view.report.CompletenessEnvelope)
+		}
+	})
+}
+
+func TestPRReviewIncrementalWideningSkipsSecretCallerFiles(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	git := func(args ...string) string {
+		t.Helper()
+		return gitIn(t, dir, args...)
+	}
+	write := func(name, body string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git("init", "--quiet", "--initial-branch=main")
+	write("a.go", "package p\nfunc A() int { return 1 }\n")
+	write("b.go", "package p\nfunc B() int { return 2 }\n")
+	write(".env", "KEY=1\n")
+	git("add", ".")
+	git("commit", "-qm", "base")
+	base := git("rev-parse", "HEAD")
+
+	write("a.go", "package p\nfunc A() int { return 10 }\n")
+	write(".env", "KEY=2\n")
+	git("add", ".")
+	git("commit", "-qm", "head1")
+	head1 := git("rev-parse", "HEAD")
+
+	write("b.go", "package p\nfunc B() int { return 20 }\n")
+	git("add", ".")
+	git("commit", "-qm", "head2")
+	head2 := git("rev-parse", "HEAD")
+
+	// Stubbed prImpactRunner directly supplying a secret path in callerFiles
+	// verifies the incremental widening loop in pr_review.go guards itself
+	// independently of devmapImpactRunner.
+	stubImpact := func(_ context.Context, _ string) prImpactView {
+		return prImpactView{
+			report:      PRDevMapImpact{Status: PRDevMapImpactUsed, Complete: true},
+			callerFiles: []string{".env", "a.go"},
+		}
+	}
+	scope, err := buildPRDiffScope(context.Background(), dir, base, head2, head1, nil, stubImpact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(scope.Impact.report.WidenedFiles, []string{"a.go"}) {
+		t.Errorf("WidenedFiles = %v, want [a.go]", scope.Impact.report.WidenedFiles)
+	}
+	if slices.Contains(scope.FilesReviewed, ".env") {
+		t.Errorf("FilesReviewed = %v, must not include secret path .env", scope.FilesReviewed)
 	}
 }

@@ -395,12 +395,19 @@ func (m *PRReviewModule) devmapImpactRunner(root, headSHA string, allowRefresh b
 			view.report.CoverageGaps = append(view.report.CoverageGaps, extraGaps...)
 		}
 
+		blastSecretSkipped := 0
 		seen := make(map[string]bool, len(rep.Seeds))
 		for _, s := range rep.Seeds {
-			if s.QualifiedName != "" && !seen[s.QualifiedName] && !isStyleSelectorSymbol(s.QualifiedName) {
-				seen[s.QualifiedName] = true
-				view.changedSymbols = append(view.changedSymbols, s.QualifiedName)
+			if s.QualifiedName == "" || seen[s.QualifiedName] || isStyleSelectorSymbol(s.QualifiedName) {
+				continue
 			}
+			if isSecretBlastPath(s.FilePath, s.QualifiedName) {
+				seen[s.QualifiedName] = true
+				blastSecretSkipped++
+				continue
+			}
+			seen[s.QualifiedName] = true
+			view.changedSymbols = append(view.changedSymbols, s.QualifiedName)
 		}
 		view.report.ChangedSymbols = PRImpactCount{Total: len(view.changedSymbols)}
 		view.changedSymbols = capStrings(view.changedSymbols, maxPRImpactChangedSymbols)
@@ -409,12 +416,31 @@ func (m *PRReviewModule) devmapImpactRunner(root, headSHA string, allowRefresh b
 		for _, s := range rep.Impacted {
 			switch {
 			case s.Distance == 1 && s.QualifiedName != "":
+				if isSecretBlastPath(s.FilePath, s.QualifiedName) {
+					blastSecretSkipped++
+					continue
+				}
 				view.directCallers = append(view.directCallers, s)
 			case s.Distance > 1:
+				if isSecretBlastPath(s.FilePath, s.QualifiedName) {
+					blastSecretSkipped++
+					continue
+				}
 				view.report.DeeperImpacted++
 			}
 		}
 		view.addEdges(ctx, blaster)
+		if len(view.directCallers) > 0 {
+			filteredCallers := view.directCallers[:0]
+			for _, s := range view.directCallers {
+				if isSecretBlastPath(s.FilePath, s.QualifiedName) {
+					blastSecretSkipped++
+					continue
+				}
+				filteredCallers = append(filteredCallers, s)
+			}
+			view.directCallers = filteredCallers
+		}
 		for _, s := range view.directCallers {
 			if s.Confidence < prLowConfidenceThreshold {
 				view.report.LowConfidenceCallers++
@@ -429,11 +455,15 @@ func (m *PRReviewModule) devmapImpactRunner(root, headSHA string, allowRefresh b
 		files := map[string]bool{}
 		for _, f := range rep.Files {
 			if f.NearestDistance == 1 {
+				if isSecretBlastPath(f.Path, "") {
+					blastSecretSkipped++
+					continue
+				}
 				files[f.Path] = true
 			}
 		}
 		for _, s := range view.directCallers {
-			if p := extractPathFromSliceRef(s.FilePath); p != "" {
+			if p := extractPathFromSliceRef(s.FilePath); p != "" && !policy.SecretPathSpelling(p) {
 				files[p] = true
 			}
 		}
@@ -442,13 +472,29 @@ func (m *PRReviewModule) devmapImpactRunner(root, headSHA string, allowRefresh b
 		view.report.DirectCallers.Shown = len(view.directCallers)
 
 		for _, t := range rep.Tests {
-			if t.Path != "" && !slices.Contains(view.tests, t.Path) {
+			if t.Path == "" {
+				continue
+			}
+			if isSecretBlastPath(t.Path, "") {
+				blastSecretSkipped++
+				continue
+			}
+			if !slices.Contains(view.tests, t.Path) {
 				view.tests = append(view.tests, t.Path)
 			}
 		}
 		view.report.AffectedTests = PRImpactCount{Total: len(view.tests)}
 		view.tests = capStrings(view.tests, maxPRImpactTests)
 		view.report.AffectedTests.Shown = len(view.tests)
+		if blastSecretSkipped > 0 {
+			secretEnv := mapclient.DevMapCompletenessEnvelope{
+				SchemaVersion:   mapclient.CompletenessEnvelopeSchemaVersion,
+				Complete:        false,
+				DegradedReasons: []string{"blast_secret_path_skipped"},
+			}
+			secretEnv.Normalize()
+			view.mergeCompletenessEnvelope(&secretEnv)
+		}
 		return view
 	}
 }
@@ -526,6 +572,23 @@ func refreshPRWorktreeIndexWithTimeout(ctx context.Context, r prReviewIndexRefre
 	return err
 }
 
+// isSecretBlastPath reports whether a DevMap blast file path or qualified
+// symbol name refers to a secret-bearing path under policy.SecretPathSpelling.
+func isSecretBlastPath(filePath, qualifiedName string) bool {
+	if filePath != "" && (policy.SecretPathSpelling(filePath) || policy.SecretPathSpelling(extractPathFromSliceRef(filePath))) {
+		return true
+	}
+	if qualifiedName != "" {
+		if p := extractPathFromSliceRef(qualifiedName); p != "" && policy.SecretPathSpelling(p) {
+			return true
+		}
+		if prefix, _, ok := strings.Cut(qualifiedName, "::"); ok && prefix != "" && policy.SecretPathSpelling(prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // prAskedSeeds is the changed symbols worth asking the call graph about, most
 // changed first, how many there were before the cap, and how many seeds were
 // withheld because they live in secret-bearing paths.
@@ -537,7 +600,7 @@ func prAskedSeeds(blast *mapclient.Blast) ([]mapclient.BlastSeed, int, int) {
 		if s.QualifiedName == "" || seen[s.QualifiedName] || isStyleSelectorSymbol(s.QualifiedName) {
 			continue
 		}
-		if policy.SecretPathSpelling(s.FilePath) || policy.SecretPathSpelling(extractPathFromSliceRef(s.QualifiedName)) {
+		if isSecretBlastPath(s.FilePath, s.QualifiedName) {
 			seen[s.QualifiedName] = true
 			secretSkipped++
 			continue
@@ -620,8 +683,7 @@ func (view *prImpactView) addEdges(ctx context.Context, b prReviewBlaster) {
 		return
 	}
 	secret := func(e mapclient.Edge) bool {
-		return policy.SecretPathSpelling(e.SourceFile) || policy.SecretPathSpelling(e.TargetFile) ||
-			policy.SecretPathSpelling(extractPathFromSliceRef(e.SourceSymbol)) || policy.SecretPathSpelling(extractPathFromSliceRef(e.TargetSymbol))
+		return isSecretBlastPath(e.SourceFile, e.SourceSymbol) || isSecretBlastPath(e.TargetFile, e.TargetSymbol)
 	}
 	changed := map[string]bool{}
 	for _, s := range view.blast.Seeds {
