@@ -90,7 +90,11 @@ func buildGateFor(reg *flags.Registry, root string) (*gate.Gate, *repomap.Map, e
 // fresh one would answer a question about a different gate than the one that
 // will actually decide the write.
 func check(ctx context.Context, out io.Writer, g *gate.Gate, args []string) error {
-	usageErr := errors.New("usage: manvi check (PATH | " + clidocs.CheckFlagCmd.Flag() + " " + clidocs.CheckFlagCmd.Value + ") " + clidocs.CheckFlagTask.Syntax(false))
+	return checkForSurface(ctx, out, g, args, surfaceShell)
+}
+
+func checkForSurface(ctx context.Context, out io.Writer, g *gate.Gate, args []string, from surface) error {
+	usageErr := errors.New("usage: " + commandInvocation("check", from) + " (PATH | " + clidocs.CheckFlagCmd.Flag() + " " + clidocs.CheckFlagCmd.Value + ") " + clidocs.CheckFlagTask.Syntax(false))
 	if len(args) == 0 {
 		return usageErr
 	}
@@ -125,7 +129,7 @@ func check(ctx context.Context, out io.Writer, g *gate.Gate, args []string) erro
 	if err != nil {
 		return err
 	}
-	printDecision(out, decision)
+	printDecisionForSurface(out, decision, from)
 	return checkStatus(decision)
 }
 
@@ -176,7 +180,11 @@ type allowOptions struct {
 }
 
 func parseAllowArgs(args []string) (allowOptions, error) {
-	usageErr := errors.New("usage: manvi allow (PATH | " + clidocs.AllowFlagCmd.Flag() + " " + clidocs.AllowFlagCmd.Value + ") " + clidocs.AllowFlagReason.Syntax(false) + " " + clidocs.AllowFlagTask.Syntax(false))
+	return parseAllowArgsForSurface(args, surfaceShell)
+}
+
+func parseAllowArgsForSurface(args []string, from surface) (allowOptions, error) {
+	usageErr := errors.New("usage: " + commandInvocation("allow", from) + " (PATH | " + clidocs.AllowFlagCmd.Flag() + " " + clidocs.AllowFlagCmd.Value + ") " + clidocs.AllowFlagReason.Syntax(false) + " " + clidocs.AllowFlagTask.Syntax(false))
 	if len(args) == 0 {
 		return allowOptions{}, usageErr
 	}
@@ -214,7 +222,11 @@ func parseAllowArgs(args []string) (allowOptions, error) {
 }
 
 func allow(ctx context.Context, out io.Writer, g *gate.Gate, args []string) error {
-	opts, err := parseAllowArgs(args)
+	return allowForSurface(ctx, out, g, args, surfaceShell)
+}
+
+func allowForSurface(ctx context.Context, out io.Writer, g *gate.Gate, args []string, from surface) error {
+	opts, err := parseAllowArgsForSurface(args, from)
 	if err != nil {
 		return err
 	}
@@ -237,7 +249,7 @@ func allow(ctx context.Context, out io.Writer, g *gate.Gate, args []string) erro
 	}
 	if !decision.Blocked() {
 		_, _ = fmt.Fprintln(out, "not blocked — nothing to grant")
-		printDecision(out, decision)
+		printDecisionForSurface(out, decision, from)
 		return nil
 	}
 
@@ -255,6 +267,10 @@ func allow(ctx context.Context, out io.Writer, g *gate.Gate, args []string) erro
 }
 
 func printDecision(out io.Writer, d policy.Decision) {
+	printDecisionForSurface(out, d, surfaceShell)
+}
+
+func printDecisionForSurface(out io.Writer, d policy.Decision, from surface) {
 	_, _ = fmt.Fprintf(out, "%-8s %s\n", strings.ToUpper(string(d.Action)), d.Target)
 	if d.Rule != policy.RuleNone {
 		_, _ = fmt.Fprintf(out, "  rule     %s (%s)\n", d.Rule, d.Severity)
@@ -278,7 +294,7 @@ func printDecision(out io.Writer, d policy.Decision) {
 		// operator who ran what they were shown got a grant for a *file* named
 		// "grep" — human authority, eight-hour ceiling, and the command still
 		// blocked. The advice has to name the command as a command.
-		_, _ = fmt.Fprintf(out, "\n  overridable: manvi allow %s --reason \"...\"\n", allowSubjectArg(d))
+		_, _ = fmt.Fprintf(out, "\n  overridable: %s %s --reason \"...\"\n", commandInvocation("allow", from), allowSubjectArg(d))
 	}
 	if d.Blocked() && d.Severity == policy.Hard {
 		_, _ = fmt.Fprintln(out, "\n  hard rule: no grant clears this, by any authority")

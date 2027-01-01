@@ -40,7 +40,15 @@ type leaseOptions struct {
 	ttl    time.Duration
 }
 
+func leaseAcquireUsageFor(from surface) string {
+	return "usage: " + commandInvocation("lease", from) + " acquire TASK OWNER [--ttl 15m]"
+}
+
 func parseLeaseArgs(args []string) (leaseOptions, error) {
+	return parseLeaseArgsForSurface(args, surfaceShell)
+}
+
+func parseLeaseArgsForSurface(args []string, from surface) (leaseOptions, error) {
 	if len(args) == 0 {
 		return leaseOptions{}, errors.New("lease needs a subcommand: list, acquire, release")
 	}
@@ -53,26 +61,27 @@ func parseLeaseArgs(args []string) (leaseOptions, error) {
 		sub = rest[0]
 		rest = rest[1:]
 	} else if strings.HasPrefix(sub, "-") && sub != "-" {
-		return leaseOptions{}, unknownOptionError("lease", sub)
+		return leaseOptions{}, unknownOptionErrorForSurface("lease", sub, from)
 	}
 
 	switch sub {
 	case "list":
-		if err := requireNoArgs("lease", rest); err != nil {
+		if err := requireNoArgsForSurface("lease", rest, from); err != nil {
 			return leaseOptions{}, err
 		}
 		return leaseOptions{sub: "list"}, nil
 
 	case "acquire":
+		acquireUsage := leaseAcquireUsageFor(from)
 		values, positional, err := parseInterleavedFlags(rest, leaseAcquireFlags)
 		if err != nil {
-			return leaseOptions{}, fmt.Errorf("%w (see: manvi lease --help)\n%s", err, leaseAcquireUsage)
+			return leaseOptions{}, fmt.Errorf("%w %s\n%s", err, helpPointer("lease", from), acquireUsage)
 		}
 		if len(positional) < 2 {
-			return leaseOptions{}, errors.New(leaseAcquireUsage)
+			return leaseOptions{}, errors.New(acquireUsage)
 		}
 		if len(positional) > 2 {
-			return leaseOptions{}, fmt.Errorf("%w\n%s", unexpectedArgError("lease", positional[2]), leaseAcquireUsage)
+			return leaseOptions{}, fmt.Errorf("%w\n%s", unexpectedArgErrorForSurface("lease", positional[2], from), acquireUsage)
 		}
 		ttl := 15 * time.Minute
 		if rawTTL, ok := values["ttl"]; ok {
@@ -90,15 +99,15 @@ func parseLeaseArgs(args []string) (leaseOptions, error) {
 		}, nil
 
 	case "release":
-		parsed, err := parseStrictArgs("lease", rest, nil, nil)
+		parsed, err := parseStrictArgsForSurface("lease", rest, nil, nil, from)
 		if err != nil {
 			return leaseOptions{}, err
 		}
 		if len(parsed.positional) < 2 {
-			return leaseOptions{}, errors.New("usage: manvi lease release TASK TOKEN")
+			return leaseOptions{}, fmt.Errorf("usage: %s release TASK TOKEN", commandInvocation("lease", from))
 		}
 		if len(parsed.positional) > 2 {
-			return leaseOptions{}, unexpectedArgError("lease", parsed.positional[2])
+			return leaseOptions{}, unexpectedArgErrorForSurface("lease", parsed.positional[2], from)
 		}
 		return leaseOptions{
 			sub:    "release",
@@ -110,7 +119,11 @@ func parseLeaseArgs(args []string) (leaseOptions, error) {
 }
 
 func lease(ctx context.Context, out io.Writer, args []string) error {
-	opts, err := parseLeaseArgs(args)
+	return leaseForSurface(ctx, out, args, surfaceShell)
+}
+
+func leaseForSurface(ctx context.Context, out io.Writer, args []string, from surface) error {
+	opts, err := parseLeaseArgsForSurface(args, from)
 	if err != nil {
 		return err
 	}

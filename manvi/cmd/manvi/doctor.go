@@ -31,7 +31,11 @@ import (
 // not established. A check that could not run is printed as such rather than
 // omitted, because an omitted check reads as a passing one.
 func doctor(ctx context.Context, out io.Writer, reg *flags.Registry) error {
-	return doctorWithState(ctx, out, reg, nil)
+	return doctorWithStateForSurface(ctx, out, reg, nil, surfaceShell)
+}
+
+func doctorForSurface(ctx context.Context, out io.Writer, reg *flags.Registry, from surface) error {
+	return doctorWithStateForSurface(ctx, out, reg, nil, from)
 }
 
 // doctorWithState is doctor for a run whose state directory was refused (see
@@ -42,7 +46,11 @@ func doctor(ctx context.Context, out io.Writer, reg *flags.Registry) error {
 // directory is skipped and said to be skipped. Like every other UNAVAILABLE row
 // it does not change doctor's exit status: the report is the answer.
 func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, stateRefusal error) error {
-	_, _ = fmt.Fprintln(out, "manvi doctor")
+	return doctorWithStateForSurface(ctx, out, reg, stateRefusal, surfaceShell)
+}
+
+func doctorWithStateForSurface(ctx context.Context, out io.Writer, reg *flags.Registry, stateRefusal error, from surface) error {
+	_, _ = fmt.Fprintln(out, commandInvocation("doctor", from))
 	_, _ = fmt.Fprintln(out)
 
 	// First, because every other line below describes the configuration of a
@@ -123,7 +131,7 @@ func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, st
 	case provider == local.Name:
 		_, _ = fmt.Fprintln(out, "  model           auto (discovered from local server, or set llm.local.model / MANVI_MODEL)")
 	default:
-		_, _ = fmt.Fprintln(out, "  model           unset (run 'manvi use' or set MANVI_MODEL)")
+		_, _ = fmt.Fprintf(out, "  model           unset (run '%s' or set MANVI_MODEL)\n", commandInvocation("use", from))
 	}
 
 	if err := reportDoctorReasoning(out, reg, provider, modelLabel); err != nil {
@@ -289,7 +297,7 @@ func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, st
 		})
 
 		mc, mapErr := resolveMapClient(ctx, projectRoot())
-		reportDevMapResolved(out, probeCtx, mc, mapErr)
+		reportDevMapResolvedForSurface(out, probeCtx, mc, mapErr, from)
 
 		if store, err := newArtifactStore(); err != nil {
 			_, _ = fmt.Fprintf(out, "  artifact fs     NOT PROBED: the artifact store was refused: %s\n", hygiene.EscapeLine(err.Error()))
@@ -352,7 +360,7 @@ func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, st
 	// list answers a question this provider does not have: a loopback server
 	// needs no key, so "no credential" said nothing about whether a local model
 	// was available to run against.
-	_, _ = fmt.Fprintf(out, "  %-15s %s\n", "local models", describeLocalReadiness(ctx, reg))
+	_, _ = fmt.Fprintf(out, "  %-15s %s\n", "local models", describeLocalReadinessForSurface(ctx, reg, from))
 
 	// A green run assembled under relaxed settings is not a green run.
 	if weak := reg.Weakened(); len(weak) > 0 {
@@ -645,6 +653,10 @@ func reportDevMap(out io.Writer, ctx context.Context, mc *devmap.Client) {
 }
 
 func reportDevMapResolved(out io.Writer, ctx context.Context, mc *devmap.Client, resolveErr error) {
+	reportDevMapResolvedForSurface(out, ctx, mc, resolveErr, surfaceShell)
+}
+
+func reportDevMapResolvedForSurface(out io.Writer, ctx context.Context, mc *devmap.Client, resolveErr error, from surface) {
 	var binary string
 	if mc != nil {
 		binary = mc.Binary
@@ -700,7 +712,7 @@ func reportDevMapResolved(out io.Writer, ctx context.Context, mc *devmap.Client,
 			case status.NodeCount <= 0:
 				return probeVerdict{
 					Status:  probeDegraded,
-					Summary: "index holds no symbols — run `manvi map build`",
+					Summary: fmt.Sprintf("index holds no symbols — run `%s build`", commandInvocation("map", from)),
 					Details: graphLines,
 				}
 			default:

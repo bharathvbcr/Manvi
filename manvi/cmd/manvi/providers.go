@@ -769,7 +769,11 @@ func (r readiness) String() string { return r.State + " — " + r.Detail }
 
 // describeLocalReadiness is localReadiness as one line.
 func describeLocalReadiness(ctx context.Context, reg *flags.Registry) string {
-	return localReadiness(ctx, reg).String()
+	return describeLocalReadinessForSurface(ctx, reg, surfaceShell)
+}
+
+func describeLocalReadinessForSurface(ctx context.Context, reg *flags.Registry, from surface) string {
+	return localReadinessForSurface(ctx, reg, from).String()
 }
 
 // localReadiness reports whether a local model server can be reached, which is
@@ -779,6 +783,10 @@ func describeLocalReadiness(ctx context.Context, reg *flags.Registry) string {
 // configuration report, and a scan that could not finish must degrade to
 // saying so rather than turn the whole listing into an error.
 func localReadiness(ctx context.Context, reg *flags.Registry) readiness {
+	return localReadinessForSurface(ctx, reg, surfaceShell)
+}
+
+func localReadinessForSurface(ctx context.Context, reg *flags.Registry, from surface) readiness {
 	// Settings first, before any server is contacted.
 	//
 	// doctor is the one command whose whole job is "is my configuration
@@ -815,23 +823,29 @@ func localReadiness(ctx context.Context, reg *flags.Registry) readiness {
 	if pinned {
 		opts.Endpoints = []local.Endpoint{{BaseURL: declared, Named: true}}
 	}
-	return localReadinessOf(local.Scan(probeCtx, opts), declared, origin, pinned)
+	return localReadinessOfForSurface(local.Scan(probeCtx, opts), declared, origin, pinned, from)
 }
 
 // localReadinessOf judges what a scan found, apart from the scan so the
 // judgement can be tested on servers that are not running.
 func localReadinessOf(servers []local.Server, declared string, origin flags.Origin, pinned bool) readiness {
+	return localReadinessOfForSurface(servers, declared, origin, pinned, surfaceShell)
+}
+
+func localReadinessOfForSurface(servers []local.Server, declared string, origin flags.Origin, pinned bool, from surface) readiness {
+	localCmd := commandInvocation("local", from)
+	useCmd := commandInvocation("use", from)
 	switch {
 	case len(servers) == 0 && pinned:
 		return readiness{stateUnavailable, fmt.Sprintf("nothing answered %s (%s)", declared, origin)}
 	case len(servers) == 0:
-		return readiness{stateUnavailable, "no local server answered; run 'manvi local'"}
+		return readiness{stateUnavailable, fmt.Sprintf("no local server answered; run '%s'", localCmd)}
 	case len(servers) == 1 && servers[0].AuthRequired && pinned:
 		return readiness{stateUnavailable, fmt.Sprintf("%s answered but refused the request (401/403); check the key the local provider reads (%s)",
 			declared, local.DedicatedCredentialEnvVar)}
 	case len(servers) == 1 && servers[0].AuthRequired:
-		return readiness{stateUnavailable, fmt.Sprintf("%s requires a credential; run 'manvi use local --base-url %s' to confirm it",
-			servers[0].BaseURL, servers[0].BaseURL)}
+		return readiness{stateUnavailable, fmt.Sprintf("%s requires a credential; run '%s local --base-url %s' to confirm it",
+			servers[0].BaseURL, useCmd, servers[0].BaseURL)}
 	case len(servers) == 1 && len(servers[0].Models) == 0:
 		// Answered, which is not the same as nothing answering: the fix is a
 		// pulled or loaded model, not a started server.
@@ -848,9 +862,9 @@ func localReadinessOf(servers []local.Server, declared string, origin flags.Orig
 	if serving == 0 {
 		// Every one answered with nothing loaded (or wants a key first): no
 		// turn can run on any of them, which is not ready.
-		return readiness{stateUnavailable, fmt.Sprintf("%d servers answered but none listed models (no models loaded, or a credential is needed); run 'manvi local'", len(servers))}
+		return readiness{stateUnavailable, fmt.Sprintf("%d servers answered but none listed models (no models loaded, or a credential is needed); run '%s'", len(servers), localCmd)}
 	}
-	return readiness{stateReady, fmt.Sprintf("%d servers found, %d serving models; run 'manvi local'", len(servers), serving)}
+	return readiness{stateReady, fmt.Sprintf("%d servers found, %d serving models; run '%s'", len(servers), serving, localCmd)}
 }
 
 // labsReadiness reports whether the VM-local metered Bedrock proxy Unix socket
