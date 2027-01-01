@@ -1,3 +1,7 @@
+#[cfg(any(target_os = "macos", test))]
+mod ax_watcher;
+#[cfg(target_os = "macos")]
+pub use ax_watcher::run_ax_watcher;
 #[cfg(target_os = "macos")]
 mod input_guard;
 #[cfg(target_os = "macos")]
