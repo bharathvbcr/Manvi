@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -154,6 +155,10 @@ func startConnectionWithExtraEnvAndHooks(parent context.Context, program string,
 	return startConnectionOverridesWithHooks(parent, program, args, cwd, mergeExtraEnv(childenv.Inherit(), extraEnv), envOverrides{}, gitHooksPath, validate)
 }
 
+func startConnectionWithExtraEnvHooksAndContainment(parent context.Context, program string, args []string, cwd string, extraEnv []string, gitHooksPath string, bindParentDeath bool, validate func([]byte) error) (*connection, error) {
+	return startConnectionEnvWithContainment(parent, program, args, cwd, mergeExtraEnv(childenv.Inherit(), extraEnv), gitHooksPath, bindParentDeath, validate)
+}
+
 func mergeExtraEnv(base []string, extra []string) []string {
 	if len(extra) == 0 {
 		return base
@@ -189,6 +194,10 @@ func startConnectionEnv(parent context.Context, program string, args []string, c
 }
 
 func startConnectionEnvWithHooks(parent context.Context, program string, args []string, cwd string, baseEnv []string, gitHooksPath string, validate func([]byte) error) (*connection, error) {
+	return startConnectionEnvWithContainment(parent, program, args, cwd, baseEnv, gitHooksPath, false, validate)
+}
+
+func startConnectionEnvWithContainment(parent context.Context, program string, args []string, cwd string, baseEnv []string, gitHooksPath string, bindParentDeath bool, validate func([]byte) error) (*connection, error) {
 	if err := parent.Err(); err != nil {
 		return nil, beforeStart(err)
 	}
@@ -198,6 +207,9 @@ func startConnectionEnvWithHooks(parent context.Context, program string, args []
 	cmd.Dir = cwd
 	cmd.WaitDelay = 2 * time.Second
 	proc.ConfigureGroup(cmd)
+	if bindParentDeath {
+		configureParentDeath(cmd)
+	}
 	env := agentEnv(baseEnv, cwd)
 	if hooksPath := strings.TrimSpace(gitHooksPath); hooksPath != "" {
 		env = appendGitConfigEnv(env, "core.hooksPath", hooksPath)
@@ -213,6 +225,38 @@ func startConnectionEnvWithHooks(parent context.Context, program string, args []
 	// finish its output copy before closing our owned stream on process exit.
 	stdout, output := io.Pipe()
 	cmd.Stdout = output
+	done := make(chan struct{})
+	c := &connection{ctx: ctx, cancel: cancel, fail: fail, cmd: cmd, stdin: stdin, stdout: stdout, frames: make(chan wireRead, 64), done: done, validate: validate}
+	if bindParentDeath && parentDeathSupported {
+		// On Linux, PR_SET_PDEATHSIG delivers SIGKILL when the OS thread that
+		// forked the child exits. Keep Start and Wait on a single locked OS
+		// thread so Go scheduler thread retirement never triggers Pdeathsig
+		// while the supervisor shim is still alive.
+		started := make(chan error, 1)
+		go func() {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			if startErr := cmd.Start(); startErr != nil {
+				started <- startErr
+				return
+			}
+			c.pid = cmd.Process.Pid
+			started <- nil
+			c.waitErr = cmd.Wait()
+			c.sweepGroup()
+			_ = output.Close()
+			close(c.done)
+		}()
+		if err = <-started; err != nil {
+			cancel()
+			_ = stdin.Close()
+			_ = stdout.Close()
+			_ = output.Close()
+			return nil, beforeStart(fmt.Errorf("start managed provider: %w", err))
+		}
+		go c.read()
+		return c, nil
+	}
 	if err = cmd.Start(); err != nil {
 		cancel()
 		_ = stdin.Close()
@@ -220,7 +264,7 @@ func startConnectionEnvWithHooks(parent context.Context, program string, args []
 		_ = output.Close()
 		return nil, beforeStart(fmt.Errorf("start managed provider: %w", err))
 	}
-	c := &connection{ctx: ctx, cancel: cancel, fail: fail, cmd: cmd, stdin: stdin, stdout: stdout, pid: cmd.Process.Pid, frames: make(chan wireRead, 64), done: make(chan struct{}), validate: validate}
+	c.pid = cmd.Process.Pid
 	go c.read()
 	go func() {
 		c.waitErr = cmd.Wait()

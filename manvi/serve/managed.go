@@ -145,6 +145,14 @@ type ManagedRunner struct {
 	// background when MANVI_FORGE_OFFLOAD is enabled; stopped in Close;
 	// guarded by mu.
 	forgeRefresher *ForgeStatusRefresher
+	// stateDir, shimDir, shimProgram, shimEnabled, and shimLauncher configure
+	// per-run supervisor shims and on-disk run-state manifests for crash/upgrade
+	// adoption; guarded by mu.
+	stateDir     string
+	shimDir      string
+	shimProgram  string
+	shimEnabled  bool
+	shimLauncher shimLauncherFunc
 }
 
 // StartForgeStatusRefresher starts (or replaces) the runner's opt-in
@@ -549,6 +557,17 @@ type managedJob struct {
 	streamSeq    int64
 	streamEvents []ManagedStreamEvent
 	streamNotify chan struct{}
+	// Per-run supervisor shim and process-identity metadata; guarded by mu
+	// (except detached which is atomic so drive/abandon observe it lock-free).
+	processID    int
+	processStart string
+	shimSocket   string
+	shimPID      int
+	shimStart    string
+	threadID     string
+	turnID       string
+	lastSeq      uint64
+	detached     atomic.Bool
 }
 
 const (
@@ -1717,6 +1736,7 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 			resume = thread
 		}
 	}
+	var shimReady ShimReady
 	if err == nil {
 		var extraEnv []string
 		if job.childEnvelope != "" {
@@ -1728,7 +1748,7 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 		if len(isolationEnv) > 0 {
 			extraEnv = append(extraEnv, isolationEnv...)
 		}
-		provider, err = r.factory(ctx, codingagent.Options{
+		opts := codingagent.Options{
 			Provider:          run.Provider,
 			Cwd:               run.Cwd,
 			Mode:              run.Mode,
@@ -1740,7 +1760,15 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 			ExtraEnv:          extraEnv,
 			GitHooksPath:      job.gitHooksPath,
 			OnChildPGID:       func(pgid int, active bool) { r.jobChildPGID(job, pgid, active) },
-		})
+		}
+		r.mu.Lock()
+		useShim := r.shimEnabled
+		r.mu.Unlock()
+		if useShim {
+			provider, shimReady, err = r.launchShimSession(ctx, job, opts)
+		} else {
+			provider, err = r.factory(ctx, opts)
+		}
 	}
 	// The slot was taken so a second poll cannot start a second process. A
 	// factory that never started one gives the slot back; the host can retry.
@@ -1788,13 +1816,21 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 	job.followThread = resume
 	job.supervisor = sup
 	job.err = err
-	if err == nil {
+	if err == nil && provider != nil {
 		job.phase = "awaiting_activation"
+		job.processID = provider.PID()
+		if shimReady.OK {
+			job.shimSocket = shimReady.SocketPath
+			job.shimPID = shimReady.ShimPID
+			job.shimStart = shimReady.ShimStart
+			job.processStart = shimReady.ProviderStart
+		}
 	} else {
 		job.phase = "failed"
 	}
 	job.mu.Unlock()
 	if err == nil && provider != nil {
+		r.saveJobManifest(job, false, "")
 		r.memguardRegister(job.id, provider.PID())
 	}
 	if err != nil {
@@ -1834,6 +1870,15 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 			return
 		case <-ctx.Done():
 		case <-timer.C:
+		}
+		if job.detached.Load() {
+			job.mu.Lock()
+			wasActivated := job.activated
+			job.mu.Unlock()
+			if !wasActivated {
+				close(job.done)
+			}
+			return
 		}
 		job.mu.Lock()
 		activated := job.activated
@@ -1932,8 +1977,31 @@ func (r *ManagedRunner) Activate(ctx context.Context, raw json.RawMessage) (json
 	job.mu.Lock()
 	job.activation = append(json.RawMessage(nil), result...)
 	job.phase = "running"
+	job.processID = in.PID
+	if job.processStart == "" {
+		job.processStart = in.Birth
+	}
+	checkoutRoot := job.checkout
+	harnessFile := job.harnessFile
+	var harnessNonce string
+	if job.materialised != nil {
+		harnessNonce = job.materialised.pending.Nonce
+	}
+	procStart := job.processStart
 	turnText := job.turnText
 	job.mu.Unlock()
+	if checkoutRoot != "" && in.PID > 0 {
+		_ = writeCheckoutHold(checkoutRoot, persistedCheckoutHold{
+			RunID:        job.id,
+			OwnerID:      job.owner,
+			ProcessID:    in.PID,
+			ProcessStart: procStart,
+			HarnessFile:  harnessFile,
+			HarnessNonce: harnessNonce,
+			Since:        time.Now().Unix(),
+		})
+	}
+	r.saveJobManifest(job, false, "")
 	launched = true
 	// A follow-up's session already has the task. Sending the brief again would
 	// repeat the first turn. The queued message is the one turn this process gets.
@@ -2107,7 +2175,19 @@ func (r *ManagedRunner) protocolReceipt(ctx context.Context, job *managedJob, st
 			return nil, err
 		}
 	}
-	return r.client.Workbench(ctx, "runs.protocol", input)
+	var checkpointSeq uint64
+	if d, ok := unwrapDetachable(job.provider); ok {
+		checkpointSeq = d.LastSeq()
+	}
+	res, err := r.client.Workbench(ctx, "runs.protocol", input)
+	if err == nil && checkpointSeq > 0 {
+		job.mu.Lock()
+		if checkpointSeq > job.lastSeq {
+			job.lastSeq = checkpointSeq
+		}
+		job.mu.Unlock()
+	}
+	return res, err
 }
 
 // maxProtocolRequest is the store's cap on one workbench request.
@@ -2162,6 +2242,9 @@ func (r *ManagedRunner) drive(job *managedJob, brief string) {
 	// one that was claimed in the same instant is answered rather than left,
 	// and a compact post-run receipt is archived in r.history.
 	defer func() {
+		if job.detached.Load() {
+			return
+		}
 		job.endContinuation()
 		r.recordHistory(job)
 	}()
@@ -2206,8 +2289,10 @@ func (r *ManagedRunner) drive(job *managedJob, brief string) {
 			configured = err == nil
 			if configured && len(readyReceipt) > 0 {
 				job.mu.Lock()
+				job.threadID = thread
 				job.readyActivation = append(json.RawMessage(nil), readyReceipt...)
 				job.mu.Unlock()
+				r.saveJobManifest(job, false, "")
 			}
 		}
 	}
@@ -2221,6 +2306,9 @@ func (r *ManagedRunner) drive(job *managedJob, brief string) {
 	for err == nil {
 		e, readErr := r.await(ctx, job)
 		if readErr != nil {
+			if job.detached.Load() {
+				return
+			}
 			if ctx.Err() != nil {
 				err = ctx.Err()
 				break
@@ -2264,9 +2352,13 @@ func (r *ManagedRunner) drive(job *managedJob, brief string) {
 		if e.TurnID != "" && turn == nil {
 			v := e.TurnID
 			turn = &v
+			job.mu.Lock()
+			job.turnID = v
+			job.mu.Unlock()
 			err = r.protocol(ctx, job, "running", thread, turn)
 			checkpointed = true
 			lastCheckpoint = time.Now()
+			r.saveJobManifest(job, false, "")
 			if err != nil {
 				break
 			}
@@ -2411,7 +2503,11 @@ func (r *ManagedRunner) drive(job *managedJob, brief string) {
 				break
 			}
 			lastCheckpoint = time.Now()
+			r.saveJobManifest(job, false, "")
 		}
+	}
+	if job.detached.Load() {
+		return
 	}
 	exit, closeErr := job.provider.Close()
 	err = errors.Join(err, closeErr)
@@ -3302,17 +3398,25 @@ func (r *ManagedRunner) finish(job *managedJob, outcome string, code *int, cause
 	// writing.
 	m := job.takeMaterialised()
 	if unconfirmed != nil && r.holdCheckout(job, unconfirmed, m) {
+		r.saveJobManifest(job, true, "")
 		// A harness run says what it left behind. A plain run left nothing, and its
 		// reason stays what failed; the hold is told by the refusals (holdMessage).
 		if m != nil {
 			cause = errors.Join(cause, errors.New("the agent process is not confirmed to have exited, so its harness block was left in the checkout and the checkout is held"))
 		}
-	} else if restoreErr := m.Restore(); restoreErr != nil {
-		cause = errors.Join(cause, restoreErr)
+	} else {
 		job.mu.Lock()
-		info, root := job.checkoutInfo, job.checkout
+		checkoutRoot := job.checkout
 		job.mu.Unlock()
-		r.settleBlocked(info, root, job.id, fmt.Errorf("run %s: %w", job.id, restoreErr))
+		_ = removeCheckoutHold(checkoutRoot)
+		r.deleteManifest(job.id)
+		if restoreErr := m.Restore(); restoreErr != nil {
+			cause = errors.Join(cause, restoreErr)
+			job.mu.Lock()
+			info, root := job.checkoutInfo, job.checkout
+			job.mu.Unlock()
+			r.settleBlocked(info, root, job.id, fmt.Errorf("run %s: %w", job.id, restoreErr))
+		}
 	}
 	_, storeErr := r.recordRun(job, outcome, code, cause, providerState)
 	job.mu.Lock()

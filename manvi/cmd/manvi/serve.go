@@ -545,6 +545,11 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 		if creditAuthProvider != nil {
 			managed.SetCreditAuthorizerProvider(creditAuthProvider)
 		}
+		if listenPath != "" {
+			if shimErr := enableSocketShimsAndAdopt(ctx, notes, listenPath, selfProgram, managed); shimErr != nil {
+				_, _ = fmt.Fprintf(notes, "manvi serve: supervisor shims unavailable: %v\n", shimErr)
+			}
+		}
 		scan, err = serve.NewScanRunner(serve.ScanDeps{
 			// Every client is built for the root the scan validated, never for
 			// this process's working directory.
@@ -672,7 +677,11 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 			runnersClosed = true
 			resourceSteward.Stop()
 			if managed != nil {
-				closeErr = errors.Join(closeErr, managed.Close())
+				if listenPath != "" {
+					closeErr = errors.Join(closeErr, managed.Detach())
+				} else {
+					closeErr = errors.Join(closeErr, managed.Close())
+				}
 			}
 			if runner != nil {
 				closeErr = errors.Join(closeErr, runner.Close())
