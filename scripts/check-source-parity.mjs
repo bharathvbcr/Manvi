@@ -9,9 +9,13 @@
  *    commit (via `goModPinProblems`).
  * 3. The pinned `../DevCouncil` checkout's `protocols/schema-versions/v1.json`
  *    matches its owning Rust constants (including `csr_graph_version` and
- *    `resolution_reuse_epoch`).
- * 4. When a sibling Waylode/GitPulse checkout is present, its copy of
- *    `contracts/serve.ops.schema.json` matches Manvi's byte for byte.
+ *    `resolution_reuse_epoch`) and matches Manvi's `schema-versions/v1.json`
+ *    mirrors byte for byte.
+ * 4. `contracts/devmap.mcp.schema.json` matches
+ *    `../DevCouncil/backend/contracts/devmap.mcp.schema.json` byte for byte.
+ * 5. When a sibling WayLode checkout is present (or `--require-waylode` is set),
+ *    its `packages/shared-contracts/serve.ops.schema.json` exists and matches
+ *    Manvi's `contracts/serve.ops.schema.json` byte for byte.
  */
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -21,8 +25,30 @@ import { goModPinProblems } from "./check-release.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
+const MANVI_SCHEMA_VERSION_MIRRORS = [
+  "protocols/schema-versions/v1.json",
+  "manvi/serve/schema_versions_v1.json",
+  "packages/shared-contracts/schema-versions/v1.json",
+];
+
+const WAYLODE_SERVE_CONTRACT_REL = "packages/shared-contracts/serve.ops.schema.json";
+
+function sha256Bytes(bytes) {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
 function sha256File(filePath) {
-  return createHash("sha256").update(readFileSync(filePath)).digest("hex");
+  return sha256Bytes(readFileSync(filePath));
+}
+
+function resolveWaylodeRoot(root, env) {
+  if (env.WAYLODE_ROOT) return env.WAYLODE_ROOT;
+  if (env.GITPULSE_ROOT) return env.GITPULSE_ROOT;
+  const waylodeSibling = path.resolve(root, "..", "WayLode");
+  if (existsSync(waylodeSibling)) return waylodeSibling;
+  const gitpulseSibling = path.resolve(root, "..", "GitPulse");
+  if (existsSync(gitpulseSibling)) return gitpulseSibling;
+  return waylodeSibling;
 }
 
 function readRustIntOrStrConst(text, name) {
@@ -69,13 +95,14 @@ function checkServeContractDigest(root) {
   return { errors, digest };
 }
 
-function checkDevCouncilManifest(devcouncilRoot) {
+function checkDevCouncilManifest(devcouncilRoot, root = null) {
   const errors = [];
   const manifestPath = path.join(devcouncilRoot, "protocols", "schema-versions", "v1.json");
   if (!existsSync(manifestPath)) {
     return [`missing ${manifestPath}`];
   }
-  const v1 = JSON.parse(readFileSync(manifestPath, "utf8"));
+  const canonicalBytes = readFileSync(manifestPath);
+  const v1 = JSON.parse(canonicalBytes.toString("utf8"));
   const checks = [
     ["devmap_store.current_schema_version", v1?.devmap_store?.current_schema_version, "rust/devmap-store/src/schema.rs", "CURRENT_SCHEMA_VERSION"],
     ["devmap_store.min_reader_schema_version", v1?.devmap_store?.min_reader_schema_version, "rust/devmap-store/src/schema.rs", "MIN_READER_SCHEMA_VERSION"],
@@ -105,10 +132,30 @@ function checkDevCouncilManifest(devcouncilRoot) {
       errors.push(`${label}: v1.json has ${expected}, ${relFile} ${constant} has ${actual}`);
     }
   }
+
+  if (root) {
+    const canonicalDigest = sha256Bytes(canonicalBytes);
+    for (const relPath of MANVI_SCHEMA_VERSION_MIRRORS) {
+      const mirrorPath = path.join(root, relPath);
+      if (!existsSync(mirrorPath)) {
+        errors.push(`missing Manvi mirror ${relPath} (expected byte-for-byte match with DevCouncil protocols/schema-versions/v1.json)`);
+        continue;
+      }
+      const mirrorBytes = readFileSync(mirrorPath);
+      if (!mirrorBytes.equals(canonicalBytes)) {
+        const mirrorDigest = sha256Bytes(mirrorBytes);
+        errors.push(
+          `Manvi ${relPath} (${mirrorDigest.slice(0, 12)}) differs from DevCouncil protocols/schema-versions/v1.json (${canonicalDigest.slice(0, 12)})`,
+        );
+      }
+    }
+  }
+
   return errors;
 }
 
-export function runSourceParity(root = REPO_ROOT, env = process.env) {
+export function runSourceParity(root = REPO_ROOT, env = process.env, opts = {}) {
+  const { requireWaylode = false } = opts;
   const errors = [];
   errors.push(...goModPinProblems(root));
 
@@ -119,23 +166,51 @@ export function runSourceParity(root = REPO_ROOT, env = process.env) {
   if (!existsSync(devcouncilRoot)) {
     errors.push(`DevCouncil checkout not found at ${devcouncilRoot}; run scripts/fetch-modules.sh`);
   } else {
-    errors.push(...checkDevCouncilManifest(devcouncilRoot));
+    errors.push(...checkDevCouncilManifest(devcouncilRoot, root));
+
+    const manviDevmapMcpPath = path.join(root, "contracts", "devmap.mcp.schema.json");
+    const devcouncilDevmapMcpPath = path.join(devcouncilRoot, "backend", "contracts", "devmap.mcp.schema.json");
+    if (!existsSync(manviDevmapMcpPath)) {
+      errors.push(`missing ${manviDevmapMcpPath}`);
+    } else if (!existsSync(devcouncilDevmapMcpPath)) {
+      errors.push(`missing ${devcouncilDevmapMcpPath}`);
+    } else {
+      const manviMcpBytes = readFileSync(manviDevmapMcpPath);
+      const devcouncilMcpBytes = readFileSync(devcouncilDevmapMcpPath);
+      if (!manviMcpBytes.equals(devcouncilMcpBytes)) {
+        const manviMcpDigest = sha256Bytes(manviMcpBytes);
+        const devcouncilMcpDigest = sha256Bytes(devcouncilMcpBytes);
+        errors.push(
+          `Manvi contracts/devmap.mcp.schema.json (${manviMcpDigest.slice(0, 12)}) differs from DevCouncil backend/contracts/devmap.mcp.schema.json (${devcouncilMcpDigest.slice(0, 12)})`,
+        );
+      }
+    }
   }
 
-  const waylodeRoot = env.WAYLODE_ROOT ?? env.GITPULSE_ROOT ?? path.resolve(root, "..", "GitPulse");
+  const waylodeRoot = resolveWaylodeRoot(root, env);
+  const waylodeContractPath = path.join(waylodeRoot, WAYLODE_SERVE_CONTRACT_REL);
   let waylodeChecked = false;
-  if (existsSync(path.join(waylodeRoot, "contracts", "serve.ops.schema.json"))) {
-    waylodeChecked = true;
-    const waylodeDigest = sha256File(path.join(waylodeRoot, "contracts", "serve.ops.schema.json"));
-    if (digest && waylodeDigest !== digest) {
-      errors.push(`Waylode contracts/serve.ops.schema.json (${waylodeDigest.slice(0, 12)}) differs from Manvi (${digest.slice(0, 12)})`);
+  if (existsSync(waylodeRoot)) {
+    if (!existsSync(waylodeContractPath)) {
+      errors.push(`WayLode checkout at ${waylodeRoot} is missing ${WAYLODE_SERVE_CONTRACT_REL}`);
+    } else {
+      waylodeChecked = true;
+      const waylodeDigest = sha256File(waylodeContractPath);
+      if (digest && waylodeDigest !== digest) {
+        errors.push(
+          `WayLode ${WAYLODE_SERVE_CONTRACT_REL} (${waylodeDigest.slice(0, 12)}) differs from Manvi contracts/serve.ops.schema.json (${digest.slice(0, 12)})`,
+        );
+      }
     }
+  } else if (requireWaylode) {
+    errors.push(`WayLode checkout not found at ${waylodeRoot} (--require-waylode is set)`);
   }
 
   return {
     ok: errors.length === 0,
     contract_digest: digest,
     devcouncil: devcouncilRoot,
+    waylode: waylodeRoot,
     waylode_checked: waylodeChecked,
     errors,
   };
@@ -143,7 +218,8 @@ export function runSourceParity(root = REPO_ROOT, env = process.env) {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const json = process.argv.includes("--json");
-  const result = runSourceParity();
+  const requireWaylode = process.argv.includes("--require-waylode");
+  const result = runSourceParity(REPO_ROOT, process.env, { requireWaylode });
   if (json) {
     console.log(JSON.stringify(result));
   } else if (result.ok) {

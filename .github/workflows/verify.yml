@@ -931,8 +931,9 @@ jobs:
           go test -v -count=1 ./devcouncil -run '^(TestRigorWireParityDisallowUnknownFields|TestSplitDegradedAndRunRigorSurfaceASTAndBinaryDegradations|TestLiveDevmap)'
 
   # Read-only source-only parity gate: verifies DevCouncil pins, v1.json schema
-  # constants (including csr_graph_version and resolution_reuse_epoch), and
-  # serve.ops.schema.json digest/checksums without building binaries.
+  # constants (including csr_graph_version and resolution_reuse_epoch), Manvi
+  # contract mirrors, and WayLode serve.ops.schema.json parity without building
+  # binaries.
   source-parity:
     name: Source parity gate
     runs-on: ubuntu-latest
@@ -945,9 +946,18 @@ jobs:
       - name: Module replacements
         run: bash scripts/fetch-modules.sh
 
+      - name: Checkout WayLode
+        run: |
+          rm -rf ../WayLode
+          git clone --depth 1 https://github.com/bharathvbcr/WayLode.git ../WayLode
+          git -C ../WayLode log -1 --format='WayLode at %H (%cs): %s'
+
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.22.2
 
+      - name: Run source-parity contract tests
+        run: node --test scripts/check-source-parity.test.mjs
+
       - name: Run source-only parity check
-        run: node scripts/check-source-parity.mjs --json
+        run: node scripts/check-source-parity.mjs --require-waylode --json
