@@ -207,7 +207,7 @@ func fixture(t *testing.T, scenario string) *Codex {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if _, err := s.Close(); err != nil {
+		if _, err := s.Close(); unexpectedCloseErr(err) {
 			t.Error(err)
 		}
 	})
@@ -230,7 +230,7 @@ func TestCodexResumeKeepsTheStoredThread(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if _, err := s.Close(); err != nil {
+		if _, err := s.Close(); unexpectedCloseErr(err) {
 			t.Error(err)
 		}
 	})
@@ -257,7 +257,7 @@ func TestStartedCodexWaitsForExplicitInitializationAndRetainsFailedProcess(t *te
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
-				if _, err := s.Close(); err != nil {
+				if _, err := s.Close(); unexpectedCloseErr(err) {
 					t.Error(err)
 				}
 			})
@@ -288,7 +288,7 @@ func TestStartedCodexWaitsForExplicitInitializationAndRetainsFailedProcess(t *te
 				t.Fatal("initialization replayed")
 			}
 			exit, err := s.Close()
-			if err != nil || !exit.Reaped {
+			if unexpectedCloseErr(err) || !exit.Reaped {
 				t.Fatalf("owned process not reaped: %+v %v", exit, err)
 			}
 		})
@@ -483,7 +483,7 @@ func TestCodexRejectsWidenedEffectivePolicyBeforeTurn(t *testing.T) {
 	}
 	s, err := openCodex(t.Context(), Options{Program: bin, Cwd: t.TempDir(), Mode: "ask"}, []string{"-test.run=^TestProtocolChild$", "--", "codex-fixture:widened-policy"})
 	if s != nil {
-		if _, err := s.Close(); err != nil {
+		if _, err := s.Close(); unexpectedCloseErr(err) {
 			t.Errorf("closing the session: %v", err)
 		}
 	}
@@ -575,7 +575,7 @@ func TestInstalledCodexHandshakeWithoutModelTurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() {
-		if _, err := s.Close(); err != nil {
+		if _, err := s.Close(); unexpectedCloseErr(err) {
 			t.Errorf("closing the session: %v", err)
 		}
 	}()
@@ -590,7 +590,7 @@ func TestInstalledCodexHandshakeWithoutModelTurn(t *testing.T) {
 	}
 	t.Logf("Installed provider %s: read-only ephemeral thread verified, no model turn sent", e.ProviderUserAgent)
 	exit, err := s.Close()
-	if err != nil || !exit.Reaped {
+	if unexpectedCloseErr(err) || !exit.Reaped {
 		t.Fatalf("shutdown unconfirmed: %+v %v", exit, err)
 	}
 }
@@ -607,7 +607,7 @@ func TestInstalledCodexReadOnlyTurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() {
-		if _, err := s.Close(); err != nil {
+		if _, err := s.Close(); unexpectedCloseErr(err) {
 			t.Errorf("closing the session: %v", err)
 		}
 	}()
@@ -632,7 +632,7 @@ func TestInstalledCodexReadOnlyTurn(t *testing.T) {
 		}
 	}
 	exit, err := s.Close()
-	if err != nil || !exit.Reaped {
+	if unexpectedCloseErr(err) || !exit.Reaped {
 		t.Fatalf("shutdown unconfirmed: %+v %v", exit, err)
 	}
 	t.Log("Installed Codex completed one read-only marker turn and its process was reaped")

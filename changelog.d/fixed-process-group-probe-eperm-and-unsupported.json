@@ -1,0 +1,5 @@
+{
+  "kind": "fixed",
+  "consumers": ["cli", "serve"],
+  "summary": "Managed coding-agent process-group verification now uses a structured four-state probe result (`gone`, `present`, `permission denied`, `unsupported`). On hardened Linux hosts mounted with `/proc` `hidepid=2`, `EPERM` from `kill(-pgid, 0)` marks the sweep snapshot incomplete and keeps liveness polling fail-closed even when earlier snapshotted members have exited. On non-Unix platforms where process-group verification is unavailable, close verification no longer latches the group as gone silently and instead returns `ErrProcessGroupUnsupported`."
+}

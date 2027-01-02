@@ -364,7 +364,7 @@ func openFixture(t *testing.T, scenario, mode string) *Claude {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if _, err := s.Close(); err != nil {
+		if _, err := s.Close(); unexpectedCloseErr(err) {
 			t.Error(err)
 		}
 	})
@@ -422,7 +422,7 @@ func TestClaudeStartedSessionWaitsForInitializationAndVerifiesTheNegotiatedMode(
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
-				if _, err := s.Close(); err != nil {
+				if _, err := s.Close(); unexpectedCloseErr(err) {
 					t.Error(err)
 				}
 			})
@@ -813,7 +813,7 @@ func TestClaudeResumeUsesTheSavedSessionAndNotANewOne(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if _, err := s.Close(); err != nil {
+		if _, err := s.Close(); unexpectedCloseErr(err) {
 			t.Error(err)
 		}
 	})
@@ -1135,7 +1135,7 @@ func TestRealClaudeBinaryStreamJSONHandshake(t *testing.T) {
 		t.Fatalf("StartClaude against real binary %s failed: %v", realClaude, err)
 	}
 	defer func() {
-		if _, closeErr := s.Close(); closeErr != nil {
+		if _, closeErr := s.Close(); unexpectedCloseErr(closeErr) {
 			t.Errorf("Close real Claude session: %v", closeErr)
 		}
 	}()

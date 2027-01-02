@@ -627,7 +627,7 @@ func TestZadvW16ContinuationGuards(t *testing.T) {
 		if _, err := zadvDrain(t, s, 5*time.Second); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.Close(); err != nil {
+		if _, err := s.Close(); unexpectedCloseErr(err) {
 			t.Logf("close: %v", err)
 		}
 		if err := s.ContinueTurn(t.Context(), "again"); !errors.Is(err, ErrSessionClosed) {

@@ -108,7 +108,7 @@ func TestAdvW23ReceiveAfterCloseReportsTheCancelNotTheClosedPipe(t *testing.T) {
 	var last error
 	for i := 0; i < 150; i++ {
 		c := advW23Start(t, "drain", func([]byte) error { return nil })
-		if _, err := c.close(); err != nil {
+		if _, err := c.close(); unexpectedCloseErr(err) {
 			t.Fatalf("run %d: close: %v", i, err)
 		}
 		ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
@@ -139,7 +139,7 @@ func TestAdvW23BlockedReceiveWhenCloseLandsReportsTheCancel(t *testing.T) {
 			got <- err
 		}()
 		time.Sleep(time.Millisecond)
-		if _, err := c.close(); err != nil {
+		if _, err := c.close(); unexpectedCloseErr(err) {
 			t.Fatalf("run %d: close: %v", i, err)
 		}
 		if err := <-got; !errors.Is(err, context.Canceled) || advW23Pipeish(err) {
@@ -269,7 +269,7 @@ func TestAdvW23CloseOfAnAgentThatAlreadyExitedIsClean(t *testing.T) {
 		}
 		for k := 0; k < 2; k++ {
 			exit, err := c.close()
-			if err != nil || !exit.Reaped || exit.Code != 0 || exit.GroupLive {
+			if unexpectedCloseErr(err) || !exit.Reaped || exit.Code != 0 || exit.GroupLive {
 				t.Fatalf("run %d close %d: %+v, %v", i, k, exit, err)
 			}
 		}
