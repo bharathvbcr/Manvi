@@ -219,9 +219,42 @@ def classify_tool(name, args=None):
         or lower.startswith("mcp__waylode__")
         or lower.startswith("mcp__gitpulse__")
         or lower.startswith("devmap_")
+        or "devmap" in lower
     ):
         return "devmap"
     return "other"
+
+
+def unpack_batch_calls(args):
+    """Safely extract (tool, args) pairs from a devcouncil_batch arguments payload."""
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return []
+    if not isinstance(args, dict):
+        return []
+    calls = args.get("calls")
+    if not isinstance(calls, list):
+        return []
+    out = []
+    for item in calls:
+        if not isinstance(item, dict):
+            continue
+        inner_tool = item.get("tool")
+        if not isinstance(inner_tool, str) or not inner_tool.strip():
+            continue
+        inner_args = item.get("args")
+        if isinstance(inner_args, str):
+            try:
+                parsed = json.loads(inner_args)
+            except ValueError:
+                parsed = None
+            inner_args = parsed if isinstance(parsed, dict) else None
+        elif not isinstance(inner_args, dict):
+            inner_args = None
+        out.append((inner_tool, inner_args))
+    return out
 
 
 def is_wrong_tool_result(text):
@@ -259,6 +292,7 @@ def score_manvi_transcript_lines(lines, source_path="", task_id="", rep=0, arm="
     bad_lines = 0
     total_tool_calls = 0
     wrong_tool_calls = 0
+    devmap_calls = 0
     grep_calls = 0
     grep_fallback_calls = 0
     tool_output_bytes = 0
@@ -304,14 +338,26 @@ def score_manvi_transcript_lines(lines, source_path="", task_id="", rep=0, arm="
             if not isinstance(tool, str) or not tool:
                 bad_lines += 1
                 continue
-            args = obj.get("arguments")
-            if not isinstance(args, dict):
-                args = None
+            raw_args = obj.get("arguments")
+            args = raw_args if isinstance(raw_args, dict) else None
             canonical = classify_tool(tool, args)
             total_tool_calls += 1
             if not found_first_useful:
                 tool_calls_before_first_useful += 1
-            if canonical in ("devmap", "batch"):
+            if canonical == "devmap":
+                devmap_calls += 1
+                saw_structured_or_error = True
+            elif canonical == "batch":
+                if tool.strip().lower() == "devcouncil_batch":
+                    for inner_tool, inner_args in unpack_batch_calls(raw_args):
+                        inner_canonical = classify_tool(inner_tool, inner_args)
+                        if inner_canonical == "devmap":
+                            devmap_calls += 1
+                            saw_structured_or_error = True
+                        elif inner_canonical == "grep":
+                            grep_calls += 1
+                            if saw_structured_or_error:
+                                grep_fallback_calls += 1
                 saw_structured_or_error = True
             elif canonical == "grep":
                 grep_calls += 1
@@ -358,6 +404,7 @@ def score_manvi_transcript_lines(lines, source_path="", task_id="", rep=0, arm="
         "tool_output_bytes": tool_output_bytes,
         "total_tool_calls": total_tool_calls,
         "wrong_tool_calls": wrong_tool_calls,
+        "devmap_calls": devmap_calls,
         "grep_calls": grep_calls,
         "grep_fallback_calls": grep_fallback_calls,
         "has_useful_answer": found_first_useful,

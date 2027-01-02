@@ -235,6 +235,7 @@ def main():
         rec = score_manvi_transcript_lines(synthetic_lines, task_id="demo", rep=0, arm="armA")
         check("in-repo scorer detects wrong tool, grep fallback, sub-agent skip, and bad lines",
               rec["total_tool_calls"] == 2
+              and rec["devmap_calls"] == 1
               and rec["wrong_tool_calls"] == 1
               and rec["wrong_tool_rate"] == 0.5
               and rec["grep_calls"] == 1
@@ -245,6 +246,50 @@ def main():
               and rec["bad_lines"] == 1
               and rec["tool_output_bytes"] == len("unknown tool: devcouncil_code") + 40,
               rec)
+
+        # Batched DevMap and grep calls inside devcouncil_batch payloads must be attributed,
+        # and malformed batch payloads must be skipped safely without crashing.
+        batch_lines = [
+            json.dumps({"kind": "session.start", "model": "test-model"}),
+            # First batch has only grep (no prior structured call) -> grep_calls=1, fallback=0.
+            json.dumps({
+                "kind": "tool.start", "call_id": "b0", "tool": "devcouncil_batch",
+                "arguments": {
+                    "calls": [
+                        {"tool": "devcouncil_grep", "args": {"pattern": "init"}},
+                        {"tool": "devcouncil_read_file", "args": {"path": "a.go"}},
+                    ],
+                },
+            }),
+            # Second batch has native/legacy DevMap calls, shell devmap, and fallback grep.
+            json.dumps({
+                "kind": "tool.start", "call_id": "b1", "tool": "devcouncil_batch",
+                "arguments": {
+                    "calls": [
+                        {"tool": "devcouncil_code", "args": {"kind": "explore", "query": "Foo"}},
+                        {"tool": "devcouncil_code_extended", "args": {"kind": "callers", "symbol": "Bar"}},
+                        {"tool": "devcouncil_graph_query", "args": {"query": "Baz"}},
+                        {"tool": "devcouncil_exec_command", "args": {"command": "devmap search Foo"}},
+                        {"tool": "devcouncil_grep", "args": {"pattern": "Foo"}},
+                        {"tool": "devcouncil_exec_command", "args": {"command": "rg Bar ."}},
+                    ],
+                },
+            }),
+            # Malformed batch payloads must not raise or corrupt counts.
+            json.dumps({"kind": "tool.start", "call_id": "b2", "tool": "devcouncil_batch", "arguments": "{bad json"}),
+            json.dumps({"kind": "tool.start", "call_id": "b3", "tool": "devcouncil_batch", "arguments": {"calls": "not-a-list"}}),
+            json.dumps({"kind": "tool.start", "call_id": "b4", "tool": "devcouncil_batch", "arguments": {"calls": [123, {"tool": ""}]}}),
+            json.dumps({"kind": "assistant.text", "text": "Done."}),
+            json.dumps({"kind": "turn.end"}),
+        ]
+        batch_rec = score_manvi_transcript_lines(batch_lines, task_id="batch-demo", rep=0, arm="devmap-on")
+        check("in-repo scorer unpacks devcouncil_batch DevMap and grep calls safely",
+              batch_rec["total_tool_calls"] == 5
+              and batch_rec["devmap_calls"] == 4
+              and batch_rec["grep_calls"] == 3
+              and batch_rec["grep_fallback_calls"] == 2
+              and batch_rec["bad_lines"] == 0,
+              batch_rec)
 
         # Reconstruct manvi-ndjson transcripts matching committed baseline runs and verify exact mean parity.
         parity_dir = os.path.join(tmp, "parity_results")
