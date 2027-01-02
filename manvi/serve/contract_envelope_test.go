@@ -135,11 +135,24 @@ func TestContractEnvelopeForgeStatusCacheGoldenAndStrictRejection(t *testing.T) 
 		}
 	})
 
+	// 2b. Nested forge_status v2 is accepted cleanly without schema errors.
+	t.Run("v2_nested_status_accepted", func(t *testing.T) {
+		v2Path := filepath.Join(t.TempDir(), "status_v2.json")
+		body := `{"schema_version":1,"kind":"forge_probe_cache","fetched_at":"2026-12-15T12:00:01Z","status":{"schema_version":2,"kind":"forge_status","updated":"2026-12-15T12:00:00Z","tier":"clear","rebalance_enabled":true,"slots_in_force":{"heavy":1},"class_priority_eta_sec":{"heavy":{"land":10,"adhoc":120}}}}`
+		if err := os.WriteFile(v2Path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got := ReadCachedForgeStatus(v2Path, now, 30*time.Second)
+		if !got.Available || got.Tier != "clear" || got.SchemaError {
+			t.Fatalf("ReadCachedForgeStatus(v2 nested status) = %+v, want clear available", got)
+		}
+	})
+
 	// 3. Unsupported schema_version in outer or nested status fails loudly.
 	t.Run("unsupported_version_rejected", func(t *testing.T) {
 		for name, body := range map[string]string{
 			"outer_v2": `{"schema_version":2,"kind":"forge_probe_cache","fetched_at":"2026-12-15T12:00:01Z"}`,
-			"inner_v2": `{"schema_version":1,"kind":"forge_probe_cache","fetched_at":"2026-12-15T12:00:01Z","status":{"schema_version":2,"kind":"forge_status","updated":"2026-12-15T12:00:00Z","tier":"clear","slots_in_force":{"heavy":1}}}`,
+			"inner_v3": `{"schema_version":1,"kind":"forge_probe_cache","fetched_at":"2026-12-15T12:00:01Z","status":{"schema_version":3,"kind":"forge_status","updated":"2026-12-15T12:00:00Z","tier":"clear","slots_in_force":{"heavy":1}}}`,
 		} {
 			logs := captureServeSlog(t)
 			bad := filepath.Join(t.TempDir(), name+".json")

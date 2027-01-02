@@ -26,10 +26,32 @@ func TestParseForgeStatusGateEnvelopeValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("v2_forge_status_accepted", func(t *testing.T) {
+		raw := []byte(`{"schema_version":2,"kind":"forge_status","updated":"2026-12-15T12:00:00Z","tier":"clear","rebalance_enabled":true,"slots_in_force":{"heavy":1},"class_priority_eta_sec":{"heavy":{"land":10,"adhoc":120}}}`)
+		gate, err := ParseForgeStatusGate(raw)
+		if err != nil {
+			t.Fatalf("ParseForgeStatusGate(v2): %v", err)
+		}
+		if gate.SchemaVersion != ForgeStatusSchemaVersionV2 || gate.Kind != KindForgeStatus {
+			t.Fatalf("envelope = (%d, %q), want (%d, %q)", gate.SchemaVersion, gate.Kind, ForgeStatusSchemaVersionV2, KindForgeStatus)
+		}
+		now := time.Date(2026, 12, 15, 12, 0, 5, 0, time.UTC)
+		avail := EvaluateForgeAvailability(gate, ForgeAvailabilityOptions{Now: now})
+		if !avail.Available || avail.Tier != "clear" {
+			t.Fatalf("EvaluateForgeAvailability(v2) = %+v, want clear available", avail)
+		}
+	})
+
 	t.Run("unsupported_version", func(t *testing.T) {
-		_, err := ParseForgeStatusGate([]byte(`{"schema_version":99,"kind":"forge_status"}`))
-		if !errors.Is(err, ErrUnsupportedVersion) {
-			t.Fatalf("got err=%v, want ErrUnsupportedVersion", err)
+		for _, raw := range []string{
+			`{"kind":"forge_status"}`,
+			`{"schema_version":3,"kind":"forge_status"}`,
+			`{"schema_version":99,"kind":"forge_status"}`,
+		} {
+			_, err := ParseForgeStatusGate([]byte(raw))
+			if !errors.Is(err, ErrUnsupportedVersion) {
+				t.Fatalf("ParseForgeStatusGate(%s) err=%v, want ErrUnsupportedVersion", raw, err)
+			}
 		}
 	})
 

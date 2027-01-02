@@ -2,7 +2,6 @@ package hosttelemetry
 
 import (
 	"encoding/json/jsontext"
-	"encoding/json/v2"
 	"fmt"
 	"math"
 	"strings"
@@ -17,7 +16,7 @@ const (
 	DefaultForgeMaxQueue = 6
 )
 
-// ForgeStatusGate is the shared v1 forge_status subset evaluated by both
+// ForgeStatusGate is the shared v1/v2 forge_status subset evaluated by both
 // forge-route and Manvi to decide whether Forge currently has available
 // capacity.
 type ForgeStatusGate struct {
@@ -70,20 +69,14 @@ type ForgeAvailability struct {
 	WaitingLeases int
 }
 
-// ParseForgeStatusGate unmarshals a v1 forge_status JSON payload into a
+// ParseForgeStatusGate unmarshals a v1 or v2 forge_status JSON payload into a
 // ForgeStatusGate and validates its SchemaVersion and Kind envelope fields.
 // Additional producer fields from spool.Status are ignored so consumers only
 // need the shared availability subset.
 func ParseForgeStatusGate(data []byte) (ForgeStatusGate, error) {
 	var gate ForgeStatusGate
-	if err := json.Unmarshal(data, &gate); err != nil {
+	if err := DecodeEnvelopeVersions(data, KindForgeStatus, &gate, SchemaVersion, ForgeStatusSchemaVersionV2); err != nil {
 		return ForgeStatusGate{}, err
-	}
-	if gate.SchemaVersion != SchemaVersion {
-		return ForgeStatusGate{}, fmt.Errorf("%w: got %d, want %d", ErrUnsupportedVersion, gate.SchemaVersion, SchemaVersion)
-	}
-	if gate.Kind != KindForgeStatus {
-		return ForgeStatusGate{}, fmt.Errorf("%w: got %q, want %q", ErrUnexpectedKind, gate.Kind, KindForgeStatus)
 	}
 	return gate, nil
 }
