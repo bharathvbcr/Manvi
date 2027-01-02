@@ -30,13 +30,15 @@
 //
 // # Why the accent is not the ramp's core dark red
 //
-// AccentDark is Red400 rather than the deeper Red700 the mark is filled with,
-// and the reason is contrast rather than taste. Against the dark surface
-// Red700 measures 1.78:1 and Red500 2.86:1, both under the 3:1 floor that
-// large and bold text is held to; Red400 measures 3.96:1, which
-// ui/tui/theme_test.go asserts rather than trusts. So the deep red is used
-// where it is a filled shape (the mark's tile, dim borders, the selection
-// band) and Red400 is used wherever the colour has to survive as text.
+// AccentDark is Red300 rather than the deeper Red700 the mark is filled with,
+// and the reason is contrast rather than taste. Against the dark surfaces
+// Red700 measures 1.78:1, Red500 2.86:1, and Red400 3.39–3.96:1, all under the
+// WCAG AA 4.5:1 floor for body text; Red300 clears 4.5:1 on Bg, BgRaised,
+// BgOverlay, and Selection (4.71–5.51:1) while still reducing to ANSI red
+// (separate from Danger's bright red), which ui/tui/theme_test.go asserts. So
+// the deep red is used where it is a filled shape (the mark's tile, dim
+// borders, the selection band) and Red300 is used wherever the colour has to
+// survive as text.
 //
 // A second reason used to stand here and no longer does: every red darker than
 // about #c9384a reduced to bright black on a 16-colour terminal, taking the
@@ -55,8 +57,8 @@ const (
 	Red700 = "#7a1626"
 	Red600 = "#94202f"
 	Red500 = "#b02636"
-	Red400 = "#d92d3f" // the accent on dark surfaces
-	Red300 = "#e0616f"
+	Red400 = "#d92d3f"
+	Red300 = "#e0616f" // the accent on dark surfaces
 	Red200 = "#f0959e"
 	Red100 = "#fbe4e7"
 	Red050 = "#fdf2f3"
@@ -64,10 +66,10 @@ const (
 
 // The semantic picks. A consumer names the role, not the step.
 const (
-	// AccentDark is the accent on a near-black surface. At 3.7:1 against
-	// #0d1117 it clears the 3:1 floor for the bold, large text it is used for
-	// and stays visibly cooler than the vermilion of Danger.
-	AccentDark = Red400
+	// AccentDark is the accent on dark surfaces. Red300 clears the WCAG AA
+	// 4.5:1 floor across Bg, BgRaised, BgOverlay, and Selection while staying
+	// in ANSI red (distinct from Danger's bright red).
+	AccentDark = Red300
 	// AccentDimDark is the same accent receded: inactive borders, rules.
 	AccentDimDark = Red700
 	// SelectionDark is a selection fill dark enough to keep body text legible

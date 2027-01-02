@@ -2793,11 +2793,11 @@ func diffLine(k mdKind, raw string, th Theme, bg render.Color) render.Line {
 	case mdDiffHeader:
 		style = render.Style{Fg: th.FgMuted, Bg: bg, Attrs: render.Bold}
 	case mdHunk:
-		style = render.Style{Fg: th.Info, Bg: bg}
+		style = th.DiffLineStyle('@', bg)
 	case mdAdded:
-		style = render.Style{Fg: th.Success, Bg: bg}
+		style = th.DiffLineStyle('+', bg)
 	case mdRemoved:
-		style = render.Style{Fg: th.Danger, Bg: bg}
+		style = th.DiffLineStyle('-', bg)
 	}
 	return render.Styled(raw, style)
 }
