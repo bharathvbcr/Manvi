@@ -60,9 +60,6 @@ func (a *App) Draw(b *render.Buffer) render.Rect {
 		b.ClearImagesInRect(a.overlayRect)
 		caret = render.Rect{}
 	}
-	if a.notice != "" {
-		a.drawNotice(b, full)
-	}
 	if a.overlay != nil {
 		if c := a.drawOverlay(b, full); c.W > 0 {
 			caret = c
@@ -73,6 +70,9 @@ func (a *App) Draw(b *render.Buffer) render.Rect {
 		if fv := a.overlay.FileView(); fv != nil && fv.placed != nil {
 			b.AddImage(*fv.placed)
 		}
+	}
+	if a.notice != "" {
+		a.drawNotice(b, full)
 	}
 	return caret
 }
