@@ -251,3 +251,66 @@ func TestUnreadableCommandsStillBlockInDevAndPinnedHardRulesYolo(t *testing.T) {
 		})
 	}
 }
+
+func yoloPinnedHardRulesRefguardFixture(t *testing.T) *fixture {
+	t.Helper()
+	f := newFixtureWith(t, map[string]string{
+		flags.HarnessPosture:  flags.PostureYolo,
+		flags.PolicyHardRules: "true",
+	})
+	nameBranchMain(t, f.root)
+	write(t, f.root, ".env", secretBody)
+	write(t, f.root, "app.js", "const mode = 'yolo';\n")
+	run(t, f.root, "add", "app.js")
+	write(t, f.root, "notes.txt", secretBody)
+	return f
+}
+
+func TestYoloBetweenCallsPinnedHardRulesStillHardBlocks(t *testing.T) {
+	t.Run("V3_30_path_secret", func(t *testing.T) {
+		f := yoloPinnedHardRulesRefguardFixture(t)
+		if res := f.call("devcouncil_exec_command", map[string]string{"command": "echo one"}); res.IsError {
+			t.Fatalf("first yolo command failed: %+v", res)
+		}
+
+		// Simulate a background process committing a credential on another branch between calls.
+		run(t, f.root, "checkout", "-q", "-b", "bg-leak-branch")
+		run(t, f.root, "add", "notes.txt")
+		run(t, f.root, "commit", "-qm", "background leak commit")
+		run(t, f.root, "checkout", "-q", "main")
+
+		res := f.call("devcouncil_exec_command", map[string]string{"command": "echo two"})
+		if !res.IsError || !res.Blocked || res.Rule != string(policy.RuleSecretPath) || res.Severity != string(policy.Hard) {
+			t.Fatalf("yolo between-calls path.secret with policy.hard_rules=true must hard-block: %+v", res)
+		}
+		if res.Demoted != "" {
+			t.Errorf("hard-blocked between-calls leak kept stale Demoted = %q", res.Demoted)
+		}
+		if strings.Contains(res.Text, `"action":"continue"`) {
+			t.Errorf("hard-blocked between-calls leak must not emit action:continue advisory:\n%s", res.Text)
+		}
+		if strings.Contains(res.Text, "AUDITsecretVALUE") {
+			t.Errorf("result text leaked secret value:\n%s", res.Text)
+		}
+	})
+
+	t.Run("V3_31_ref_unscanned", func(t *testing.T) {
+		f := yoloPinnedHardRulesRefguardFixture(t)
+		run(t, f.root, "remote", "add", "up", upstreamWithCommits(t, maxGuardCommits+5))
+		if res := f.call("devcouncil_exec_command", map[string]string{"command": "echo one"}); res.IsError {
+			t.Fatalf("first yolo command failed: %+v", res)
+		}
+		run(t, f.root, "fetch", "-q", "up")
+
+		res := f.call("devcouncil_exec_command", map[string]string{"command": "echo two"})
+		if !res.IsError || !res.Blocked || res.Rule != ruleRefUnscanned || res.Severity != string(policy.Hard) {
+			t.Fatalf("yolo between-calls ref.unscanned with policy.hard_rules=true must hard-block: %+v", res)
+		}
+		if res.Demoted != "" {
+			t.Errorf("hard-blocked between-calls unscanned set kept stale Demoted = %q", res.Demoted)
+		}
+		if strings.Contains(res.Text, `"action":"continue"`) {
+			t.Errorf("hard-blocked between-calls unscanned set must not emit action:continue advisory:\n%s", res.Text)
+		}
+	})
+}
