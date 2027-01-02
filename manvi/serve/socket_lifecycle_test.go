@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -435,4 +436,285 @@ func TestSocketShutdownClosesRunnersBeforeUnlinkAndUnlock(t *testing.T) {
 	if err := next.Close(); err != nil {
 		t.Fatalf("closing successor server: %v", err)
 	}
+}
+
+// TestListenSocketWaitsForExitingDaemonOnShutdownHandoff verifies that a
+// successor daemon started right after the outgoing daemon closes its listener
+// (so serve.sock returns ECONNREFUSED) waits for OnShutdown to finish and
+// release <socket>.lock instead of failing immediately with a lock-held error.
+func TestListenSocketWaitsForExitingDaemonOnShutdownHandoff(t *testing.T) {
+	dir := socketTestDir(t)
+	path := filepath.Join(dir, "s")
+
+	onShutdownEntered := make(chan struct{})
+	releaseShutdown := make(chan struct{})
+
+	h := startSocketServer(t, SocketConfig{
+		Path:     path,
+		Options:  hostOpts(),
+		IdleExit: time.Hour,
+		OnShutdown: func() error {
+			close(onShutdownEntered)
+			<-releaseShutdown
+			return nil
+		},
+	})
+
+	// Trigger shutdown and wait until OnShutdown is running and serve.sock
+	// refuses connections (the exact moment a host like Waylode spawns a
+	// replacement daemon).
+	h.cancel()
+
+	select {
+	case <-onShutdownEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnShutdown was not called during shutdown")
+	}
+
+	waitFor(t, "serve.sock to refuse connections", func() bool {
+		conn, err := (&net.Dialer{Timeout: 100 * time.Millisecond}).DialContext(t.Context(), "unix", path)
+		if err == nil {
+			_ = conn.Close()
+			return false
+		}
+		return errors.Is(err, syscall.ECONNREFUSED)
+	})
+
+	type listenResult struct {
+		srv *SocketServer
+		err error
+	}
+	successorCh := make(chan listenResult, 1)
+	go func() {
+		srv, err := ListenSocket(t.Context(), SocketConfig{
+			Path:     path,
+			Options:  hostOpts(),
+			IdleExit: time.Hour,
+		})
+		successorCh <- listenResult{srv: srv, err: err}
+	}()
+
+	// The successor must wait while OnShutdown is still in progress (never
+	// binding early or failing immediately on EWOULDBLOCK).
+	select {
+	case res := <-successorCh:
+		if res.srv != nil {
+			_ = res.srv.Close()
+		}
+		close(releaseShutdown)
+		t.Fatalf("successor returned before OnShutdown completed: srv=%v err=%v", res.srv != nil, res.err)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	// Let OnShutdown finish so the exiting daemon unlinks the socket and
+	// releases <socket>.lock.
+	close(releaseShutdown)
+	h.await()
+	if h.err != nil {
+		t.Fatalf("exiting server Serve returned error: %v", h.err)
+	}
+
+	var res listenResult
+	select {
+	case res = <-successorCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("successor ListenSocket did not bind after OnShutdown completed")
+	}
+	if res.err != nil {
+		t.Fatalf("successor ListenSocket failed during shutdown handoff: %v", res.err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- res.srv.Serve(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	c := dialSocket(t, path)
+	if !c.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
+		t.Fatal("successor socket failed to serve hello")
+	}
+}
+
+func countOpenFDs(t *testing.T) (int, bool) {
+	t.Helper()
+	for _, dir := range []string{"/proc/self/fd", "/dev/fd"} {
+		entries, err := os.ReadDir(dir)
+		if err == nil {
+			return len(entries), true
+		}
+	}
+	return 0, false
+}
+
+// TestListenSocketHandoffBoundedWaitAndContextCancel verifies that:
+//   - a cancelled ctx returns the lock-held error promptly without leaking FDs,
+//   - an expired lock-wait deadline returns the lock-held error promptly without
+//     leaking FDs across retries,
+//   - an actively listening daemon still causes ListenSocket to fail fast.
+func TestListenSocketHandoffBoundedWaitAndContextCancel(t *testing.T) {
+	t.Run("expired lock-wait deadline returns promptly without FD leak", func(t *testing.T) {
+		setForTest(t, &socketLockWait, 150*time.Millisecond)
+		setForTest(t, &socketLockPollInterval, 10*time.Millisecond)
+
+		dir := socketTestDir(t)
+		path := filepath.Join(dir, "s")
+		onShutdownEntered := make(chan struct{})
+		releaseShutdown := make(chan struct{})
+
+		h := startSocketServer(t, SocketConfig{
+			Path:     path,
+			Options:  hostOpts(),
+			IdleExit: time.Hour,
+			OnShutdown: func() error {
+				close(onShutdownEntered)
+				<-releaseShutdown
+				return nil
+			},
+		})
+		t.Cleanup(func() {
+			select {
+			case <-releaseShutdown:
+			default:
+				close(releaseShutdown)
+			}
+		})
+
+		h.cancel()
+		select {
+		case <-onShutdownEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("OnShutdown was not called")
+		}
+		waitFor(t, "serve.sock to refuse connections", func() bool {
+			conn, err := (&net.Dialer{Timeout: 100 * time.Millisecond}).DialContext(t.Context(), "unix", path)
+			if err == nil {
+				_ = conn.Close()
+				return false
+			}
+			return errors.Is(err, syscall.ECONNREFUSED)
+		})
+
+		beforeFDs, hasFDs := countOpenFDs(t)
+		start := time.Now()
+		_, err := ListenSocket(t.Context(), SocketConfig{
+			Path:     path,
+			Options:  hostOpts(),
+			IdleExit: time.Hour,
+		})
+		elapsed := time.Since(start)
+		afterFDs, _ := countOpenFDs(t)
+
+		close(releaseShutdown)
+		h.await()
+
+		if err == nil || !errors.Is(err, errSocketLockHeld) || !strings.Contains(err.Error(), "already being served") {
+			t.Fatalf("expected lock-held error on expired deadline, got: %v", err)
+		}
+		if elapsed < 100*time.Millisecond || elapsed > 2*time.Second {
+			t.Fatalf("ListenSocket elapsed = %s, want ~150ms bounded wait", elapsed)
+		}
+		if hasFDs && afterFDs-beforeFDs > 2 {
+			t.Fatalf("file descriptors leaked during retries: before=%d after=%d", beforeFDs, afterFDs)
+		}
+	})
+
+	t.Run("cancelled context returns promptly without FD leak", func(t *testing.T) {
+		setForTest(t, &socketLockWait, 5*time.Second)
+		setForTest(t, &socketLockPollInterval, 10*time.Millisecond)
+
+		dir := socketTestDir(t)
+		path := filepath.Join(dir, "s")
+		onShutdownEntered := make(chan struct{})
+		releaseShutdown := make(chan struct{})
+
+		h := startSocketServer(t, SocketConfig{
+			Path:     path,
+			Options:  hostOpts(),
+			IdleExit: time.Hour,
+			OnShutdown: func() error {
+				close(onShutdownEntered)
+				<-releaseShutdown
+				return nil
+			},
+		})
+		t.Cleanup(func() {
+			select {
+			case <-releaseShutdown:
+			default:
+				close(releaseShutdown)
+			}
+		})
+
+		h.cancel()
+		select {
+		case <-onShutdownEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("OnShutdown was not called")
+		}
+		waitFor(t, "serve.sock to refuse connections", func() bool {
+			conn, err := (&net.Dialer{Timeout: 100 * time.Millisecond}).DialContext(t.Context(), "unix", path)
+			if err == nil {
+				_ = conn.Close()
+				return false
+			}
+			return errors.Is(err, syscall.ECONNREFUSED)
+		})
+
+		beforeFDs, hasFDs := countOpenFDs(t)
+		ctx, cancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
+		defer cancel()
+
+		start := time.Now()
+		_, err := ListenSocket(ctx, SocketConfig{
+			Path:     path,
+			Options:  hostOpts(),
+			IdleExit: time.Hour,
+		})
+		elapsed := time.Since(start)
+		afterFDs, _ := countOpenFDs(t)
+
+		close(releaseShutdown)
+		h.await()
+
+		if err == nil || !errors.Is(err, errSocketLockHeld) || !strings.Contains(err.Error(), "already being served") {
+			t.Fatalf("expected lock-held error on cancelled ctx, got: %v", err)
+		}
+		if elapsed > time.Second {
+			t.Fatalf("ListenSocket did not return promptly on ctx cancel: elapsed=%s", elapsed)
+		}
+		if hasFDs && afterFDs-beforeFDs > 2 {
+			t.Fatalf("file descriptors leaked on ctx cancel: before=%d after=%d", beforeFDs, afterFDs)
+		}
+	})
+
+	t.Run("active listening daemon fails fast", func(t *testing.T) {
+		setForTest(t, &socketLockWait, 5*time.Second)
+
+		dir := socketTestDir(t)
+		path := filepath.Join(dir, "s")
+		h := startSocketServer(t, SocketConfig{
+			Path:     path,
+			Options:  hostOpts(),
+			IdleExit: time.Hour,
+		})
+		defer h.stop()
+
+		start := time.Now()
+		_, err := ListenSocket(t.Context(), SocketConfig{
+			Path:     path,
+			Options:  hostOpts(),
+			IdleExit: time.Hour,
+		})
+		elapsed := time.Since(start)
+
+		if err == nil || !errors.Is(err, errSocketLockHeld) || !strings.Contains(err.Error(), "already being served") {
+			t.Fatalf("expected lock-held error against active daemon, got: %v", err)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("ListenSocket against active daemon did not fail fast: elapsed=%s", elapsed)
+		}
+	})
 }

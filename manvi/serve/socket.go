@@ -123,9 +123,32 @@ var (
 	// idlePollInterval overrides watchIdle's tick interval when positive. Tests
 	// set it to verify sub-millisecond connections against a 1-second poll.
 	idlePollInterval time.Duration
+	// socketLockWait bounds how long ListenSocket waits for an exiting daemon
+	// whose listener is already closed to finish OnShutdown and release the
+	// sibling lockfile. Kept shorter than host startup deadlines (10s).
+	socketLockWait = 5 * time.Second
+	// socketLockPollInterval is the delay between lock acquisition retries
+	// during a bounded shutdown handoff wait.
+	socketLockPollInterval = 25 * time.Millisecond
 )
 
-var errIdleExit = errors.New("no client and no live managed job for the idle period")
+var (
+	errIdleExit       = errors.New("no client and no live managed job for the idle period")
+	errSocketLockHeld = errors.New("socket lock is held")
+)
+
+type socketLockHeldError struct {
+	socketPath string
+	lockPath   string
+}
+
+func (e *socketLockHeldError) Error() string {
+	return fmt.Sprintf("%s is already being served (lock %s is held)", e.socketPath, e.lockPath)
+}
+
+func (e *socketLockHeldError) Is(target error) bool {
+	return target == errSocketLockHeld
+}
 
 // SocketConfig configures ListenSocket.
 type SocketConfig struct {
@@ -261,7 +284,7 @@ func ListenSocket(ctx context.Context, cfg SocketConfig) (*SocketServer, error) 
 	if s.owner, err = managedOwnerID(); err != nil {
 		return nil, err
 	}
-	lock, err := acquireSocketLock(path, uid)
+	lock, err := acquireSocketLockWithHandoff(ctx, path, uid)
 	if err != nil {
 		return nil, err
 	}
@@ -400,6 +423,70 @@ func clearStaleSocket(ctx context.Context, path string, uid uint32) error {
 		return fmt.Errorf("remove the stale socket %s: %w", path, err)
 	}
 	return nil
+}
+
+// acquireSocketLockWithHandoff acquires the sibling lockfile for path. When
+// the lock is held (EWOULDBLOCK/EAGAIN), it probes path to distinguish a live
+// listening daemon from an exiting daemon whose listener is already closed:
+//   - If path accepts a connection, it fails immediately with the lock-held error.
+//   - If path refuses connections (ECONNREFUSED) or does not exist (ENOENT), it
+//     retries acquireSocketLock on socketLockPollInterval until the lock is
+//     acquired, socketLockWait elapses, or ctx cancels.
+func acquireSocketLockWithHandoff(ctx context.Context, path string, uid uint32) (*socketLock, error) {
+	lock, err := acquireSocketLock(path, uid)
+	if err == nil || !errors.Is(err, errSocketLockHeld) {
+		return lock, err
+	}
+	if socketLockWait <= 0 {
+		return nil, err
+	}
+
+	deadline := time.Now().Add(socketLockWait)
+	poll := socketLockPollInterval
+	if poll <= 0 {
+		poll = 25 * time.Millisecond
+	}
+
+	for {
+		if !socketListenerAbsent(ctx, path, time.Until(deadline)) {
+			return nil, err
+		}
+
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, err
+		}
+		wait := min(poll, remaining)
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, err
+		case <-timer.C:
+		}
+
+		lock, err = acquireSocketLock(path, uid)
+		if err == nil || !errors.Is(err, errSocketLockHeld) {
+			return lock, err
+		}
+	}
+}
+
+// socketListenerAbsent probes path to check whether no active daemon is
+// accepting connections on the Unix socket. It returns true only when dialing
+// reports ECONNREFUSED or ENOENT/fs.ErrNotExist.
+func socketListenerAbsent(ctx context.Context, path string, maxWait time.Duration) bool {
+	if maxWait <= 0 || ctx.Err() != nil {
+		return false
+	}
+	probe, dialErr := (&net.Dialer{Timeout: min(time.Second, maxWait)}).DialContext(ctx, "unix", path)
+	if dialErr == nil {
+		_ = probe.Close()
+		return false
+	}
+	return errors.Is(dialErr, syscall.ECONNREFUSED) ||
+		errors.Is(dialErr, syscall.ENOENT) ||
+		errors.Is(dialErr, fs.ErrNotExist)
 }
 
 // Path is the socket's path as bound.
@@ -576,6 +663,10 @@ func (s *SocketServer) acceptLoop(ctx context.Context) error {
 			}
 		}
 		failures = 0
+		if isPeerAlreadyClosed(conn) {
+			_ = conn.Close()
+			continue
+		}
 		s.mu.Lock()
 		if s.closing || len(s.conns) >= maxSocketConns {
 			s.mu.Unlock()
