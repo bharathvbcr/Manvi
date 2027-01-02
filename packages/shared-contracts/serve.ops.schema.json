@@ -5899,6 +5899,32 @@
                   "omitempty": true,
                   "nullable": true,
                   "fields": {
+                    "base_conflicts": {
+                      "type": "array",
+                      "required": false,
+                      "omitempty": true,
+                      "nullable": true,
+                      "items": {
+                        "type": "object",
+                        "required": false,
+                        "fields": {
+                          "paths": {
+                            "type": "array",
+                            "required": false,
+                            "omitempty": true,
+                            "nullable": true,
+                            "items": {
+                              "type": "string",
+                              "required": false
+                            }
+                          },
+                          "target": {
+                            "type": "string",
+                            "required": true
+                          }
+                        }
+                      }
+                    },
                     "base_head_sha": {
                       "type": "string",
                       "required": false,
@@ -6176,6 +6202,16 @@
                         "type": "object",
                         "required": false,
                         "fields": {
+                          "base_conflict_paths": {
+                            "type": "array",
+                            "required": false,
+                            "omitempty": true,
+                            "nullable": true,
+                            "items": {
+                              "type": "string",
+                              "required": false
+                            }
+                          },
                           "batch_index": {
                             "type": "integer",
                             "required": true
@@ -6188,12 +6224,22 @@
                             "type": "integer",
                             "required": true
                           },
+                          "conflicts_with_base": {
+                            "type": "boolean",
+                            "required": false,
+                            "omitempty": true
+                          },
                           "hot_file_overlap": {
                             "type": "integer",
                             "required": true
                           },
                           "merge_base": {
                             "type": "string",
+                            "required": false,
+                            "omitempty": true
+                          },
+                          "merge_unverified": {
+                            "type": "boolean",
                             "required": false,
                             "omitempty": true
                           },
@@ -6231,6 +6277,22 @@
                     "truncated": {
                       "type": "boolean",
                       "required": true
+                    },
+                    "unverified_targets": {
+                      "type": "array",
+                      "required": false,
+                      "omitempty": true,
+                      "nullable": true,
+                      "items": {
+                        "type": "object",
+                        "required": false,
+                        "fields": {
+                          "target": {
+                            "type": "string",
+                            "required": true
+                          }
+                        }
+                      }
                     },
                     "verified": {
                       "type": "boolean",
@@ -8914,6 +8976,32 @@
               "omitempty": true,
               "nullable": true,
               "fields": {
+                "base_conflicts": {
+                  "type": "array",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "object",
+                    "required": false,
+                    "fields": {
+                      "paths": {
+                        "type": "array",
+                        "required": false,
+                        "omitempty": true,
+                        "nullable": true,
+                        "items": {
+                          "type": "string",
+                          "required": false
+                        }
+                      },
+                      "target": {
+                        "type": "string",
+                        "required": true
+                      }
+                    }
+                  }
+                },
                 "base_head_sha": {
                   "type": "string",
                   "required": false,
@@ -9191,6 +9279,16 @@
                     "type": "object",
                     "required": false,
                     "fields": {
+                      "base_conflict_paths": {
+                        "type": "array",
+                        "required": false,
+                        "omitempty": true,
+                        "nullable": true,
+                        "items": {
+                          "type": "string",
+                          "required": false
+                        }
+                      },
                       "batch_index": {
                         "type": "integer",
                         "required": true
@@ -9203,12 +9301,22 @@
                         "type": "integer",
                         "required": true
                       },
+                      "conflicts_with_base": {
+                        "type": "boolean",
+                        "required": false,
+                        "omitempty": true
+                      },
                       "hot_file_overlap": {
                         "type": "integer",
                         "required": true
                       },
                       "merge_base": {
                         "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      },
+                      "merge_unverified": {
+                        "type": "boolean",
                         "required": false,
                         "omitempty": true
                       },
@@ -9246,6 +9354,22 @@
                 "truncated": {
                   "type": "boolean",
                   "required": true
+                },
+                "unverified_targets": {
+                  "type": "array",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "object",
+                    "required": false,
+                    "fields": {
+                      "target": {
+                        "type": "string",
+                        "required": true
+                      }
+                    }
+                  }
                 },
                 "verified": {
                   "type": "boolean",

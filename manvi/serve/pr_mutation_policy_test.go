@@ -875,3 +875,130 @@ func TestPostureHostApprovalTicketNegativeSecurityCases(t *testing.T) {
 		ApprovalTicket: secretTicket,
 	})
 }
+
+func TestPostureHostAdmitsPlainPRVerbsAndScopedPRReviewAPITicketsAndDeniesReplays(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	oid := "0123456789abcdef0123456789abcdef01234567"
+	otherOID := "fedcba9876543210fedcba9876543210fedcba98"
+
+	ledger, err := policy.NewNonceLedger(filepath.Join(t.TempDir(), "nonces.json"))
+	if err != nil {
+		t.Fatalf("NewNonceLedger: %v", err)
+	}
+	opts := hostOpts()
+	opts.ApprovalTicketVerifier = policy.NewTicketVerifier([]ed25519.PublicKey{pub}, ledger)
+
+	reviewAPICmd := `gh api --method POST -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" repos/acme/gitpulse/pulls/42/reviews --input -`
+
+	cases := []struct {
+		name    string
+		item    policy.BulkPlanItem
+		command string
+		headOID string
+	}{
+		{
+			name:    "create",
+			item:    policy.BulkPlanItem{Number: 0, Action: "create"},
+			command: "gh pr create --title 'Add feature' --body 'Body' --base main --head feat --repo acme/gitpulse",
+		},
+		{
+			name:    "review",
+			item:    policy.BulkPlanItem{Number: 7, Action: "review", HeadOID: oid, Method: "comment"},
+			command: "gh pr review 7 --comment --body 'LGTM' --repo acme/gitpulse",
+			headOID: oid,
+		},
+		{
+			name:    "ready",
+			item:    policy.BulkPlanItem{Number: 7, Action: "ready", HeadOID: oid},
+			command: "gh pr ready 7 --repo acme/gitpulse",
+			headOID: oid,
+		},
+		{
+			name:    "merge",
+			item:    policy.BulkPlanItem{Number: 42, Action: "merge", HeadOID: oid, Method: "squash", DeleteBranch: true},
+			command: "gh pr merge 42 --squash --match-head-commit " + oid + " --delete-branch --repo acme/gitpulse",
+			headOID: oid,
+		},
+		{
+			name:    "close",
+			item:    policy.BulkPlanItem{Number: 43, Action: "close", HeadOID: otherOID},
+			command: "gh pr close 43 --comment superseded --repo acme/gitpulse",
+			headOID: otherOID,
+		},
+		{
+			name:    "reopen",
+			item:    policy.BulkPlanItem{Number: 43, Action: "reopen", HeadOID: otherOID},
+			command: "gh pr reopen 43 --repo acme/gitpulse",
+			headOID: otherOID,
+		},
+		{
+			name:    "scoped_gh_api_pr_review",
+			item:    policy.BulkPlanItem{Number: 42, Action: "api_mutation", HeadOID: oid},
+			command: reviewAPICmd,
+			headOID: oid,
+		},
+	}
+
+	for _, tc := range cases {
+		// Ticketless call must remain hard-blocked.
+		denied := decodeDecision(t, roundTrip(t, opts, commandCheckWith(t, CommandCheckParams{
+			Command: tc.command,
+		}))[0])
+		if denied.Action != policy.Deny || denied.Severity != policy.Hard {
+			t.Fatalf("%s ticketless: got action=%q severity=%q, want hard deny", tc.name, denied.Action, denied.Severity)
+		}
+
+		// Valid Ed25519 ticket admits once.
+		ticket, err := policy.SignApprovalTicket(priv, "acme/gitpulse", []policy.BulkPlanItem{tc.item}, "human:waylode-desktop", now, 5*time.Minute)
+		if err != nil {
+			t.Fatalf("SignApprovalTicket(%s): %v", tc.name, err)
+		}
+		allowed := decodeDecision(t, roundTrip(t, opts, commandCheckWith(t, CommandCheckParams{
+			Command:        tc.command,
+			PRHeadOID:      tc.headOID,
+			ApprovalTicket: ticket,
+		}))[0])
+		if allowed.Action != policy.Allow {
+			t.Fatalf("%s signed: got action=%q rule=%q severity=%q reason=%q, want allow",
+				tc.name, allowed.Action, allowed.Rule, allowed.Severity, allowed.Reason)
+		}
+
+		// Replaying the same ticket must be hard-denied.
+		replay := decodeDecision(t, roundTrip(t, opts, commandCheckWith(t, CommandCheckParams{
+			Command:        tc.command,
+			PRHeadOID:      tc.headOID,
+			ApprovalTicket: ticket,
+		}))[0])
+		if replay.Action != policy.Deny || replay.Severity != policy.Hard {
+			t.Fatalf("%s replay: got action=%q severity=%q reason=%q, want hard deny",
+				tc.name, replay.Action, replay.Severity, replay.Reason)
+		}
+	}
+
+	// Non-review gh api calls remain hard-denied even with a signed api_mutation ticket.
+	apiTicket, err := policy.SignApprovalTicket(priv, "acme/gitpulse", []policy.BulkPlanItem{
+		{Number: 42, Action: "api_mutation", HeadOID: oid},
+	}, "human:waylode-desktop", now, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("SignApprovalTicket(api_mutation): %v", err)
+	}
+	for _, disallowed := range []string{
+		"gh api --method PUT repos/acme/gitpulse/pulls/42/merge --input -",
+		"gh api --method POST graphql --input -",
+		`gh api --method POST repos/acme/gitpulse/pulls/42/reviews --input - -f event=APPROVE`,
+	} {
+		d := decodeDecision(t, roundTrip(t, opts, commandCheckWith(t, CommandCheckParams{
+			Command:        disallowed,
+			PRHeadOID:      oid,
+			ApprovalTicket: apiTicket,
+		}))[0])
+		if d.Action != policy.Deny || d.Severity != policy.Hard {
+			t.Fatalf("disallowed %q: got action=%q severity=%q reason=%q, want hard deny",
+				disallowed, d.Action, d.Severity, d.Reason)
+		}
+	}
+}
