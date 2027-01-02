@@ -17,8 +17,9 @@ import (
 // spawnDetachedServeDaemon launches `manvi serve` with daemonServeArgs in its
 // own session (Setsid: true) so the terminal closing does not reach it, and
 // notes its pid so the exit sweep does not either: it outlives the TUI. exe is the
-// binary to start, or "" for this one. Its stderr goes to logPath, emptied first,
-// so a daemon that refuses to start leaves its reason behind.
+// binary to start, or "" for this one. Its stderr is appended to logPath so a
+// daemon that refuses to start leaves its reason behind without truncating a
+// live daemon's diagnostics.
 func spawnDetachedServeDaemon(ctx context.Context, exe, socketPath, logPath string) error {
 	if exe == "" {
 		self, err := os.Executable()
@@ -87,13 +88,14 @@ func (d *daemonPids) has(pid int) bool {
 	return d.pids[pid]
 }
 
-// openDaemonLog opens the daemon's log empty and private to this user. It never
-// follows a link: the state directory is inside the repository by default.
+// openDaemonLog opens the daemon's log in append-only mode, private to this
+// user. It never follows a link: the state directory is inside the repository
+// by default.
 func openDaemonLog(path string) (*os.File, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND|os.O_TRUNC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600) //nolint:gosec // the daemon log in this project's own state directory
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600) //nolint:gosec // the daemon log in this project's own state directory
 	if err != nil {
 		return nil, err
 	}
