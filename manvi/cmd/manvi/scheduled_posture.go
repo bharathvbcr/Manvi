@@ -1,13 +1,11 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"os"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/session"
@@ -129,27 +127,4 @@ func checkScheduledWorkspace(workDir string) error {
 		return fmt.Errorf("the scheduled workspace %s is not the one this daemon serves (%s)", workDir, root)
 	}
 	return nil
-}
-
-var (
-	scheduledSessionMu    sync.Mutex
-	scheduledSessionLocks = map[string]chan struct{}{}
-)
-
-// lockScheduledSession lets one wake-up of a session run at a time, so a second
-// loads the history the first saved.
-func lockScheduledSession(ctx context.Context, key string) (func(), error) {
-	scheduledSessionMu.Lock()
-	lock := scheduledSessionLocks[key]
-	if lock == nil {
-		lock = make(chan struct{}, 1)
-		scheduledSessionLocks[key] = lock
-	}
-	scheduledSessionMu.Unlock()
-	select {
-	case lock <- struct{}{}:
-		return func() { <-lock }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
 }

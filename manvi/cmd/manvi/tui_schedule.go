@@ -483,9 +483,15 @@ func (h *harnessHost) saveForSchedule(ctx context.Context, s *tuiSession) error 
 	if s.log == nil || s.log.Len() == 0 {
 		return errors.New("there is nothing to resume yet: send a first prompt, then schedule")
 	}
+	sink := h.sinkFor(s.id)
+	unlock, err := h.lockSessionTurn(ctx, s, sink)
+	if err != nil {
+		return fmt.Errorf("not scheduled: %w", err)
+	}
+	defer unlock()
 	// An earlier wake-up may have advanced the stored session, and a save over
 	// that is refused.
-	if err := h.reloadIfAdvanced(ctx, s, h.sinkFor(s.id)); err != nil {
+	if err := h.reloadIfAdvanced(ctx, s, sink); err != nil {
 		return fmt.Errorf("not scheduled: %w", err)
 	}
 	if err := h.execSave(saveRequest{ //nolint:contextcheck // Store.Save takes no context
