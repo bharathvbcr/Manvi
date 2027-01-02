@@ -875,11 +875,13 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 	// status under the composer, which a narrow terminal abbreviates. Its row
 	// is set aside before the composer is sized, so on a terminal too short
 	// for both it is the composer that gives way.
-	strict, _ := v.Status.StrictSummary()
+	alerts := CollectSafetyAlerts(v.Status, v.err)
+	hasAlerts := len(alerts) > 0
 	room := area.H
-	if !strict {
+	if hasAlerts {
 		room--
 	}
+	railDrawn := false
 
 	var promptRect render.Rect
 	var caret render.Rect
@@ -933,13 +935,15 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 			}
 		case area.H <= 6:
 			// 3 to 6 rows above the status strip: reclaim composer, queue, and
-			// spacer gap, then draw ApprovalCard in compact chrome.
+			// spacer gap, keep any active safety alert rail pinned above the
+			// approval card, then draw ApprovalCard in compact chrome.
 			v.promptRect = render.Rect{}
 			v.Prompt.ResetViewport()
-			if !strict && area.H >= 5 {
+			if hasAlerts {
 				var banner render.Rect
-				area, banner = area.SplitBottom(1)
-				DrawStrictBanner(b, banner, th, v.Status)
+				banner, area = area.SplitTop(1)
+				DrawSafetyAlertRail(b, banner, th, v.Status, v.err)
+				railDrawn = true
 			}
 			h := v.approval.Height(th, area.W)
 			if h > area.H {
@@ -957,10 +961,11 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 				v.promptRect = render.Rect{}
 				v.Prompt.ResetViewport()
 			}
-			if !strict && area.H > 3 {
+			if hasAlerts && area.H > 3 {
 				var banner render.Rect
 				area, banner = area.SplitBottom(1)
-				DrawStrictBanner(b, banner, th, v.Status)
+				DrawSafetyAlertRail(b, banner, th, v.Status, v.err)
+				railDrawn = true
 			}
 			if len(v.queued) > 0 {
 				qh := min(len(v.queued), 3) + 1
@@ -1002,10 +1007,11 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 		}
 		area, promptRect = area.SplitBottom(promptH)
 
-		if !strict {
+		if hasAlerts && area.H >= 1 {
 			var banner render.Rect
 			area, banner = area.SplitBottom(1)
-			DrawStrictBanner(b, banner, th, v.Status)
+			DrawSafetyAlertRail(b, banner, th, v.Status, v.err)
+			railDrawn = true
 		}
 
 		// Compact image attachment preview strip directly above the composer
@@ -1097,7 +1103,7 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 
 	if !promptRect.Empty() {
 		chrome.PromptVisible = true
-		promptCaret := v.drawPrompt(b, promptRect, th, tick, fxOn)
+		promptCaret := v.drawPrompt(b, promptRect, th, tick, fxOn, !railDrawn)
 		if v.approval == nil {
 			caret = promptCaret
 		}
@@ -1339,7 +1345,7 @@ func (v *AgentView) drawQueue(b *render.Buffer, r render.Rect, th Theme) {
 	}
 }
 
-func (v *AgentView) drawPrompt(b *render.Buffer, r render.Rect, th Theme, tick int, fxOn bool) render.Rect {
+func (v *AgentView) drawPrompt(b *render.Buffer, r render.Rect, th Theme, tick int, fxOn, showErr bool) render.Rect {
 	// The frame is a neutral rule, a step brighter while the composer has the
 	// keys. In the brand colour it was the largest area of red on the screen,
 	// in a red a glance could not tell from a failure's; the prompt mark inside
@@ -1367,7 +1373,7 @@ func (v *AgentView) drawPrompt(b *render.Buffer, r render.Rect, th Theme, tick i
 	}
 
 	var subtitle render.Line
-	if v.err != "" {
+	if showErr && v.err != "" {
 		// One row: an error of several lines keeps them apart with a separator
 		// rather than running "exit status 1" into the next line's first word.
 		oneRow := strings.Join(strings.FieldsFunc(v.err, func(r rune) bool { return r == '\n' || r == '\r' }), " · ")
