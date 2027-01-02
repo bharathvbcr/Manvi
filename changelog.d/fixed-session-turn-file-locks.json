@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Interactive TUI turns, `/compact`, `/schedule`, and scheduled `manvi serve` daemon wake-ups now serialize per session ID using a shared cross-process file lock (combined with a reference-counted in-process lock) and flush saves synchronously before unlocking, preventing `ConflictError` failures and lost turns when TUI and daemon turns overlap."
+}

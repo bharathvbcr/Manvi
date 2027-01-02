@@ -807,6 +807,11 @@ type harnessHost struct {
 	// saveSession is injected in tests to observe or gate background saves;
 	// nil calls store.Save directly.
 	saveSession func(store *session.Store, storeID string, log *session.Log) (session.SaveReport, error)
+
+	// turnLockHeld is true on temporary hosts (such as daemon scheduled turns)
+	// whose caller already holds the cross-process session turn lock across
+	// Store.Load through host.Flush.
+	turnLockHeld bool
 }
 
 // sessionStore returns this process's session store for the current state
@@ -2591,6 +2596,12 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string, images
 		return err
 	}
 	defer s.endTurn()
+	sink := h.sinkFor(sessionID)
+	unlock, err := h.lockSessionTurn(ctx, s, sink)
+	if err != nil {
+		return &tui.InputRefusedError{Text: text, Images: images, Err: err}
+	}
+	defer unlock()
 	// A panic in the turn is recovered by the runner and reported as an error,
 	// which leaves the terminal intact; it must not also lose the log. The log
 	// is enqueued and flushed synchronously here on the way past and the panic
@@ -2604,7 +2615,7 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string, images
 	}()
 
 	// Before anything is built on the log: a wake-up may have advanced it.
-	if err := h.reloadIfAdvanced(ctx, s, h.sinkFor(sessionID)); err != nil {
+	if err := h.reloadIfAdvanced(ctx, s, sink); err != nil {
 		return &tui.InputRefusedError{Text: text, Images: images, Err: err}
 	}
 
@@ -2618,7 +2629,6 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string, images
 	before := s.subMeter.ByModel()
 	s.liveUsage.start(s.subMeter.Total())
 
-	sink := h.sinkFor(sessionID)
 	runCtx := withRetryStatus(ctx, sink)
 
 	content := make([]llm.ContentBlock, 0, 1+len(images))
@@ -2642,6 +2652,7 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string, images
 	// called Save: closing the window discarded the whole conversation, and the
 	// resume that the CLI advertises had no counterpart here.
 	h.persistOrSay(s, sink)
+	h.flushSession(s)
 	own := turnUsage(at.provider, at.model, outcome)
 	delegated := s.subMeter.Since(before)
 	if err != nil {
@@ -2732,9 +2743,15 @@ func (h *harnessHost) compactCommand(ctx context.Context, s *tuiSession, session
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	sink := h.sinkFor(sessionID)
+	unlock, err := h.lockSessionTurn(ctx, s, sink)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	// Answered before a provider is attached, so an empty session needs no
 	// credential to be told there is nothing to do.
-	if err := h.reloadIfAdvanced(ctx, s, h.sinkFor(sessionID)); err != nil {
+	if err := h.reloadIfAdvanced(ctx, s, sink); err != nil {
 		return err
 	}
 	if s.log == nil {
@@ -2751,7 +2768,6 @@ func (h *harnessHost) compactCommand(ctx context.Context, s *tuiSession, session
 	if err != nil {
 		return err
 	}
-	sink := h.sinkFor(sessionID)
 	report, outcome, err := loop.Summarize(withRetryStatus(ctx, sink))
 	// Reported and saved whether or not a summary came back: a reply that was
 	// refused was still paid for, and its cost is in the log.
@@ -2759,6 +2775,7 @@ func (h *harnessHost) compactCommand(ctx context.Context, s *tuiSession, session
 		sink.Emit(usageEvent(own, nil))
 	}
 	h.persistOrSay(s, sink)
+	h.flushSession(s)
 	if err != nil {
 		return err
 	}

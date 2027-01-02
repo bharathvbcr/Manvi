@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
@@ -276,22 +277,38 @@ func TestTwoWakeUpsOfOneSessionKeepBothTurns(t *testing.T) {
 }
 
 func TestScheduledTurnFailsWhenItsHistoryCannotBeSaved(t *testing.T) {
-	var rig *scheduledRig
-	rig = newScheduledRig(t, permissionModeAsk, func(turn int) (map[string]any, string) {
+	var sessionID string
+	rig := newScheduledRig(t, permissionModeAsk, func(turn int) (map[string]any, string) {
 		if turn == 2 {
-			// The operator keeps typing in the terminal while the wake-up runs.
-			if err := rig.host.Submit(context.Background(), "S1", "typed meanwhile"); err != nil {
-				t.Errorf("terminal turn: %v", err)
+			// Simulate an out-of-band writer advancing sessions.sqlite directly
+			// so the scheduled turn's Store.Save fails with ConflictError.
+			other := session.NewStore(sessionsDir())
+			defer func() { _ = other.Close() }()
+			log, _, err := other.Load(sessionID)
+			if err != nil {
+				t.Errorf("out-of-band Load: %v", err)
+			} else {
+				if _, err := log.Append(session.UserMessage, session.MessageData{
+					Message: llm.Message{
+						Role:    llm.RoleUser,
+						Content: []llm.ContentBlock{llm.TextBlock{Text: "written out of band"}},
+					},
+				}); err != nil {
+					t.Errorf("out-of-band Append: %v", err)
+				}
+				if _, err := other.Save(sessionID, log); err != nil {
+					t.Errorf("out-of-band Save: %v", err)
+				}
 			}
-			rig.host.Flush()
 		}
 		return sayDone(turn)
 	})
 	sc := rig.schedule(t, "carry on")
+	sessionID = sc.SessionID
 	if err := rig.wake(t, sc); err == nil || !strings.Contains(err.Error(), "not saved") {
 		t.Fatalf("err = %v, want the unsaved turn reported", err)
 	}
-	if got := storedTranscript(t, sc.SessionID); !strings.Contains(got, "typed meanwhile") {
-		t.Errorf("the terminal's turn was overwritten")
+	if got := storedTranscript(t, sc.SessionID); !strings.Contains(got, "written out of band") {
+		t.Errorf("the out-of-band write was overwritten")
 	}
 }
