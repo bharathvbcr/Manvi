@@ -231,6 +231,21 @@ func startConnectionEnvWithHooks(parent context.Context, program string, args []
 	return c, nil
 }
 
+// ErrProcessGroupUnsupported is returned when process-group verification is not
+// supported on the current platform. A caller must treat it as "cannot verify",
+// never as "gone".
+var ErrProcessGroupUnsupported = errors.New("process-group verification is not supported on this platform")
+
+// groupProbe is the structured outcome of probing the agent's process group.
+type groupProbe uint8
+
+const (
+	groupProbeGone groupProbe = iota
+	groupProbePresent
+	groupProbePermDenied
+	groupProbeUnsupported
+)
+
 // probeGroup is groupAlive and signalGroup is proc.KillGroup; tests replace them
 // to stand in for a member that outlives SIGKILL, which a real process cannot be
 // made to do, and to count the signals sent.
@@ -285,8 +300,20 @@ type groupMember struct {
 // and the first listing is the same as before: the last member would have to
 // exit and a stranger's group take the number in between.
 func (c *connection) sweepGroup() {
-	if !probeGroup(c.pid) {
+	switch probeGroup(c.pid) {
+	case groupProbeGone:
 		c.groupGone.Store(true)
+		return
+	case groupProbeUnsupported:
+		return
+	case groupProbePermDenied:
+		// EPERM means at least one member exists that this process may not
+		// signal (for example, a UID-changed descendant hidden from /proc under
+		// hidepid=2). Signal any killable members, and leave membersKnown false
+		// so polling falls back to the fail-closed probe rather than trusting a
+		// snapshot that could omit the hidden member.
+		signalGroup(c.pid)
+		c.membersKnown = false
 		return
 	}
 	before, errBefore := snapshotGroup(c.pid)
@@ -310,15 +337,23 @@ func unionMembers(a, b []groupMember) []groupMember {
 // has a member that is the agent's own. It runs every groupPoll, so it asks about
 // the snapshotted members only (anyMemberInGroup) and never lists the group: the
 // full listing is a /proc scan on Linux and belongs to the two sweep-time
-// snapshots.
-func (c *connection) groupLive() bool {
-	if !probeGroup(c.pid) {
-		return false
+// snapshots. A permission-denied probe (EPERM) is always treated as live even
+// when an earlier snapshot succeeded, closing the hidepid=2 fail-open gap for
+// UID-changed descendants. On platforms without process-group verification it
+// returns ErrProcessGroupUnsupported instead of reporting the group as gone.
+func (c *connection) groupLive() (bool, error) {
+	switch probeGroup(c.pid) {
+	case groupProbeGone:
+		return false, nil
+	case groupProbeUnsupported:
+		return false, ErrProcessGroupUnsupported
+	case groupProbePermDenied:
+		return true, nil
 	}
 	if !c.membersKnown {
-		return true
+		return true, nil
 	}
-	return membersInGroup(c.pid, c.members)
+	return membersInGroup(c.pid, c.members), nil
 }
 
 // reapBudget bounds how long close() waits for the agent to be reaped, and,
@@ -752,16 +787,22 @@ func (c *connection) close() (Exit, error) {
 	gone := time.NewTimer(reapBudget)
 	defer gone.Stop()
 	groupErr := c.awaitGroup(gone.C)
-	result.GroupLive = groupErr != nil
+	result.GroupLive = groupErr != nil && !errors.Is(groupErr, ErrProcessGroupUnsupported)
 	return result, errors.Join(err, groupErr)
 }
 
 // awaitGroup waits, until deadline fires, for the agent's process group, killed
 // by sweepGroup, to have no member. It only probes: nothing is signalled after
-// the agent was reaped except by sweepGroup.
+// the agent was reaped except by sweepGroup. When the platform does not support
+// process-group verification it returns ErrProcessGroupUnsupported immediately
+// without latching groupGone.
 func (c *connection) awaitGroup(deadline <-chan time.Time) error {
 	for !c.groupGone.Load() {
-		if !c.groupLive() {
+		live, err := c.groupLive()
+		if err != nil {
+			return err
+		}
+		if !live {
 			c.groupGone.Store(true)
 			break
 		}
