@@ -54,7 +54,8 @@ const PRELUDE = VERIFY.slice(0, PRELUDE_END + 1).join("\n");
 const VERDICT = VERIFY.slice(VERIFY.findIndex((l) => l.startsWith("VERDICT_REACHED=1"))).join("\n");
 
 const SEGMENTS = {
-  test: segment("Go — test", "Go — module files are tidy"),
+  test: segment("Go — test", "Go — host-plane black-box fault harness"),
+  faultharness: segment("Go — host-plane black-box fault harness", "Go — module files are tidy"),
   surface: segment("Go — module files are tidy", "Rust — format"),
   rust: segment("Rust — format", "Rust — DevCouncil host"),
   commandgate: segment("Command gate — verdicts match what the shell actually writes", "Docs — mermaid blocks parse with the real grammar"),
@@ -221,8 +222,15 @@ exit 0
   node: String.raw`exit 0`,
   bun: String.raw`[ "\${BUN:-ok}" = fail ] && exit 1; exit 0`,
   // Every bench suite: a summary line with its count, and, when asked, the line
-  // a suite prints for a claim it could not check on this host.
+  // a suite prints for a claim it could not check on this host. Also handles
+  // the host-plane fault harness invocation in SEGMENTS.faultharness.
   python3: String.raw`
+if [[ "$1" == *host_plane_fault_harness.py ]]; then
+  [ "\${FAULT_HARNESS:-ok}" = 127 ] && exit 127
+  [ "\${FAULT_HARNESS:-ok}" = fail ] && { echo "fault-harness [kill]: FAIL" >&2; exit 1; }
+  echo "fault-harness [stdio_smoke]: PASS in 1.0ms"
+  exit 0
+fi
 [ "\${BENCH_GAP:-}" = 1 ] && [ "$1" = stress_test.py ] && echo "NOT COVERED: C6 fork denial — no filter here"
 echo "100 passed, 0 failed"
 exit 0
@@ -440,6 +448,28 @@ test("go tool cover failing is not a coverage figure", () => {
   const run = runGate([SEGMENTS.test], ["go"], { GO_COVER_STATUS: "2" });
   assert.notEqual(run.status, 0, run.out);
 });
+
+// ---------------------------------------------------------------- fault harness
+
+test("fault harness: control — healthy build and harness pass and report coverage", () => {
+  const run = runGate([SEGMENTS.faultharness], ["go", "python3"]);
+  assert.equal(run.status, 0, run.out);
+  assert.match(run.out, /covered: host-plane black-box fault harness/);
+  assert.match(run.out, /PASS all gates/);
+});
+
+for (const [env, desc] of [
+  [{ GO_BUILD: "fail" }, "building manvi for the fault harness fails"],
+  [{ FAULT_HARNESS: "fail" }, "the fault harness exits 1"],
+  [{ FAULT_HARNESS: "127" }, "the fault harness exits 127"],
+]) {
+  test(`fault harness: ${desc}`, () => {
+    const run = runGate([SEGMENTS.faultharness], ["go", "python3"], env);
+    assert.notEqual(run.status, 0, run.out);
+    assertNotAPass(run, desc);
+    assert.doesNotMatch(run.out, /covered: host-plane black-box fault harness/, `${desc}: reported fault harness as covered\n${run.out}`);
+  });
+}
 
 // ---------------------------------------------------------------- command gate and docs counts
 
