@@ -60,43 +60,18 @@ func newDaemonClient(socketPath string) *daemonClient {
 	return &daemonClient{socketPath: socketPath}
 }
 
+const (
+	// defaultDaemonCallTimeout exceeds serve.SocketServer's 5s disconnectGrace + 500ms
+	// handover window so a queued client can wait out a draining controller when
+	// the caller did not supply a context deadline.
+	defaultDaemonCallTimeout = 7 * time.Second
+	busyRetryInitialBackoff  = 15 * time.Millisecond
+	busyRetryMaxBackoff      = 200 * time.Millisecond
+)
+
 func (c *daemonClient) call(ctx context.Context, op string, params any, out any) error {
 	if c == nil || c.socketPath == "" {
 		return errors.New("daemon socket path is empty")
-	}
-	var lastErr error
-	for attempt := 0; attempt < 6; attempt++ {
-		err := c.callOnce(ctx, op, params, out)
-		if err == nil {
-			return nil
-		}
-		var srvErr *serve.Error
-		if errors.As(err, &srvErr) && srvErr.Code == serve.ErrControllerBusy {
-			lastErr = err
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(time.Duration(15*(attempt+1)) * time.Millisecond):
-				continue
-			}
-		}
-		return err
-	}
-	return lastErr
-}
-
-func (c *daemonClient) callOnce(ctx context.Context, op string, params any, out any) error {
-	dialer := net.Dialer{Timeout: 2 * time.Second}
-	conn, err := dialer.DialContext(ctx, "unix", c.socketPath)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = conn.Close() }()
-
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
-	} else {
-		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 	}
 
 	var rawParams json.RawMessage
@@ -107,6 +82,72 @@ func (c *daemonClient) callOnce(ctx context.Context, op string, params any, out 
 		}
 		rawParams = b
 	}
+
+	deadline, hasDeadline := ctx.Deadline()
+	if !hasDeadline {
+		deadline = time.Now().Add(defaultDaemonCallTimeout)
+	}
+
+	dialer := net.Dialer{Timeout: 2 * time.Second}
+	conn, err := dialer.DialContext(ctx, "unix", c.socketPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+
+	if err := conn.SetDeadline(deadline); err != nil {
+		return err
+	}
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	defer stopCancel()
+
+	reader := bufio.NewReaderSize(conn, 64<<10)
+	backoff := busyRetryInitialBackoff
+	for {
+		err := c.callOnConn(conn, reader, op, rawParams, out)
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				return ctx.Err()
+			}
+		}
+		var srvErr *serve.Error
+		if !errors.As(err, &srvErr) || srvErr.Code != serve.ErrControllerBusy {
+			return err
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return err
+		}
+		wait := backoff
+		if wait > remaining {
+			wait = remaining
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		if time.Until(deadline) <= 0 {
+			return err
+		}
+		if backoff < busyRetryMaxBackoff {
+			backoff *= 2
+			if backoff > busyRetryMaxBackoff {
+				backoff = busyRetryMaxBackoff
+			}
+		}
+	}
+}
+
+func (c *daemonClient) callOnConn(conn net.Conn, reader *bufio.Reader, op string, rawParams json.RawMessage, out any) error {
 	id := fmt.Sprintf("tui-%d", c.seq.Add(1))
 	line, err := json.Marshal(serve.Request{ID: id, Op: op, Params: rawParams})
 	if err != nil {
@@ -116,7 +157,6 @@ func (c *daemonClient) callOnce(ctx context.Context, op string, params any, out 
 		return fmt.Errorf("write %s: %w", op, err)
 	}
 
-	reader := bufio.NewReaderSize(conn, 64<<10)
 	respLine, err := reader.ReadBytes('\n')
 	if err != nil {
 		return fmt.Errorf("read %s response: %w", op, err)
@@ -181,8 +221,11 @@ func (c *daemonClient) DecideApproval(ctx context.Context, p serve.SessionApprov
 func (c *daemonClient) EnsureDaemon(ctx context.Context) error {
 	if _, err := c.Status(ctx); err == nil {
 		return nil
+	} else if !daemonNotRunning(err) {
+		return err
 	}
 	logPath := serveDaemonLogPath()
+	logOffset := daemonLogOffset(logPath)
 	if err := spawnDetachedServeDaemon(ctx, c.exe, c.socketPath, logPath); err != nil {
 		return err
 	}
@@ -196,7 +239,7 @@ func (c *daemonClient) EnsureDaemon(ctx context.Context) error {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if why := lastLogLine(logPath); why != "" {
+	if why := lastLogLine(logPath, logOffset); why != "" {
 		return fmt.Errorf("manvi serve daemon did not become ready at %s: %s", c.socketPath, why)
 	}
 	return fmt.Errorf("manvi serve daemon did not become ready at %s", c.socketPath)
@@ -205,12 +248,22 @@ func (c *daemonClient) EnsureDaemon(ctx context.Context) error {
 // serveDaemonLogPath is where a daemon this process starts writes its stderr.
 func serveDaemonLogPath() string { return filepath.Join(stateDir(), "serve.log") }
 
+// daemonLogOffset returns the current size of path when it is an existing
+// regular file, or 0 otherwise. Never follows symlinks.
+func daemonLogOffset(path string) int64 {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() < 0 {
+		return 0
+	}
+	return info.Size()
+}
+
 // maxDaemonLogTail bounds how much of the daemon's log is read for its last line.
 const maxDaemonLogTail = 4 << 10
 
-// lastLogLine is the last non-empty line of the daemon's log, safe to print, or
-// "" when there is none to read.
-func lastLogLine(path string) string {
+// lastLogLine is the last non-empty line written to the daemon's log after
+// offset since, safe to print, or "" when there is none to read.
+func lastLogLine(path string, since int64) string {
 	// The writer never follows a link here, so neither does this.
 	if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
 		return ""
@@ -220,8 +273,23 @@ func lastLogLine(path string) string {
 		return ""
 	}
 	defer func() { _ = f.Close() }()
-	if info, err := f.Stat(); err == nil && info.Size() > maxDaemonLogTail {
-		if _, err := f.Seek(-maxDaemonLogTail, io.SeekEnd); err != nil {
+	info, err := f.Stat()
+	if err != nil {
+		return ""
+	}
+	size := info.Size()
+	start := since
+	if start < 0 || size < start {
+		start = 0
+	}
+	if size == start {
+		return ""
+	}
+	if size-start > maxDaemonLogTail {
+		start = size - maxDaemonLogTail
+	}
+	if start > 0 {
+		if _, err := f.Seek(start, io.SeekStart); err != nil {
 			return ""
 		}
 	}
@@ -229,6 +297,10 @@ func lastLogLine(path string) string {
 	if err != nil {
 		return ""
 	}
-	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return ""
+	}
+	lines := strings.Split(trimmed, "\n")
 	return ui.Truncate(strings.TrimSpace(ui.Sanitize(lines[len(lines)-1])), 500)
 }

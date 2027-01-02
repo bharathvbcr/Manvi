@@ -1,0 +1,5 @@
+{
+  "kind": "fixed",
+  "consumers": ["cli", "serve"],
+  "summary": "Keep the TUI daemon client's Unix socket open across E_CONTROLLER_BUSY retries past the controller disconnect grace window, prevent EnsureDaemon from spawning duplicate daemons on live-daemon status errors, and open serve.log in append-only mode with post-spawn tail reporting."
+}
