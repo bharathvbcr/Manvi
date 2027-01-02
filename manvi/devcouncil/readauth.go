@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/Manvi/manvi/internal/secretpath"
 	"github.com/bharathvbcr/Manvi/manvi/internal/winpath"
 )
 
@@ -148,8 +149,11 @@ func hasMalformedSegments(p string) bool {
 // the credential to flag it.
 func (r *Registry) withholdDiff(diff string) (string, []withheldRead) {
 	kept, withheld := policy.WithholdDiff(diff, func(name string) string {
-		if policy.SecretPathSpelling(name) {
+		switch secretpath.Classify(name) {
+		case secretpath.Secret:
 			return string(policy.RuleSecretRead)
+		case secretpath.UnsafeWindowsPath:
+			return ruleOutsideRoot
 		}
 		if len(aliasedPaths(r.deps.Root, []string{name})) > 0 {
 			return ruleAliasedRead
@@ -161,11 +165,14 @@ func (r *Registry) withholdDiff(diff string) (string, []withheldRead) {
 
 // withholdHistoryDiff is withholdDiff for a patch out of history. A name in a
 // past commit says nothing about which file a link count would describe now,
-// so only the secret-path rule applies.
+// so only the secret-path and unsafe-Windows-path rules apply.
 func withholdHistoryDiff(diff string) (string, []withheldRead) {
 	kept, withheld := policy.WithholdDiff(diff, func(name string) string {
-		if policy.SecretPathSpelling(name) {
+		switch secretpath.Classify(name) {
+		case secretpath.Secret:
 			return string(policy.RuleSecretRead)
+		case secretpath.UnsafeWindowsPath:
+			return ruleOutsideRoot
 		}
 		return ""
 	})

@@ -279,3 +279,115 @@ func TestPRReviewRepoPathAndToolsRefuseWindowsAliasesAndDrivePaths(t *testing.T)
 		t.Errorf("devmapClient.Advanced was invoked %d times for refused paths, want 0", devmapClient.calls)
 	}
 }
+
+func TestPRWithholdSecretSectionsAndDevmapFilterWithholdWindowsAliases(t *testing.T) {
+	probePaths := []string{
+		"id_rsa.",
+		"server.pem.",
+		"secrets./token",
+		".aws /credentials",
+		"id_rsa.::$DATA",
+	}
+
+	t.Run("prWithholdSecretSections omits all V3-26 Windows-aliased secret paths", func(t *testing.T) {
+		var sb strings.Builder
+		for i, p := range probePaths {
+			sb.WriteString("diff --git a/" + p + " b/" + p + "\n")
+			sb.WriteString("--- a/" + p + "\n+++ b/" + p + "\n")
+			sb.WriteString("@@ -0,0 +1 @@\n+SECRET_V3_26_" + string(rune('A'+i)) + "\n")
+		}
+		kept, omitted := prWithholdSecretSections(splitPRDiff(sb.String()))
+		if len(kept) != 0 {
+			t.Fatalf("kept = %d (%+v), want 0", len(kept), kept)
+		}
+		if len(omitted) != len(probePaths) {
+			t.Fatalf("omitted = %d (%+v), want %d", len(omitted), omitted, len(probePaths))
+		}
+		for i, p := range probePaths {
+			if omitted[i].Path != p || omitted[i].Reason != PROmitSecretPath {
+				t.Errorf("omitted[%d] = %+v, want {Path:%q Reason:%q}", i, omitted[i], p, PROmitSecretPath)
+			}
+		}
+	})
+
+	t.Run("prWithholdSecretSections reports non-secret unsafe Windows paths as unsafe_path", func(t *testing.T) {
+		diff := "diff --git a/pkg/safe.go b/pkg/safe.go\n" +
+			"--- a/pkg/safe.go\n+++ b/pkg/safe.go\n@@ -1 +1 @@\n-a\n+b\n" +
+			"diff --git a/notes.txt. b/notes.txt.\n" +
+			"--- a/notes.txt.\n+++ b/notes.txt.\n@@ -0,0 +1 @@\n+hello\n"
+		kept, omitted := prWithholdSecretSections(splitPRDiff(diff))
+		if len(kept) != 1 || kept[0].path != "pkg/safe.go" {
+			t.Fatalf("kept = %+v, want only pkg/safe.go", kept)
+		}
+		if len(omitted) != 1 || omitted[0] != (PRFileOmission{Path: "notes.txt.", Reason: PROmitUnsafePath}) {
+			t.Fatalf("omitted = %+v, want [{Path:notes.txt. Reason:unsafe_path}]", omitted)
+		}
+	})
+
+	t.Run("filterSecretPathsValue scrubs V3-26 aliased secret paths without mangling normal DevMap strings", func(t *testing.T) {
+		payload := []byte(`{
+			"id_rsa.": "dropped-key",
+			"items": [
+				"server.pem.",
+				{"path": "secrets./token", "line": 1},
+				{"file_path": ".aws /credentials", "line": 2},
+				{"path": "pkg/ok.go", "qualified_name": "pkg/ok.go::Run", "note": "All checks passed.", "ref": "id_rsa.::$DATA"}
+			]
+		}`)
+		filtered, withheld, err := filterSecretPathsInDevmapJSON(payload)
+		if err != nil {
+			t.Fatalf("filterSecretPathsInDevmapJSON: %v", err)
+		}
+		if withheld != 5 {
+			t.Errorf("withheld = %d, want 5; filtered = %s", withheld, filtered)
+		}
+		for _, leak := range probePaths {
+			if strings.Contains(filtered, leak) {
+				t.Errorf("aliased secret path %q leaked in filtered JSON: %s", leak, filtered)
+			}
+		}
+		if !strings.Contains(filtered, "pkg/ok.go::Run") {
+			t.Errorf("legitimate DevMap qualified_name was wrongly scrubbed: %s", filtered)
+		}
+		if !strings.Contains(filtered, "All checks passed.") {
+			t.Errorf("legitimate prose string ending in period was wrongly scrubbed: %s", filtered)
+		}
+		if !strings.Contains(filtered, "[WITHHELD_SECRET_PATH]") {
+			t.Errorf("expected [WITHHELD_SECRET_PATH] marker in filtered JSON: %s", filtered)
+		}
+	})
+
+	t.Run("review_grep withholds matches on Windows-aliased secret paths", func(t *testing.T) {
+		matches := make([]dcgrep.Match, 0, len(probePaths)+1)
+		matches = append(matches, dcgrep.Match{Path: "pkg/foo.go", LineNumber: 1, Line: "package pkg"})
+		for _, p := range probePaths {
+			matches = append(matches, dcgrep.Match{Path: p, LineNumber: 1, Line: "SECRET_LINE_" + p})
+		}
+		grepClient := &fakePRReviewGrepClient{matches: matches}
+		reg, err := buildPRReviewToolRegistry(bus.New(), prReviewToolDeps{
+			grep:       grepClient,
+			dcScrubber: &dcredact.Scrubber{},
+			allowance:  maxPRReviewToolBytes,
+			atHead:     true,
+		})
+		if err != nil {
+			t.Fatalf("buildPRReviewToolRegistry: %v", err)
+		}
+		args, err := json.Marshal(map[string]any{"pattern": "SECRET"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := reg.Run(context.Background(), tools.Call{Name: toolReviewGrep, Arguments: args})
+		if res.IsError {
+			t.Fatalf("review_grep returned error: %s", res.Text)
+		}
+		if !strings.Contains(res.Text, "dcgrep matches=1 withheld_secret_paths=5") {
+			t.Errorf("unexpected review_grep summary: %s", res.Text)
+		}
+		for _, p := range probePaths {
+			if strings.Contains(res.Text, "SECRET_LINE_"+p) {
+				t.Errorf("review_grep leaked secret match for %q: %s", p, res.Text)
+			}
+		}
+	})
+}
