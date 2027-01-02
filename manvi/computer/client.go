@@ -47,8 +47,6 @@ func SetStderrSink(w io.Writer) (restore func()) {
 const maxResponseBytes = 20 << 20
 const maxRequestBytes = 256 << 10
 const cancelTimeout = 2 * time.Second
-const axSubQueueDepth = 2
-const eventAXObservation = "ax_observation"
 
 type Bounds struct {
 	X      float64 `json:"x"`
@@ -654,30 +652,33 @@ type brokerFrame struct {
 	Result      json.RawMessage `json:"result"`
 	Error       *BrokerError    `json:"error"`
 	Event       string          `json:"event"`
+	Payload     json.RawMessage `json:"payload"`
 	SessionID   string          `json:"session_id"`
 	Epoch       uint64          `json:"epoch"`
 	Observation json.RawMessage `json:"observation"`
-}
-type axSubscription struct {
-	sessionID string
-	ch        chan Observation
-	closed    bool
 }
 type pendingResult struct {
 	response response
 	err      error
 }
 type Client struct {
-	cmd              *exec.Cmd
-	in               io.WriteCloser
-	write            chan struct{}
-	stopOnce         sync.Once
-	stopErr          error
-	mu               sync.Mutex
-	pending          map[string]chan pendingResult
-	sessions         map[string]Session
-	activeSessionID  string
-	axSubs           map[string]*axSubscription
+	cmd             *exec.Cmd
+	in              io.WriteCloser
+	write           chan struct{}
+	stopOnce        sync.Once
+	stopErr         error
+	mu              sync.Mutex
+	pending         map[string]chan pendingResult
+	sessions        map[string]Session
+	activeSessionID string
+	// axSubs holds the one snapshot subscriber of each session, axEventSubs every
+	// metadata subscriber. Both share the broker's single watcher per session.
+	axSubs      map[string]*axSubscription
+	axEventSubs map[uint64]*axSubscriber
+	axNextID    uint64
+	// axOps keeps a last-subscriber unsubscribe_ax from overtaking a new
+	// subscribe_ax for the same watcher.
+	axOps            sync.Mutex
 	closed           bool
 	terminal         error
 	next             atomic.Uint64
@@ -741,8 +742,11 @@ func (c *Client) read(r io.Reader) {
 			break
 		}
 		if frame.Event != "" {
-			if frame.Event == eventAXObservation {
+			switch frame.Event {
+			case eventAXObservation:
 				c.deliverAXObservation(frame.SessionID, frame.Epoch, frame.Observation)
+			case BrokerEventAX:
+				c.deliverAXEvent(frame.Payload)
 			}
 			continue
 		}
@@ -787,97 +791,6 @@ func (c *Client) read(r io.Reader) {
 	c.waitErr = err
 	c.mu.Unlock()
 	close(c.done)
-}
-
-func (c *Client) closeAllAXSubsLocked() {
-	for id, sub := range c.axSubs {
-		if !sub.closed {
-			sub.closed = true
-			close(sub.ch)
-		}
-		delete(c.axSubs, id)
-	}
-}
-
-func (c *Client) closeAXSubLocked(sessionID string) {
-	if sub, ok := c.axSubs[sessionID]; ok {
-		if !sub.closed {
-			sub.closed = true
-			close(sub.ch)
-		}
-		delete(c.axSubs, sessionID)
-	}
-}
-
-func (c *Client) trackSession(s Session) {
-	if s.ID == "" {
-		return
-	}
-	c.mu.Lock()
-	if c.sessions == nil {
-		c.sessions = map[string]Session{}
-	}
-	c.sessions[s.ID] = s
-	c.activeSessionID = s.ID
-	c.mu.Unlock()
-}
-
-func (c *Client) forgetSession(sessionID string) {
-	if sessionID == "" {
-		return
-	}
-	c.mu.Lock()
-	delete(c.sessions, sessionID)
-	if c.activeSessionID == sessionID {
-		c.activeSessionID = ""
-	}
-	c.closeAXSubLocked(sessionID)
-	c.mu.Unlock()
-}
-
-func (c *Client) deliverAXObservation(sessionID string, epoch uint64, raw json.RawMessage) {
-	if sessionID == "" || len(raw) == 0 {
-		return
-	}
-	var o Observation
-	if err := json.Unmarshal(raw, &o); err != nil {
-		return
-	}
-	if err := adoptLegacyWindow(raw, &o); err != nil {
-		return
-	}
-	// Pushed accessibility snapshots never carry screenshots.
-	o.Screenshot = nil
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	sub := c.axSubs[sessionID]
-	sess, hasSess := c.sessions[sessionID]
-	if sub == nil || sub.closed || !hasSess {
-		return
-	}
-	expected := sess.EffectiveSurface()
-	if o.ID == "" || epoch != sess.Epoch || o.Epoch != sess.Epoch || !o.Surface.ValidIdentity() || !expected.SameIdentity(o.Surface) {
-		return
-	}
-	if expected.Kind == SurfaceOSWindow {
-		if o.Surface.WindowID != expected.WindowID || o.Surface.ProcessIdentity != expected.ProcessIdentity {
-			return
-		}
-	}
-	// Strict drop-oldest bounded queue delivery: never block Client.read.
-	select {
-	case sub.ch <- o:
-	default:
-		select {
-		case <-sub.ch:
-		default:
-		}
-		select {
-		case sub.ch <- o:
-		default:
-		}
-	}
 }
 
 // stop breaks a blocked pipe write without waiting for its serialization lock.
@@ -1548,90 +1461,6 @@ func (c *Client) Resume(ctx context.Context, s Session, observationID string) (S
 	s.Epoch = result.Epoch
 	c.trackSession(s)
 	return s, nil
-}
-
-// SubscribeAX subscribes to debounced accessibility-only observation snapshots
-// pushed by the broker for the client's active attached session. It directly
-// satisfies Jarvis's AXUpdateSource interface. On non-macOS platforms the
-// broker returns a structured unsupported_platform BrokerError.
-func (c *Client) SubscribeAX(ctx context.Context) (<-chan Observation, error) {
-	c.mu.Lock()
-	sid := c.activeSessionID
-	sess, ok := c.sessions[sid]
-	c.mu.Unlock()
-	if !ok || sid == "" {
-		return nil, errors.New("no active attached session for AX subscription")
-	}
-	return c.SubscribeAXSession(ctx, sess)
-}
-
-// SubscribeAXSession subscribes to debounced accessibility-only observation
-// snapshots pushed by the broker for session s. Pushed snapshots are delivered
-// on a bounded drop-oldest channel (depth 2) and validated against s's epoch,
-// window ID, and process identity.
-func (c *Client) SubscribeAXSession(ctx context.Context, s Session) (<-chan Observation, error) {
-	if s.ID == "" {
-		return nil, errors.New("session ID required for AX subscription")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	sub := &axSubscription{
-		sessionID: s.ID,
-		ch:        make(chan Observation, axSubQueueDepth),
-	}
-	c.mu.Lock()
-	if c.closed {
-		err := c.terminal
-		c.mu.Unlock()
-		return nil, err
-	}
-	if c.sessions == nil {
-		c.sessions = map[string]Session{}
-	}
-	if c.axSubs == nil {
-		c.axSubs = map[string]*axSubscription{}
-	}
-	c.sessions[s.ID] = s
-	c.activeSessionID = s.ID
-	c.closeAXSubLocked(s.ID)
-	c.axSubs[s.ID] = sub
-	c.mu.Unlock()
-
-	if _, err := c.Call(ctx, "subscribe_ax", &s, nil); err != nil {
-		c.mu.Lock()
-		if c.axSubs[s.ID] == sub {
-			c.closeAXSubLocked(s.ID)
-		}
-		c.mu.Unlock()
-		return nil, err
-	}
-
-	go func() {
-		select {
-		case <-ctx.Done():
-			c.mu.Lock()
-			current := c.axSubs[s.ID] == sub
-			if current {
-				c.closeAXSubLocked(s.ID)
-			}
-			closed := c.closed
-			latest, hasLatest := c.sessions[s.ID]
-			c.mu.Unlock()
-			if current && !closed {
-				unsubSess := s
-				if hasLatest {
-					unsubSess = latest
-				}
-				unsubCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), cancelTimeout)
-				_, _ = c.Call(unsubCtx, "unsubscribe_ax", &unsubSess, nil)
-				stop()
-			}
-		case <-c.done:
-		}
-	}()
-
-	return sub.ch, nil
 }
 
 // HumanAct records an action a person took, over the broker's human_act

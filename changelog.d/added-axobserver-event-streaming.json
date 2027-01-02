@@ -1,0 +1,5 @@
+{
+  "kind": "added",
+  "consumers": ["jarvis"],
+  "summary": "Added supervised macOS AXObserver push updates (`subscribe_ax` / `unsubscribe_ax`) to the desktop broker. Each notification is sent at once as a metadata-only `ax_event` frame (`Client.SubscribeAXEvents`), and a settled burst is followed by one accessibility-only `ax_observation` snapshot without screenshots or secure values (`Client.SubscribeAX`, `Client.SubscribeAXSession`)."
+}

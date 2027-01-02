@@ -5,20 +5,21 @@ use crate::region_delta::{CAPABILITY_SCREEN_DELTA, RegionDelta};
 use desktop_core::err as error;
 use desktop_core::ocr::{accessibility_nodes, click_target};
 use desktop_core::{
-    Action, Attach, AxWatcherEvent, Bounds, Delivery, DesktopError, Effect, InputStamp,
-    MAX_PUSH_OBSERVATION_BYTES, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES,
-    OCR_TEXT_SOURCE, Observation, ObservationEvent, ObservationMode, OverlayCommand, OverlayVerb,
-    PreviousObservation, Receipt, Request, ResolvedTarget, Response, Result, SandboxManifest,
-    Selector, SessionMode, Surface, VisualAnchor, VisualMatch, Window, WorkerRequest, elapsed_ms,
-    is_guide_op, now_ms, resolve, resolve_script_invocation, resolve_visual, state_fingerprint,
+    AXEvent, AXEventKind, AXWatcherFrame, Action, Attach, Bounds, BrokerEvent, Delivery,
+    DesktopError, Effect, InputStamp, MAX_PUSH_OBSERVATION_BYTES, MAX_REQUEST_BYTES,
+    MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, OCR_TEXT_SOURCE, Observation, ObservationEvent,
+    ObservationMode, OverlayCommand, OverlayVerb, PreviousObservation, Receipt, Request,
+    ResolvedTarget, Response, Result, SandboxManifest, Selector, SessionMode, Surface,
+    VisualAnchor, VisualMatch, Window, WorkerRequest, elapsed_ms, is_guide_op, now_ms, resolve,
+    resolve_script_invocation, resolve_visual, state_fingerprint,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::{self, BufRead, BufReader, Write},
-    process::{Command, Stdio},
-    sync::mpsc,
+    process::{ChildStdin, Command, Stdio},
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -30,7 +31,10 @@ const MAX_HELPERS: usize = 4;
 const AX_QUIET_WINDOW: Duration = Duration::from_millis(50);
 const AX_SHEET_GRACE_WINDOW: Duration = Duration::from_millis(250);
 const AX_MAX_WAIT: Duration = Duration::from_millis(350);
+/// How long the broker waits for an AX watcher helper's startup handshake.
 const AX_WATCHER_READY_TIMEOUT: Duration = Duration::from_secs(3);
+/// Maximum buffered AX events per session before dropping the oldest unread event.
+const AX_EVENT_QUEUE_CAP: usize = 64;
 const AX_PUSH_QUEUE_CAPACITY: usize = 2;
 
 /// One helper process that answers requests one after another. A driver thread
@@ -209,12 +213,12 @@ struct AxDebounceState {
 }
 
 impl AxDebounceState {
-    fn record(&mut self, notification: &str, now: Instant) {
+    fn record(&mut self, kind: AXEventKind, now: Instant) {
         if self.first_event_at.is_none() {
             self.first_event_at = Some(now);
         }
         self.last_event_at = Some(now);
-        if matches!(notification, "AXWindowCreated" | "AXSheetCreated") {
+        if kind.is_sheet_or_window() {
             self.sheet_or_window = true;
         }
     }
@@ -281,51 +285,66 @@ impl BoundedPushQueue {
 
 /// Names the test function that stands in for `manvi-desktop ax-watcher`.
 #[cfg(test)]
-static TEST_AX_WATCHER_FIXTURE: std::sync::Mutex<Option<&'static str>> =
-    std::sync::Mutex::new(None);
+static TEST_AX_WATCHER_FIXTURE: Mutex<Option<&'static str>> = Mutex::new(None);
 
-/// Supervised accessibility observer subprocess for one session. Dropping this
-/// closes its stdin pipe, kills, and reaps the child process.
+/// Supervised child process streaming lightweight accessibility change frames
+/// for one attached session PID. Dropping it closes stdin and kills/reaps the
+/// child via [`SupervisedChild`].
 struct AxWatcherProcess {
-    _stdin: std::process::ChildStdin,
-    _child: SupervisedChild,
+    _stdin: Option<ChildStdin>,
+    child: SupervisedChild,
+    queue: Arc<Mutex<VecDeque<AXEvent>>>,
 }
 
 impl AxWatcherProcess {
-    fn start(session_id: String, target_pid: u32, tx: mpsc::SyncSender<Event>) -> Result<Self> {
+    fn start(
+        session_id: String,
+        epoch: u64,
+        pid: u32,
+        tx: mpsc::SyncSender<Event>,
+    ) -> Result<Self> {
         #[cfg(test)]
         let fixture = *TEST_AX_WATCHER_FIXTURE.lock().unwrap();
         #[cfg(not(test))]
         let fixture: Option<&'static str> = None;
 
-        if !cfg!(target_os = "macos") && fixture.is_none() {
-            return Err(error(
-                "unsupported_platform",
-                "Accessibility push watcher is only supported on macOS",
-            ));
-        }
-
-        let exe = std::env::current_exe()
-            .map_err(|e| DesktopError::new("helper_start", e.to_string()))?;
-        let mut command = Command::new(exe);
-        let ready_sentinel = if let Some(test_name) = fixture {
-            command
-                .args(["--exact", test_name, "--nocapture"])
-                .env("MANVI_TEST_AX_WATCHER", "1");
-            Some("MANVI_AX_WATCHER_READY")
+        let (command, ready_sentinel) = if let Some(test_name) = fixture {
+            let exe = std::env::current_exe()
+                .map_err(|e| DesktopError::new("helper_start", e.to_string()))?;
+            let mut cmd = Command::new(exe);
+            cmd.args(["--exact", test_name, "--nocapture"])
+                .env("MANVI_TEST_AX_WATCHER", "1")
+                .env("MANVI_TEST_AX_PID", pid.to_string());
+            (cmd, Some("MANVI_AX_FIXTURE_READY"))
         } else {
-            command
-                .arg("ax-watcher")
-                .arg(std::process::id().to_string())
-                .arg(target_pid.to_string());
-            None
+            #[cfg(target_os = "macos")]
+            {
+                let exe = std::env::current_exe()
+                    .map_err(|e| DesktopError::new("helper_start", e.to_string()))?;
+                let mut cmd = Command::new(exe);
+                cmd.arg("ax-watcher")
+                    .arg(std::process::id().to_string())
+                    .arg(pid.to_string());
+                (cmd, None)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (&session_id, epoch, pid, &tx);
+                return Err(error(
+                    "unsupported_platform",
+                    "AXObserver push notifications are only supported on macOS",
+                ));
+            }
         };
-        Self::spawn(command, session_id, tx, ready_sentinel)
+
+        Self::spawn(command, session_id, epoch, pid, tx, ready_sentinel)
     }
 
     fn spawn(
         mut command: Command,
         session_id: String,
+        epoch: u64,
+        pid: u32,
         tx: mpsc::SyncSender<Event>,
         ready_sentinel: Option<&'static str>,
     ) -> Result<Self> {
@@ -338,73 +357,96 @@ impl AxWatcherProcess {
                 .spawn()
                 .map_err(|e| DesktopError::new("helper_start", e.to_string()))?,
         )?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| error("helper_start", "Missing AX watcher input pipe"))?;
+        let stdin = child.stdin.take();
         let stdout = child
             .stdout
             .take()
             .ok_or_else(|| error("helper_start", "Missing AX watcher output pipe"))?;
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
+        let queue = Arc::new(Mutex::new(VecDeque::with_capacity(AX_EVENT_QUEUE_CAP)));
+        let reader_queue = Arc::clone(&queue);
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<()>>(1);
+
         thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             if let Some(sentinel) = ready_sentinel {
+                let mut saw = false;
                 while let Ok(Some(line)) = read_bounded(&mut reader, MAX_REQUEST_BYTES) {
                     if std::str::from_utf8(&line).map(str::trim) == Ok(sentinel) {
+                        saw = true;
                         break;
                     }
                 }
-            }
-            let mut signalled_ready = false;
-            while let Ok(Some(line)) = read_bounded(&mut reader, MAX_REQUEST_BYTES) {
-                if let Ok(ev) = serde_json::from_slice::<AxWatcherEvent>(&line) {
-                    match ev {
-                        AxWatcherEvent::Ready => {
-                            if !signalled_ready {
-                                signalled_ready = true;
-                                let _ = ready_tx.send(Ok(()));
-                            }
-                        }
-                        AxWatcherEvent::AxNotification { notification } => {
-                            if !signalled_ready {
-                                signalled_ready = true;
-                                let _ = ready_tx.send(Ok(()));
-                            }
-                            // Non-blocking: rapid bursts coalesce without stalling the watcher.
-                            let _ = tx.try_send(Event::AxNotification {
-                                session_id: session_id.clone(),
-                                notification,
-                            });
-                        }
-                    }
-                } else if !signalled_ready
-                    && let Ok(resp) = serde_json::from_slice::<Response>(&line)
-                    && let Some(e) = resp.error
-                {
-                    signalled_ready = true;
-                    let _ = ready_tx.send(Err(e));
-                    break;
+                if !saw {
+                    let _ = init_tx.send(Err(error(
+                        "helper_exit",
+                        "AX watcher exited before ready sentinel",
+                    )));
+                    return;
                 }
             }
-            if !signalled_ready {
-                let _ = ready_tx.send(Err(error(
-                    "ax_watcher_exit",
-                    "Accessibility watcher exited before becoming ready",
-                )));
+            let handshake = match read_bounded(&mut reader, MAX_REQUEST_BYTES) {
+                Ok(Some(bytes)) => match serde_json::from_slice::<Response>(&bytes) {
+                    Ok(resp) if resp.ok => Ok(()),
+                    Ok(resp) => Err(resp.error.unwrap_or_else(|| {
+                        error("helper_protocol", "AX watcher failed without error detail")
+                    })),
+                    Err(e) => Err(DesktopError::new("helper_protocol", e.to_string())),
+                },
+                Ok(None) => Err(error("helper_exit", "AX watcher exited during startup")),
+                Err(e) => Err(DesktopError::new("helper_transport", e.to_string())),
+            };
+            let ok = handshake.is_ok();
+            if init_tx.send(handshake).is_err() || !ok {
+                return;
+            }
+            while let Ok(Some(bytes)) = read_bounded(&mut reader, MAX_REQUEST_BYTES) {
+                let Ok(frame) = serde_json::from_slice::<AXWatcherFrame>(&bytes) else {
+                    continue;
+                };
+                let event = AXEvent {
+                    session_id: session_id.clone(),
+                    epoch,
+                    pid,
+                    kind: frame.kind,
+                    seq: frame.seq,
+                    timestamp_ms: frame.timestamp_ms,
+                };
+                if let Ok(mut guard) = reader_queue.lock() {
+                    if guard.len() >= AX_EVENT_QUEUE_CAP {
+                        guard.pop_front();
+                    }
+                    guard.push_back(event);
+                }
+                let _ = tx.try_send(Event::AxReady);
             }
         });
-        match ready_rx.recv_timeout(AX_WATCHER_READY_TIMEOUT) {
+
+        match init_rx.recv_timeout(AX_WATCHER_READY_TIMEOUT) {
             Ok(Ok(())) => Ok(Self {
                 _stdin: stdin,
-                _child: child,
+                child,
+                queue,
             }),
             Ok(Err(e)) => Err(e),
-            Err(_) => Err(error(
-                "ax_watcher_timeout",
-                "Accessibility watcher did not become ready in time",
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(error(
+                "helper_timeout",
+                "AX watcher did not complete startup handshake",
             )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(error("helper_exit", "AX watcher stopped during startup"))
+            }
         }
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn drain_events(&self) -> Vec<AXEvent> {
+        let Ok(mut guard) = self.queue.lock() else {
+            return Vec::new();
+        };
+        guard.drain(..).collect()
     }
 }
 
@@ -451,10 +493,7 @@ enum Event {
     Request(Request),
     Invalid(DesktopError),
     Done(String, Result<Value>),
-    AxNotification {
-        session_id: String,
-        notification: String,
-    },
+    AxReady,
     AxCaptureDone(String, Result<Value>),
     Eof,
 }
@@ -483,7 +522,7 @@ fn output(response: Response) -> Result<()> {
 /// Emits one unsolicited observation event frame if its serialized payload fits
 /// strictly within [`MAX_PUSH_OBSERVATION_BYTES`]; oversized snapshots are
 /// dropped rather than risking a client scanner buffer failure.
-fn output_event(event: ObservationEvent) -> Result<bool> {
+fn output_observation_event(event: ObservationEvent) -> Result<bool> {
     let mut bytes = serde_json::to_vec(&event)
         .map_err(|e| DesktopError::new("serialization", e.to_string()))?;
     if bytes.len() > MAX_PUSH_OBSERVATION_BYTES || bytes.len() >= MAX_RESPONSE_BYTES {
@@ -497,6 +536,40 @@ fn output_event(event: ObservationEvent) -> Result<bool> {
         .and_then(|()| writer.flush())
         .map_err(|e| DesktopError::new("transport", e.to_string()))?;
     Ok(true)
+}
+fn output_event(event: BrokerEvent) -> Result<()> {
+    let mut bytes = serde_json::to_vec(&event)
+        .map_err(|e| DesktopError::new("serialization", e.to_string()))?;
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        return Ok(());
+    }
+    bytes.push(b'\n');
+    let stdout = io::stdout();
+    let mut writer = stdout.lock();
+    writer
+        .write_all(&bytes)
+        .and_then(|()| writer.flush())
+        .map_err(|e| DesktopError::new("transport", e.to_string()))
+}
+/// Takes every session's queued watcher events. Each one is written at once as a
+/// metadata-only `ax_event` frame, and also arms the debounced semantic capture
+/// that is later pushed as an `ax_observation` frame.
+fn drain_ax_events(sessions: &mut HashMap<String, Session>) -> Result<()> {
+    for session in sessions.values_mut() {
+        if session.paused {
+            continue;
+        }
+        let Some(watcher) = &session.ax_watcher else {
+            continue;
+        };
+        for ev in watcher.drain_events() {
+            if ev.epoch == session.epoch {
+                session.ax_debounce.record(ev.kind, Instant::now());
+                output_event(BrokerEvent::ax_event(ev)?)?;
+            }
+        }
+    }
+    Ok(())
 }
 fn read_bounded<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Option<Vec<u8>>> {
     let mut result = Vec::new();
@@ -697,11 +770,7 @@ pub fn run() -> Result<()> {
                 .and_then(|pid| pid.parse().ok())
                 .ok_or_else(|| error("invalid_pid", "Native AX watcher requires a target PID"))?;
             watch_parent(broker_pid)?;
-            if let Err(e) = run_ax_watcher_platform(target_pid) {
-                let _ = output(Response::failure("ax-watcher", e.clone()));
-                return Err(e);
-            }
-            Ok(())
+            run_ax_watcher_platform(target_pid)
         }
         Some("probe") => {
             let value = platform(WorkerRequest {
@@ -1124,15 +1193,26 @@ fn dispatch(
                 "Cannot subscribe to AX updates while automation is paused",
             ));
         }
-        if session.ax_watcher.is_none() {
-            let watcher =
-                AxWatcherProcess::start(session_id.clone(), session.window.pid, tx.clone())?;
+        // Reuse a live watcher; one that died is replaced, not reported as live.
+        let alive = session
+            .ax_watcher
+            .as_mut()
+            .is_some_and(AxWatcherProcess::is_alive);
+        if !alive {
+            session.ax_watcher = None;
+            let watcher = AxWatcherProcess::start(
+                session_id.clone(),
+                session.epoch,
+                session.window.pid,
+                tx.clone(),
+            )?;
             session.ax_watcher = Some(watcher);
             session.ax_debounce.clear();
             session.ax_capture_deferred = false;
         }
         return Ok(Some(json!({
             "subscribed": true,
+            "pid": session.window.pid,
             "session_id": session_id,
             "epoch": session.epoch,
         })));
@@ -2183,17 +2263,8 @@ fn serve() -> Result<()> {
                     )?;
                 }
             }
-            Ok(Event::AxNotification {
-                session_id,
-                notification,
-            }) => {
-                if let Some(session) = sessions.get_mut(&session_id)
-                    && session.ax_watcher.is_some()
-                    && !session.paused
-                {
-                    session.ax_debounce.record(&notification, Instant::now());
-                }
-            }
+            // The drain below takes the queued events on every turn.
+            Ok(Event::AxReady) => {}
             Ok(Event::AxCaptureDone(id, result)) => {
                 if let Some(mut op) = ax_pending.remove(&id) {
                     let _ = terminate(&mut op.worker.child);
@@ -2224,6 +2295,7 @@ fn serve() -> Result<()> {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
+        drain_ax_events(&mut sessions)?;
 
         // Trigger settled debounced AX semantic captures without competing with
         // foreground act/observe operations.
@@ -2300,7 +2372,7 @@ fn serve() -> Result<()> {
         // Flush at most one queued pushed observation per loop turn so RPC
         // replies always take priority and never suffer head-of-line blocking.
         if let Some(event) = push_queue.pop() {
-            let _ = output_event(event)?;
+            let _ = output_observation_event(event)?;
         }
     }
     Ok(())
@@ -4589,32 +4661,38 @@ mod tests {
         assert!(d.deadline().is_none());
 
         // Regular notification: 50ms quiet window.
-        d.record("AXValueChanged", t0);
+        d.record(AXEventKind::ValueChanged, t0);
         assert_eq!(d.deadline(), Some(t0 + Duration::from_millis(50)));
         assert!(!d.take_ready(t0 + Duration::from_millis(49)));
         // Another notification at +30ms slides the quiet window to +80ms.
-        d.record("AXFocusedUIElementChanged", t0 + Duration::from_millis(30));
+        d.record(
+            AXEventKind::FocusedElementChanged,
+            t0 + Duration::from_millis(30),
+        );
         assert_eq!(d.deadline(), Some(t0 + Duration::from_millis(80)));
         assert!(!d.take_ready(t0 + Duration::from_millis(79)));
         assert!(d.take_ready(t0 + Duration::from_millis(80)));
         assert!(d.deadline().is_none());
 
         // Sheet/window creation notification: 250ms grace window.
-        d.record("AXSheetCreated", t0);
+        d.record(AXEventKind::SheetCreated, t0);
         assert_eq!(d.deadline(), Some(t0 + Duration::from_millis(250)));
         assert!(!d.take_ready(t0 + Duration::from_millis(249)));
         assert!(d.take_ready(t0 + Duration::from_millis(250)));
 
         // Window creation followed by value change at +150ms caps at 350ms max wait.
-        d.record("AXWindowCreated", t0);
-        d.record("AXValueChanged", t0 + Duration::from_millis(150));
+        d.record(AXEventKind::WindowCreated, t0);
+        d.record(AXEventKind::ValueChanged, t0 + Duration::from_millis(150));
         assert_eq!(d.deadline(), Some(t0 + Duration::from_millis(350)));
         assert!(!d.take_ready(t0 + Duration::from_millis(349)));
         assert!(d.take_ready(t0 + Duration::from_millis(350)));
 
         // Sustained rapid burst every 20ms still caps at 350ms from first event.
         for step in 0..20 {
-            d.record("AXValueChanged", t0 + Duration::from_millis(step * 20));
+            d.record(
+                AXEventKind::ValueChanged,
+                t0 + Duration::from_millis(step * 20),
+            );
         }
         assert_eq!(d.deadline(), Some(t0 + Duration::from_millis(350)));
         assert!(d.take_ready(t0 + Duration::from_millis(350)));
@@ -4687,6 +4765,7 @@ mod tests {
         let err = dispatch_without_helper(&req, &mut sessions).unwrap_err();
         assert_eq!(err.code, "unsupported_platform");
         assert_eq!(err.delivery, Delivery::NotSent);
+        assert!(sessions["session"].ax_watcher.is_none());
     }
 
     #[cfg(unix)]
@@ -4696,9 +4775,9 @@ mod tests {
             let mut cmd = Command::new("sh");
             cmd.args([
                 "-c",
-                r#"printf '{"event":"ready"}\n'; printf '{"event":"ax_notification","notification":"AXValueChanged"}\n'; while read -r _; do :; done"#,
+                r#"printf '{"id":"ax-watcher","ok":true,"result":{"ready":true}}\n'; printf '{"kind":"value_changed","seq":1,"timestamp_ms":1}\n'; while read -r _; do :; done"#,
             ]);
-            AxWatcherProcess::spawn(cmd, "session".into(), tx, None).unwrap()
+            AxWatcherProcess::spawn(cmd, "session".into(), 1, 1, tx, None).unwrap()
         };
 
         // 1. Unsubscribe drops watcher and clears debounce state.
@@ -4709,16 +4788,18 @@ mod tests {
             .get_mut("session")
             .unwrap()
             .ax_debounce
-            .record("AXValueChanged", Instant::now());
+            .record(AXEventKind::ValueChanged, Instant::now());
         // Verify notification arrived from watcher subprocess.
         let ev = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(matches!(
-            ev,
-            Event::AxNotification {
-                ref session_id,
-                ref notification
-            } if session_id == "session" && notification == "AXValueChanged"
-        ));
+        assert!(matches!(ev, Event::AxReady));
+        let events = sessions["session"]
+            .ax_watcher
+            .as_ref()
+            .unwrap()
+            .drain_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].session_id, "session");
+        assert_eq!(events[0].kind, AXEventKind::ValueChanged);
         let unsub = Request {
             id: "unsub-1".into(),
             op: "unsubscribe_ax".into(),
@@ -4762,5 +4843,210 @@ mod tests {
         };
         dispatch_without_helper(&detach, &mut sessions).unwrap();
         assert!(!sessions.contains_key("session"));
+    }
+
+    #[test]
+    fn ax_watcher_fixture_process() {
+        if std::env::var_os("MANVI_TEST_AX_WATCHER").is_none() {
+            return;
+        }
+        println!("MANVI_AX_FIXTURE_READY");
+        let ready = Response::success("ax-watcher", json!({"ready": true}));
+        println!("{}", serde_json::to_string(&ready).unwrap());
+        let events = [
+            AXWatcherFrame {
+                kind: desktop_core::AXEventKind::FocusedElementChanged,
+                seq: 1,
+                timestamp_ms: 1001,
+            },
+            AXWatcherFrame {
+                kind: desktop_core::AXEventKind::SheetCreated,
+                seq: 2,
+                timestamp_ms: 1002,
+            },
+        ];
+        for frame in events {
+            println!("{}", serde_json::to_string(&frame).unwrap());
+        }
+        // Stay alive until broker closes stdin on unsubscribe/detach/exit.
+        let mut line = String::new();
+        let _ = io::stdin().read_line(&mut line);
+    }
+
+    #[test]
+    fn subscribe_ax_streams_events_and_tears_down_on_unsubscribe_and_detach() {
+        let _guard = CHILD_FIXTURE_LOCK.lock().unwrap();
+        struct ResetFixture;
+        impl Drop for ResetFixture {
+            fn drop(&mut self) {
+                *TEST_AX_WATCHER_FIXTURE.lock().unwrap() = None;
+            }
+        }
+        *TEST_AX_WATCHER_FIXTURE.lock().unwrap() =
+            Some("broker::tests::ax_watcher_fixture_process");
+        let _reset = ResetFixture;
+
+        let (mut sessions, _) = fixture();
+        let mut pending = HashMap::new();
+        let (tx, rx) = mpsc::sync_channel(16);
+
+        let sub_req = Request {
+            id: "sub-1".into(),
+            op: "subscribe_ax".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload: Value::Null,
+        };
+        let reply = dispatch(
+            &sub_req,
+            &mut sessions,
+            &mut pending,
+            &tx,
+            &mut 0,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(reply["subscribed"], json!(true));
+        assert_eq!(reply["pid"], json!(1));
+        let first_pid = sessions["session"].ax_watcher.as_ref().unwrap().child.id();
+
+        // Idempotent subscribe reuses the existing watcher child.
+        let sub_req2 = Request {
+            id: "sub-2".into(),
+            ..sub_req.clone()
+        };
+        let reply2 = dispatch(
+            &sub_req2,
+            &mut sessions,
+            &mut pending,
+            &tx,
+            &mut 0,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(reply2["subscribed"], json!(true));
+        assert_eq!(
+            sessions["session"].ax_watcher.as_ref().unwrap().child.id(),
+            first_pid
+        );
+
+        // Wait for the watcher's pushed frames to arrive via Event::AxReady.
+        let mut collected = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while collected.len() < 2 && Instant::now() < deadline {
+            let _ = rx.recv_timeout(Duration::from_millis(20));
+            if let Some(watcher) = &sessions["session"].ax_watcher {
+                collected.extend(watcher.drain_events());
+            }
+        }
+        assert_eq!(collected.len(), 2);
+        assert_eq!(collected[0].session_id, "session");
+        assert_eq!(collected[0].epoch, 1);
+        assert_eq!(collected[0].pid, 1);
+        assert_eq!(
+            collected[0].kind,
+            desktop_core::AXEventKind::FocusedElementChanged
+        );
+        assert_eq!(collected[0].seq, 1);
+        assert_eq!(collected[1].kind, desktop_core::AXEventKind::SheetCreated);
+        assert_eq!(collected[1].seq, 2);
+
+        // Verify BrokerEvent envelope encoding.
+        let env = BrokerEvent::ax_event(collected[0].clone()).unwrap();
+        assert_eq!(env.event, "ax_event");
+        assert_eq!(env.payload["kind"], json!("focused_element_changed"));
+
+        // Explicit unsubscribe tears down watcher.
+        let unsub_req = Request {
+            id: "unsub-1".into(),
+            op: "unsubscribe_ax".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload: Value::Null,
+        };
+        let unsub_reply = dispatch(
+            &unsub_req,
+            &mut sessions,
+            &mut pending,
+            &tx,
+            &mut 0,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(unsub_reply["subscribed"], json!(false));
+        assert!(sessions["session"].ax_watcher.is_none());
+
+        // Re-subscribe, then detach must tear down watcher automatically.
+        let sub_req3 = Request {
+            id: "sub-3".into(),
+            ..sub_req
+        };
+        let _ = dispatch(
+            &sub_req3,
+            &mut sessions,
+            &mut pending,
+            &tx,
+            &mut 0,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(sessions["session"].ax_watcher.is_some());
+
+        let detach_req = Request {
+            id: "detach-1".into(),
+            op: "detach".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload: Value::Null,
+        };
+        let _ = dispatch(
+            &detach_req,
+            &mut sessions,
+            &mut pending,
+            &tx,
+            &mut 0,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!sessions.contains_key("session"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_notification_is_forwarded_and_arms_the_debounced_capture() {
+        let (mut sessions, _) = fixture();
+        let (tx, rx) = mpsc::sync_channel(8);
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            r#"printf '{"id":"ax-watcher","ok":true,"result":{"ready":true}}\n'; printf '{"kind":"sheet_created","seq":1,"timestamp_ms":1}\n'; while read -r _; do :; done"#,
+        ]);
+        let session = sessions.get_mut("session").unwrap();
+        session.ax_watcher =
+            Some(AxWatcherProcess::spawn(cmd, "session".into(), 1, 1, tx, None).unwrap());
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Event::AxReady
+        ));
+        drain_ax_events(&mut sessions).unwrap();
+        let session = &sessions["session"];
+        assert!(session.ax_debounce.deadline().is_some());
+        assert!(session.ax_debounce.sheet_or_window);
+        assert!(
+            session
+                .ax_watcher
+                .as_ref()
+                .unwrap()
+                .drain_events()
+                .is_empty()
+        );
     }
 }
