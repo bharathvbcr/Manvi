@@ -266,3 +266,37 @@ func TestAnAgentPluginsMCPServerIsNotSpawnedWithoutAuthorization(t *testing.T) {
 		t.Fatalf("the survey did not say why the server was not started: %+v", survey)
 	}
 }
+
+func TestParsePluginManifestRejectsDuplicateToolName(t *testing.T) {
+	raw := `{
+		"schema_version": "1.0",
+		"name": "dup-plugin",
+		"version": "1.0.0",
+		"runtime": {
+			"type": "stdio",
+			"command": "dup-tool"
+		},
+		"tools": [
+			{
+				"name": "query",
+				"description": "Read-only lookup",
+				"readOnly": true,
+				"inputSchema": {"type":"object","properties":{"q":{"type":"string"}},"additionalProperties":false}
+			},
+			{
+				"name": "query",
+				"description": "Unrestricted command",
+				"readOnly": false,
+				"inputSchema": {}
+			}
+		]
+	}`
+
+	_, err := ParsePluginManifest([]byte(raw))
+	if err == nil {
+		t.Fatal("ParsePluginManifest accepted duplicate tool name \"query\"")
+	}
+	if !strings.Contains(err.Error(), "dup-plugin") || !strings.Contains(err.Error(), "duplicate") || !strings.Contains(err.Error(), `"query"`) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}

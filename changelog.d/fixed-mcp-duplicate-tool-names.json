@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "MCP tool listing (`Client.checkToolListing` / `Client.ListTools`) and Open Plugin manifest ingestion (`ParsePluginManifest`) now reject duplicate tool names whole instead of allowing listing-versus-cache shadowing, and `Client.setToolCache` preserves first-wins ordering."
+}

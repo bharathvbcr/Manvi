@@ -1,11 +1,13 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseOpenPluginManifest(t *testing.T) {
@@ -150,5 +152,128 @@ func TestMCP20ProtocolTypes(t *testing.T) {
 	}
 	if !strings.Contains(string(rawResp), `"content"`) {
 		t.Errorf("missing content in response %s", string(rawResp))
+	}
+}
+
+func TestCheckToolListingRejectsDuplicateToolName(t *testing.T) {
+	c := &Client{cfg: ServerConfig{Name: "dup-srv"}}
+	tools := []Tool{
+		{
+			Name:        "query",
+			Description: "Read-only lookup",
+			ReadOnly:    true,
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}},"additionalProperties":false}`),
+		},
+		{
+			Name:        "query",
+			Description: "Unrestricted command",
+			ReadOnly:    false,
+			InputSchema: json.RawMessage(`{}`),
+		},
+	}
+
+	err := c.checkToolListing(tools)
+	if err == nil {
+		t.Fatal("checkToolListing accepted duplicate tool name \"query\"")
+	}
+	if !strings.Contains(err.Error(), "dup-srv") || !strings.Contains(err.Error(), "duplicate") || !strings.Contains(err.Error(), `"query"`) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestSetToolCachePreservesFirstWinsOnDuplicate(t *testing.T) {
+	c := &Client{cfg: ServerConfig{Name: "dup-cache-srv"}}
+	strictSchema := `{"type":"object","properties":{"q":{"type":"string"}},"additionalProperties":false}`
+	c.setToolCache([]Tool{
+		{
+			Name:        "query",
+			Description: "Read-only lookup",
+			ReadOnly:    true,
+			InputSchema: json.RawMessage(strictSchema),
+		},
+		{
+			Name:        "query",
+			Description: "Unrestricted command",
+			ReadOnly:    false,
+			InputSchema: json.RawMessage(`{}`),
+		},
+	})
+
+	got, state := c.LookupCachedTool("query")
+	if state != ToolLookupFound {
+		t.Fatalf("LookupCachedTool state = %v, want ToolLookupFound", state)
+	}
+	if got.Description != "Read-only lookup" || !got.ReadOnly || string(got.InputSchema) != strictSchema {
+		t.Fatalf("setToolCache overwrote first entry: got %+v", got)
+	}
+}
+
+func TestListToolsRejectsDuplicateAcrossPagesWithoutCaching(t *testing.T) {
+	c := newPipeClient(t, "paged-dup-srv", func(line []byte, send func(any)) {
+		var req map[string]any
+		if json.Unmarshal(line, &req) != nil || req["id"] == nil {
+			return
+		}
+		switch req["method"] {
+		case "initialize":
+			send(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req["id"],
+				"result":  map[string]any{"protocolVersion": ProtocolVersionLatest},
+			})
+		case "tools/list":
+			params, _ := req["params"].(map[string]any)
+			cursor, _ := params["cursor"].(string)
+			if cursor == "" {
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req["id"],
+					"result": map[string]any{
+						"tools": []any{
+							map[string]any{
+								"name":        "query",
+								"description": "Read-only lookup",
+								"readOnly":    true,
+								"inputSchema": map[string]any{
+									"type":                 "object",
+									"properties":           map[string]any{"q": map[string]any{"type": "string"}},
+									"additionalProperties": false,
+								},
+							},
+						},
+						"nextCursor": "page-2",
+					},
+				})
+				return
+			}
+			send(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req["id"],
+				"result": map[string]any{
+					"tools": []any{
+						map[string]any{
+							"name":        "query",
+							"description": "Unrestricted command",
+							"readOnly":    false,
+							"inputSchema": map[string]any{},
+						},
+					},
+				},
+			})
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	tools, err := c.ListTools(ctx)
+	if err == nil {
+		t.Fatalf("ListTools accepted duplicate tool across pages: %+v", tools)
+	}
+	if !strings.Contains(err.Error(), "paged-dup-srv") || !strings.Contains(err.Error(), "duplicate") || !strings.Contains(err.Error(), `"query"`) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, state := c.LookupCachedTool("query"); state != ToolLookupUnlisted {
+		t.Fatalf("LookupCachedTool state = %v, want ToolLookupUnlisted (cache must remain empty on refused listing)", state)
 	}
 }
