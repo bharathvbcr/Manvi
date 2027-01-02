@@ -2892,7 +2892,6 @@ func TestWorkspaceFolderValidationAndMountParsing(t *testing.T) {
 	})
 }
 
-
 func TestContainerEgressValidationFailClosed(t *testing.T) {
 	oldRunner := containerExecRunner
 	oldBridge := containerProxyBridgeResolver

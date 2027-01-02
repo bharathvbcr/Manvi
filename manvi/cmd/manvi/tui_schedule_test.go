@@ -3,16 +3,20 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/Manvi/manvi/ui/tui"
 )
 
 func TestParseTUIArgsContinue(t *testing.T) {
@@ -280,6 +284,235 @@ func TestScheduleSlashCommandsAndDaemonApprovalRoundTrip(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatalf("timed out waiting for parked turn to receive decision")
+	}
+
+	cancel()
+	<-errCh
+}
+
+func TestSyncDaemonOnceForwardsQuestionChoicesAndMultiSelect(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("socket-served mode needs peer credentials, which only darwin and linux provide")
+	}
+	dir, err := os.MkdirTemp("/tmp", "mvschedq-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	storeDir := filepath.Join(dir, "sessions")
+	store := session.NewStore(storeDir)
+	t.Cleanup(func() { _ = store.Close() })
+
+	sessID, err := session.NewID()
+	if err != nil {
+		t.Fatalf("session.NewID: %v", err)
+	}
+	sessLog := newSessionLog()
+	if _, err := sessLog.Append(session.TurnStart, map[string]string{"prompt": "seed"}); err != nil {
+		t.Fatalf("seed event: %v", err)
+	}
+	if _, err := store.Save(sessID, sessLog); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+
+	type askOutcome struct {
+		answers []devcouncil.QuestionAnswer
+		err     error
+	}
+	outcomeCh := make(chan askOutcome, 4)
+	schedRunner, err := serve.NewScheduleRunner(serve.ScheduleRunnerConfig{
+		Store: store,
+		Exec: func(ctx context.Context, sched session.Schedule, approver ui.Approver) error {
+			asker := devcouncil.ApproverAsker{Approver: approver}
+			var qs []devcouncil.Question
+			switch sched.Prompt {
+			case "ask-both":
+				qs = []devcouncil.Question{
+					{
+						Question:      "Choose release channel",
+						Options:       []string{"canary", "stable"},
+						IsMultiSelect: false,
+					},
+					{
+						Question:      "Choose verification suites",
+						Options:       []string{"unit", "integration", "fuzz"},
+						IsMultiSelect: true,
+					},
+				}
+			case "ask-deny":
+				qs = []devcouncil.Question{
+					{
+						Question: "Deploy now?",
+						Options:  []string{"yes", "no"},
+					},
+				}
+			}
+			answers, askErr := asker.AskQuestions(ctx, qs)
+			outcomeCh <- askOutcome{answers: answers, err: askErr}
+			return askErr
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewScheduleRunner: %v", err)
+	}
+
+	sockDir := filepath.Join(dir, "sock")
+	if err := os.MkdirAll(sockDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sockPath := filepath.Join(sockDir, "serve.sock")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv, err := serve.ListenSocket(ctx, serve.SocketConfig{
+		Path:      sockPath,
+		IdleExit:  10 * time.Second,
+		Scheduler: schedRunner,
+		Options: serve.Options{
+			Modules: []serve.Module{
+				serve.ScheduleModule{Runner: schedRunner},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ListenSocket: %v", err)
+	}
+	if err := schedRunner.Start(ctx); err != nil {
+		t.Fatalf("schedRunner.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = schedRunner.Close() })
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.Serve(ctx)
+	}()
+
+	client := &daemonClient{socketPath: sockPath}
+	deadline := time.Now().Add(3 * time.Second)
+	var readyErr error
+	for time.Now().Before(deadline) {
+		if _, readyErr = client.ListSchedules(ctx, serve.SessionScheduleListParams{}); readyErr == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if readyErr != nil {
+		t.Fatalf("daemon not ready: %v", readyErr)
+	}
+
+	approvalActions := make(chan tui.ActionApprovalRequest, 8)
+	host := &harnessHost{
+		store:         store,
+		storeDir:      storeDir,
+		daemon:        client,
+		noDaemonSpawn: true,
+		sessions: map[string]*tuiSession{
+			"S1": {id: "S1", storeID: sessID, log: sessLog},
+		},
+		daemonPost: func(a tui.Action) {
+			if req, ok := a.(tui.ActionApprovalRequest); ok {
+				approvalActions <- req
+			}
+		},
+	}
+
+	waitForCard := func(t *testing.T) tui.ActionApprovalRequest {
+		t.Helper()
+		waitDeadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(waitDeadline) {
+			host.syncDaemonOnce(ctx)
+			select {
+			case act := <-approvalActions:
+				return act
+			default:
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
+		t.Fatal("timed out waiting for syncDaemonOnce to emit ActionApprovalRequest")
+		return tui.ActionApprovalRequest{}
+	}
+
+	// 1. Single-select and multi-select questions flow through syncDaemonOnce to ApprovalCard and back to AskQuestions.
+	if _, err := client.CreateSchedule(ctx, serve.SessionScheduleCreateParams{
+		SessionID: sessID,
+		Prompt:    "ask-both",
+		RunAt:     time.Now().UTC().Add(15 * time.Millisecond).Format(time.RFC3339Nano),
+	}); err != nil {
+		t.Fatalf("CreateSchedule ask-both: %v", err)
+	}
+
+	q1 := waitForCard(t)
+	if !q1.Request.IsQuestion() {
+		t.Fatalf("first synced request IsQuestion() = false, want true (choices=%v)", q1.Request.Choices)
+	}
+	if !slices.Equal(q1.Request.Choices, []string{"canary", "stable"}) {
+		t.Fatalf("first synced Choices = %v, want [canary stable]", q1.Request.Choices)
+	}
+	if q1.Request.MultiSelect {
+		t.Fatalf("first synced MultiSelect = true, want false")
+	}
+	// Dispatch into a real tui.App to verify the card opens in question mode.
+	app := tui.NewApp(tui.Dark(), nil)
+	app.Dispatch(tui.ActionSessionAdded{ID: "S1", Title: "S1"})
+	app.Dispatch(q1)
+	if card := app.Current().Approval(); card == nil {
+		t.Fatal("expected ApprovalCard to open for first synced question")
+	}
+	q1.Reply <- ui.Decision{Allow: true, Chosen: []string{"stable"}}
+
+	q2 := waitForCard(t)
+	if !q2.Request.IsQuestion() {
+		t.Fatalf("second synced request IsQuestion() = false, want true (choices=%v)", q2.Request.Choices)
+	}
+	if !slices.Equal(q2.Request.Choices, []string{"unit", "integration", "fuzz"}) {
+		t.Fatalf("second synced Choices = %v, want [unit integration fuzz]", q2.Request.Choices)
+	}
+	if !q2.Request.MultiSelect {
+		t.Fatalf("second synced MultiSelect = false, want true")
+	}
+	q2.Reply <- ui.Decision{Allow: true, Chosen: []string{"unit", "fuzz"}}
+
+	select {
+	case out := <-outcomeCh:
+		if out.err != nil {
+			t.Fatalf("AskQuestions ask-both failed: %v", out.err)
+		}
+		if len(out.answers) != 2 {
+			t.Fatalf("len(answers) = %d, want 2", len(out.answers))
+		}
+		if !slices.Equal(out.answers[0].Selected, []string{"stable"}) {
+			t.Fatalf("answer[0].Selected = %v, want [stable]", out.answers[0].Selected)
+		}
+		if !slices.Equal(out.answers[1].Selected, []string{"unit", "fuzz"}) {
+			t.Fatalf("answer[1].Selected = %v, want [unit fuzz]", out.answers[1].Selected)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for ask-both outcome")
+	}
+
+	// 2. Denied parked question stays fail-closed and returns ErrQuestionDeclined.
+	if _, err := client.CreateSchedule(ctx, serve.SessionScheduleCreateParams{
+		SessionID: sessID,
+		Prompt:    "ask-deny",
+		RunAt:     time.Now().UTC().Add(15 * time.Millisecond).Format(time.RFC3339Nano),
+	}); err != nil {
+		t.Fatalf("CreateSchedule ask-deny: %v", err)
+	}
+
+	qDeny := waitForCard(t)
+	if !qDeny.Request.IsQuestion() || !slices.Equal(qDeny.Request.Choices, []string{"yes", "no"}) {
+		t.Fatalf("deny synced request = %+v, want question with [yes no]", qDeny.Request)
+	}
+	qDeny.Reply <- ui.Decision{Allow: false, Reason: "declined in TUI"}
+
+	select {
+	case out := <-outcomeCh:
+		if !errors.Is(out.err, devcouncil.ErrQuestionDeclined) {
+			t.Fatalf("AskQuestions ask-deny err = %v, want ErrQuestionDeclined", out.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for ask-deny outcome")
 	}
 
 	cancel()

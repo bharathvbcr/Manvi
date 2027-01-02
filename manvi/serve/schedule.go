@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -93,18 +94,20 @@ type SessionScheduleCancelResult struct {
 // SessionApproval describes a gated approval request parked by an unattended
 // daemon-resumed turn until an operator attaches via TUI and decides it.
 type SessionApproval struct {
-	ApprovalID string `json:"approval_id"`
-	ScheduleID string `json:"schedule_id"`
-	SessionID  string `json:"session_id"`
-	Rule       string `json:"rule"`
-	Severity   string `json:"severity,omitempty"`
-	Reason     string `json:"reason"`
-	Path       string `json:"path,omitempty"`
-	Subject    string `json:"subject,omitempty"`
-	TaskID     string `json:"task_id,omitempty"`
-	Grantable  bool   `json:"grantable,omitempty"`
-	Diff       string `json:"diff,omitempty"`
-	ParkedAt   string `json:"parked_at"`
+	ApprovalID  string   `json:"approval_id"`
+	ScheduleID  string   `json:"schedule_id"`
+	SessionID   string   `json:"session_id"`
+	Rule        string   `json:"rule"`
+	Severity    string   `json:"severity,omitempty"`
+	Reason      string   `json:"reason"`
+	Path        string   `json:"path,omitempty"`
+	Subject     string   `json:"subject,omitempty"`
+	TaskID      string   `json:"task_id,omitempty"`
+	Grantable   bool     `json:"grantable,omitempty"`
+	Diff        string   `json:"diff,omitempty"`
+	Choices     []string `json:"choices,omitempty"`
+	MultiSelect bool     `json:"multi_select,omitempty"`
+	ParkedAt    string   `json:"parked_at"`
 }
 
 // SessionApprovalsListParams is session.approvals.list's request.
@@ -618,7 +621,9 @@ func (r *ScheduleRunner) ListApprovals(sessionID string) []SessionApproval {
 		if sid != "" && p.info.SessionID != sid {
 			continue
 		}
-		out = append(out, p.info)
+		info := p.info
+		info.Choices = slices.Clone(info.Choices)
+		out = append(out, info)
 	}
 	r.mu.Unlock()
 	sort.Slice(out, func(i, j int) bool {
@@ -694,18 +699,20 @@ func (r *ScheduleRunner) parkApproval(ctx context.Context, sched sessstore.Sched
 		aid = "appr-" + hex.EncodeToString(raw[:])
 	}
 	info := SessionApproval{
-		ApprovalID: aid,
-		ScheduleID: sched.ID,
-		SessionID:  sched.SessionID,
-		Rule:       req.Rule,
-		Severity:   req.Severity,
-		Reason:     req.Reason,
-		Path:       req.Path,
-		Subject:    req.Subject,
-		TaskID:     req.TaskID,
-		Grantable:  req.Grantable,
-		Diff:       req.Diff,
-		ParkedAt:   r.now().UTC().Format(time.RFC3339Nano),
+		ApprovalID:  aid,
+		ScheduleID:  sched.ID,
+		SessionID:   sched.SessionID,
+		Rule:        req.Rule,
+		Severity:    req.Severity,
+		Reason:      req.Reason,
+		Path:        req.Path,
+		Subject:     req.Subject,
+		TaskID:      req.TaskID,
+		Grantable:   req.Grantable,
+		Diff:        req.Diff,
+		Choices:     slices.Clone(req.Choices),
+		MultiSelect: req.MultiSelect,
+		ParkedAt:    r.now().UTC().Format(time.RFC3339Nano),
 	}
 	entry := &parkedApproval{
 		info:  info,

@@ -12325,12 +12325,27 @@
                 "type": "string",
                 "required": true
               },
+              "choices": {
+                "type": "array",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "items": {
+                  "type": "string",
+                  "required": false
+                }
+              },
               "diff": {
                 "type": "string",
                 "required": false,
                 "omitempty": true
               },
               "grantable": {
+                "type": "boolean",
+                "required": false,
+                "omitempty": true
+              },
+              "multi_select": {
                 "type": "boolean",
                 "required": false,
                 "omitempty": true
@@ -12827,12 +12842,27 @@
                 "type": "string",
                 "required": true
               },
+              "choices": {
+                "type": "array",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "items": {
+                  "type": "string",
+                  "required": false
+                }
+              },
               "diff": {
                 "type": "string",
                 "required": false,
                 "omitempty": true
               },
               "grantable": {
+                "type": "boolean",
+                "required": false,
+                "omitempty": true
+              },
+              "multi_select": {
                 "type": "boolean",
                 "required": false,
                 "omitempty": true
@@ -13108,12 +13138,27 @@
                 "type": "string",
                 "required": true
               },
+              "choices": {
+                "type": "array",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "items": {
+                  "type": "string",
+                  "required": false
+                }
+              },
               "diff": {
                 "type": "string",
                 "required": false,
                 "omitempty": true
               },
               "grantable": {
+                "type": "boolean",
+                "required": false,
+                "omitempty": true
+              },
+              "multi_select": {
                 "type": "boolean",
                 "required": false,
                 "omitempty": true
