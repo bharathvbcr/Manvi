@@ -442,24 +442,28 @@ func extractNestedShellScript(tokens []string, dynamic []bool) (string, bool, er
 		if (strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "+")) && len(arg) > 1 {
 			isDash := arg[0] == '-'
 			short := arg[1:]
-			takesArg := false
+			argCount := 0
 			for idx := 0; idx < len(short); idx++ {
 				ch := short[idx]
 				if isDash && ch == 'c' {
 					hasC = true
 				}
 				if ch == 'o' || ch == 'O' {
-					takesArg = true
+					argCount++
 				}
 			}
-			if takesArg && i+1 < len(tokens) {
-				if i+1 < len(dynamic) && dynamic[i+1] {
+			for k := 1; k <= argCount; k++ {
+				if i+k >= len(tokens) {
+					return "", true, fmt.Errorf("missing operand to %s %s", tokens[0], arg)
+				}
+				if i+k < len(dynamic) && dynamic[i+k] {
 					return "", true, fmt.Errorf("dynamic operand to %s %s", tokens[0], arg)
 				}
-				i += 2
-			} else {
-				i++
+				if strings.HasPrefix(tokens[i+k], "-") || strings.HasPrefix(tokens[i+k], "+") {
+					return "", true, fmt.Errorf("missing operand to %s %s (got flag %q)", tokens[0], arg, tokens[i+k])
+				}
 			}
+			i += 1 + argCount
 			continue
 		}
 		break
