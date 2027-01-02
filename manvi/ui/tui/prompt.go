@@ -41,7 +41,7 @@ type Prompt struct {
 	histIdx int
 	// draft holds what was being typed before history browsing started, so
 	// walking off the end of history restores it rather than clearing it.
-	draft string
+	draft undoSnapshot
 
 	// killRing holds text removed by delete-word / delete-line operations.
 	killRing []string
@@ -281,11 +281,7 @@ func (p *Prompt) InsertImage(att ui.ImageAttachment) (string, error) {
 	if name == "" || name == "." || name == "/" {
 		name = "clipboard." + strings.ToLower(ui.ShortMediaType(media))
 	}
-	dims := ""
-	if att.Width > 0 && att.Height > 0 {
-		dims = fmt.Sprintf(" · %dx%d", att.Width, att.Height)
-	}
-	label := fmt.Sprintf("[image: %s%s · %s #%d]", name, dims, ui.FormatByteSize(att.ByteSize), p.imageSeq)
+	label := fmt.Sprintf("[image: %s #%d]", name, p.imageSeq)
 
 	// Add a separating space if needed so adjacent chips stay readable.
 	insert := label + " "
@@ -530,7 +526,7 @@ func (p *Prompt) Clear() {
 	p.cursor = 0
 	p.view.Reset()
 	p.histIdx = len(p.history)
-	p.draft = ""
+	p.draft = undoSnapshot{}
 	// A paste belongs to the text it was made into. Keeping it would expand
 	// the next prompt that merely mentions the chip's words, which re-sends
 	// whatever was pasted, a credential included.
@@ -542,37 +538,50 @@ func (p *Prompt) Clear() {
 	}
 }
 
-func (p *Prompt) saveUndo() {
-	// Every edit starts here, before it changes the buffer, so what this sees
-	// is the buffer as the last edit left it: a chip that edit removed is
-	// forgotten before anything can retype its label.
+func clonePastes(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]string, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func cloneImages(src map[string]ImageChip) map[string]ImageChip {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]ImageChip, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func (p *Prompt) snapshotState() undoSnapshot {
+	// Prune chips absent from the current buffer so deleted chips are never
+	// retained in undo or draft snapshots.
 	if len(p.pastes) > 0 {
 		p.forgetAbsentPastes(string(p.runes))
 	}
 	if len(p.images) > 0 {
 		p.forgetAbsentImages(string(p.runes))
 	}
-	// An empty buffer is the undo target for the first edit, including a whole draft.
-	var pastesCopy map[string]string
-	if len(p.pastes) > 0 {
-		pastesCopy = make(map[string]string, len(p.pastes))
-		for k, v := range p.pastes {
-			pastesCopy[k] = v
-		}
-	}
-	var imagesCopy map[string]ImageChip
-	if len(p.images) > 0 {
-		imagesCopy = make(map[string]ImageChip, len(p.images))
-		for k, v := range p.images {
-			imagesCopy[k] = v
-		}
-	}
-	snapshot := undoSnapshot{
+	return undoSnapshot{
 		runes:  append([]rune(nil), p.runes...),
-		pastes: pastesCopy,
-		images: imagesCopy,
+		pastes: clonePastes(p.pastes),
+		images: cloneImages(p.images),
 	}
-	p.undoStack = append(p.undoStack, snapshot)
+}
+
+func (p *Prompt) saveUndo() {
+	// Every edit starts here, before it changes the buffer, so what this sees
+	// is the buffer as the last edit left it: a chip that edit removed is
+	// forgotten before anything can retype its label.
+	// An empty buffer is the undo target for the first edit, including a whole draft.
+	p.undoStack = append(p.undoStack, p.snapshotState())
 	if len(p.undoStack) > 50 {
 		p.undoStack = p.undoStack[len(p.undoStack)-50:]
 	}
@@ -976,10 +985,12 @@ func (p *Prompt) HistoryPrev() bool {
 		return false
 	}
 	if p.histIdx == len(p.history) {
-		p.draft = p.Value()
+		p.draft = p.snapshotState()
 	}
 	p.histIdx--
 	p.SetValue(p.history[p.histIdx])
+	p.pastes = nil
+	p.images = nil
 	return true
 }
 
@@ -990,11 +1001,25 @@ func (p *Prompt) HistoryNext() bool {
 	}
 	p.histIdx++
 	if p.histIdx == len(p.history) {
-		p.SetValue(p.draft)
+		p.restoreDraft()
 		return true
 	}
 	p.SetValue(p.history[p.histIdx])
+	p.pastes = nil
+	p.images = nil
 	return true
+}
+
+func (p *Prompt) restoreDraft() {
+	p.saveUndo()
+	p.runes = append([]rune(nil), p.draft.runes...)
+	p.pastes = clonePastes(p.draft.pastes)
+	p.images = cloneImages(p.draft.images)
+	p.draft = undoSnapshot{}
+	p.cursor = len(p.runes)
+	if len(p.runes) == 0 {
+		p.view.Reset()
+	}
 }
 
 // History exposes the recorded submissions for the history panel.
@@ -1167,6 +1192,9 @@ func (p *Prompt) Draw(b *render.Buffer, r render.Rect, th Theme, focused bool) r
 		p.view.Update(r, 1, 1, 0)
 		st := th.Subtle()
 		b.SetStringClipped(r.X, r.Y, p.Placeholder, r.W, st)
+		if !focused {
+			return render.Rect{}
+		}
 		return render.Rect{X: r.X, Y: r.Y, W: 1, H: 1}
 	}
 

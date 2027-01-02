@@ -423,3 +423,43 @@ func TestTrimmedToggleAndInspectorFallbackCopy(t *testing.T) {
 		t.Fatalf("wide fallback setInspector(true) notice = %q, want %q", notice, "inspector open")
 	}
 }
+
+func TestChromeStateMatchesDrawWithAttachedImages(t *testing.T) {
+	a, _ := newTestApp()
+	a.Theme = unicodeDark()
+	v := currentView(t, a)
+	v.Status.Posture = "strict"
+	for i := range 40 {
+		v.Apply(ui.Event{Kind: ui.KindNotice, Text: "line " + itoa(i)})
+	}
+	pngBytes := makeMultimodalTestPNG(t, 12, 8)
+	if _, err := v.Prompt.InsertImage(ui.ImageAttachment{
+		MediaType: "image/png",
+		Source:    "shot.png",
+		Data:      pngBytes,
+	}); err != nil {
+		t.Fatalf("InsertImage: %v", err)
+	}
+
+	// Draw once to initialize scrollback, then scroll up so LatestPillVisible
+	// depends directly on whether remaining transcript height >= 4.
+	_ = drawAt(a, 100, 20)
+	v.Scroll.ScrollBy(-10)
+	if v.Scroll.Following() {
+		t.Fatal("expected scrollback to be scrolled back")
+	}
+
+	// Sweep heights across the exact 4-row transcript boundary:
+	// footer(1) + prompt(3) + imageStrip(1) + scrollback(3) = 8 rows total.
+	// Without accounting for imageStrip, chromeStateFor thinks scrollback has 4 rows
+	// and predicts LatestPillVisible=true while AgentView.Draw leaves 3 rows (false).
+	for h := 6; h <= 14; h++ {
+		_ = drawAt(a, 100, h)
+		chrome := a.chromeStateFor(v)
+		drawnPill := !v.latestPill.Empty()
+		if chrome.LatestPillVisible != drawnPill {
+			t.Fatalf("height %d: chromeStateFor.LatestPillVisible=%v, AgentView.Draw latestPill visible=%v",
+				h, chrome.LatestPillVisible, drawnPill)
+		}
+	}
+}
