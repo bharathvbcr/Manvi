@@ -53,6 +53,9 @@ type turnDeps struct {
 	log             *session.Log
 	tools           *tools.Registry
 	inbox           <-chan string
+	// egressGuarded says a childGuard already decided whether what provider
+	// is sent is redacted; see harnessrun.TurnDeps.EgressGuarded.
+	egressGuarded bool
 }
 
 // turnSurface is the projected tool registry and effective dynamic mode for a
@@ -94,6 +97,7 @@ func newTurnLoop(ctx context.Context, face turnFace, deps turnDeps) (*agent.Loop
 		Inbox:            deps.inbox,
 		Credentials:      scrubber,
 		RearmCredentials: func() { armScrubber(scrubber, nil) },
+		EgressGuarded:    deps.egressGuarded,
 	})
 }
 

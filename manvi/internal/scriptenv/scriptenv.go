@@ -27,6 +27,9 @@ var Names = []string{
 	// verify.yml (bench leg) and verify.sh: path to the external DevCouncil
 	// ergonomics CLI binary used by the replay ergonomics regression gate.
 	"MANVI_ERGONOMICS_CLI",
+	// verify.yml: where the host-plane fault harness writes its report and summary.
+	"MANVI_FAULT_REPORT_JSON",
+	"MANVI_FAULT_SUMMARY_MD",
 	// verify.sh, around the serve host-plane doc generator's test.
 	"MANVI_SERVE_DOCS_OUT",
 	"MANVI_UPDATE_SERVE_DOCS",
@@ -36,6 +39,16 @@ var Names = []string{
 	"MANVI_BINARY_SHA256",
 	"MANVI_BINARY_URL",
 	"MANVI_CONSUMER_DISPATCH_TOKEN",
+	// The same per platform. MANVI_LINUX and MANVI_MACOS are only the prefixes
+	// release-consumer-gate.sh names its inputs by.
+	"MANVI_LINUX",
+	"MANVI_LINUX_ARTIFACT_NAME",
+	"MANVI_LINUX_BINARY_SHA256",
+	"MANVI_LINUX_BINARY_URL",
+	"MANVI_MACOS",
+	"MANVI_MACOS_ARTIFACT_NAME",
+	"MANVI_MACOS_BINARY_SHA256",
+	"MANVI_MACOS_BINARY_URL",
 	"MANVI_RUN_ATTEMPT",
 	"MANVI_RUN_ID",
 	// check-consumers.sh: the sibling checkouts it builds against this tree.

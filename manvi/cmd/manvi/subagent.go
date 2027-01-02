@@ -891,6 +891,9 @@ func (r *subAgentRunner) prepareWithEffort(ctx context.Context, cfg *subAgentCon
 		log:             log,
 		tools:           registry,
 		inbox:           inbox,
+		// The guard is the egress rule for this child: it sends a model on
+		// this machine the text as it is and redacts for every other.
+		egressGuarded: cfg.guard != nil,
 	})
 	if err != nil {
 		if cleanup != nil {

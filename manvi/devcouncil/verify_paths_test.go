@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -508,9 +509,10 @@ func TestRunVerifyCommandRoutesThroughContainedShellArgvWithAllowlist(t *testing
 	if report.Verdict != VerdictPassed {
 		t.Fatalf("verdict = %q, want passed; degraded=%v findings=%v", report.Verdict, report.Degraded, report.Findings)
 	}
-	wantSecret := filepath.Join(realRoot, ".env")
-	if len(captured.RepoSecretFiles) != 1 || captured.RepoSecretFiles[0] != wantSecret {
-		t.Fatalf("captured.RepoSecretFiles = %v, want [%s] (allowlisted testdata/.env excluded)", captured.RepoSecretFiles, wantSecret)
+	wantSecrets := []string{filepath.Join(realRoot, ".env"), filepath.Join(realRoot, ".git", "config")}
+	gotSecrets := slices.Sorted(slices.Values(captured.RepoSecretFiles))
+	if !slices.Equal(gotSecrets, wantSecrets) {
+		t.Fatalf("captured.RepoSecretFiles = %v, want %v (allowlisted testdata/.env excluded)", gotSecrets, wantSecrets)
 	}
 
 	// Out-of-root allowlist entry must degrade and not execute the command.

@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 )
 
@@ -694,6 +695,9 @@ func StartShimProcess(ctx context.Context, selfProgram string, cfg ShimLaunchCon
 		return nil, ShimReady{}, errors.New("shim launcher requires the manvi executable path")
 	}
 	cmd := exec.Command(selfProgram, "_run-shim", "--socket", cfg.SocketPath)
+	// The shim starts a provider, which is never given the host's model keys
+	// (codingagent launches it on childenv.Inherit), so neither is the shim.
+	cmd.Env = childenv.Inherit()
 	configureShimDetachedGroup(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

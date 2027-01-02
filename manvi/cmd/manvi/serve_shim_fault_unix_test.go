@@ -18,10 +18,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
+	"github.com/bharathvbcr/Manvi/manvi/internal/storeguard"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
@@ -201,8 +201,7 @@ func setupFaultRepoAndRun(t *testing.T, dcstorePath, dbPath, runID string) strin
 	if err := os.MkdirAll(gitDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	client := store.New(dcstorePath, dbPath)
-	defer client.Close()
+	client := storeguard.NewClient(t, dcstorePath, dbPath)
 	call := func(method, body string) {
 		t.Helper()
 		if _, err := client.Workbench(t.Context(), method, json.RawMessage(body)); err != nil {
@@ -336,8 +335,7 @@ func runServeRestartFaultScenario(t *testing.T, sig syscall.Signal, runID string
 	}
 
 	// Verify run completed cleanly in dcstore with output preserved.
-	sc := store.New(dcstorePath, dbPath)
-	defer sc.Close()
+	sc := storeguard.NewClient(t, dcstorePath, dbPath)
 	raw, err := sc.Workbench(ctx, "runs.get", json.RawMessage(fmt.Sprintf(`{"id":%q}`, runID)))
 	if err != nil {
 		t.Fatalf("runs.get: %v", err)

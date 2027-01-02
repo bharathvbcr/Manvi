@@ -9,10 +9,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/Manvi/manvi/internal/storeguard"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -59,7 +59,7 @@ func TestGitConfigReadsRefusedInDevAndStrictPostures(t *testing.T) {
 				t.Fatal(err)
 			}
 			native, err := New(Deps{
-				Store: store.New("", filepath.Join(t.TempDir(), "s.sqlite")),
+				Store: storeguard.NewClient(t, "", filepath.Join(t.TempDir(), "s.sqlite")),
 				Gate:  g,
 				Root:  root,
 			})
@@ -213,7 +213,7 @@ func TestDiscoverSecretsIncludesGitConfigAndCommonDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	native, err := New(Deps{
-		Store:           store.New("", filepath.Join(t.TempDir(), "s.sqlite")),
+		Store:           storeguard.NewClient(t, "", filepath.Join(t.TempDir(), "s.sqlite")),
 		Gate:            g,
 		Root:            repoRoot,
 		ExecContainment: ContainmentWorkspace,

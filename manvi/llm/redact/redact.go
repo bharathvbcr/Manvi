@@ -26,6 +26,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 
 	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
@@ -358,9 +359,13 @@ var (
 	// Supplemental contextual secret-assignment patterns for common *_secret
 	// environment variables (such as API_SECRET=... in .env files) that
 	// DevCouncil's pure-Go fallback list omits when the dcredact binary is
-	// absent.
-	supplementalSecretQuotedRe   = regexp.MustCompile(`(?i)((?:^|[^A-Za-z0-9_])["']?(?:[A-Za-z0-9_.-]*[_-])?(?:api_secret|app_secret|auth_secret|webhook_secret|signing_secret|session_secret|jwt_secret|token_secret|shared_secret|cookie_secret|db_secret)["']?\s*[:=]\s*["'])([^"'\r\n\\]+)(["'])`)
-	supplementalSecretUnquotedRe = regexp.MustCompile(`(?i)((?:^|[^A-Za-z0-9_])(?:[A-Za-z0-9_.-]*[_-])?(?:api_secret|app_secret|auth_secret|webhook_secret|signing_secret|session_secret|jwt_secret|token_secret|shared_secret|cookie_secret|db_secret)\s*[:=]\s*)([^\s"'` + "`" + `\\;,)\r\n}]+)`)
+	// absent. Each is compiled on first use, not at every start of manvi.
+	supplementalSecretQuotedRe = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)((?:^|[^A-Za-z0-9_])["']?(?:[A-Za-z0-9_.-]*[_-])?(?:api_secret|app_secret|auth_secret|webhook_secret|signing_secret|session_secret|jwt_secret|token_secret|shared_secret|cookie_secret|db_secret)["']?\s*[:=]\s*["'])([^"'\r\n\\]+)(["'])`)
+	})
+	supplementalSecretUnquotedRe = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)((?:^|[^A-Za-z0-9_])(?:[A-Za-z0-9_.-]*[_-])?(?:api_secret|app_secret|auth_secret|webhook_secret|signing_secret|session_secret|jwt_secret|token_secret|shared_secret|cookie_secret|db_secret)\s*[:=]\s*)([^\s"'` + "`" + `\\;,)\r\n}]+)`)
+	})
 )
 
 func isInertSecretAssignmentValue(val string) bool {
@@ -376,8 +381,8 @@ func isInertSecretAssignmentValue(val string) bool {
 }
 
 func scrubSupplementalSecrets(text string) string {
-	out := replaceSubmatchGroup(text, supplementalSecretQuotedRe, 2, "[REDACTED:credential]")
-	out = replaceSubmatchGroup(out, supplementalSecretUnquotedRe, 2, "[REDACTED:credential]")
+	out := replaceSubmatchGroup(text, supplementalSecretQuotedRe(), 2, "[REDACTED:credential]")
+	out = replaceSubmatchGroup(out, supplementalSecretUnquotedRe(), 2, "[REDACTED:credential]")
 	return out
 }
 

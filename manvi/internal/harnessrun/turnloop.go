@@ -95,6 +95,11 @@ type TurnDeps struct {
 	Credentials      redact.CredentialCleaner
 	RearmCredentials func()
 	DCRedact         *dcredact.Scrubber
+	// EgressGuarded says the caller already decided, for this very Provider,
+	// whether what it is sent is redacted, and wrapped it if so. NewTurnLoop
+	// then uses Provider as given. Only a face with its own egress rule sets
+	// it; every other turn is wrapped.
+	EgressGuarded bool
 }
 
 // TurnSurface is the projected tool registry and effective dynamic mode for a
@@ -223,6 +228,9 @@ func NewTurnLoop(ctx context.Context, face TurnFace, deps TurnDeps) (*agent.Loop
 func wrapEgressRedaction(deps TurnDeps) llm.Provider {
 	if deps.Provider == nil {
 		return nil
+	}
+	if deps.EgressGuarded {
+		return deps.Provider
 	}
 	if _, already := deps.Provider.(*redact.Provider); already {
 		return deps.Provider
