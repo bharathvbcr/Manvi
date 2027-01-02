@@ -211,13 +211,27 @@ type waiter struct {
 	ctrl     *controller // guarded by SocketServer.mu
 }
 
+// ErrSocketUnsupported is returned when socket-served mode (--listen or
+// --attach) is invoked on a platform that cannot verify peer credentials on
+// Unix sockets.
+var ErrSocketUnsupported = errors.New("socket-served mode is not available on this platform: it cannot check who connects, and a socket that authenticates nobody is not offered")
+
+// CheckSocketPlatform reports whether this platform supports peer-credential
+// authenticated Unix sockets for socket-served mode.
+func CheckSocketPlatform() error {
+	if !peerCredSupported {
+		return ErrSocketUnsupported
+	}
+	return nil
+}
+
 // ListenSocket checks the path and its directory, binds the socket and returns
 // the server. Nothing is accepted until Serve. Every refusal happens here, before
 // anything exists on disk that the refusal would have to clean up. ctx bounds the
 // one connection it makes, to ask whether a socket already at the path is served.
 func ListenSocket(ctx context.Context, cfg SocketConfig) (*SocketServer, error) {
-	if !peerCredSupported {
-		return nil, errors.New("socket-served mode is not available on this platform: it cannot check who connects, and a socket that authenticates nobody is not offered")
+	if err := CheckSocketPlatform(); err != nil {
+		return nil, err
 	}
 	if cfg.peer == nil {
 		cfg.peer = peerUID
