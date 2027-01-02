@@ -302,99 +302,143 @@ const maxBraceExpandedTokensPerClause = 64
 // maxBraceExpandedTokensPerClause tokens per clause; expansions that error or
 // exceed the cap fail closed as dynamic tokens.
 func extractShellCommands(command string) extractedShellAST {
-	return extractShellCommandsWithDepth(command, 0)
+	return extractShellCommandsWithDepth(command, 0, false)
 }
 
-func extractShellCommandsWithDepth(command string, depth int) extractedShellAST {
+func extractShellCommandsWithDepth(command string, depth int, inheritedStdinFed bool) extractedShellAST {
 	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
 	file, err := parser.Parse(strings.NewReader(command), "")
 	if err != nil {
 		return extractedShellAST{parseErr: err}
 	}
 	var out extractedShellAST
+	var ancestors []syntax.Node
 	syntax.Walk(file, func(node syntax.Node) bool {
+		if node == nil {
+			ancestors = ancestors[:len(ancestors)-1]
+			return true
+		}
 		if out.parseErr != nil || out.failClosedErr != nil {
 			return false
 		}
-		call, ok := node.(*syntax.CallExpr)
-		if !ok || len(call.Args) == 0 {
-			return true
-		}
-		tokens := make([]string, 0, len(call.Args))
-		dynamic := make([]bool, 0, len(call.Args))
-		brace := make([]bool, 0, len(call.Args))
-		expandedTotal := 0
-		for _, word := range call.Args {
-			if !syntax.SplitBraces(word) {
-				tok, dyn := wordToShellToken(word)
-				tokens = append(tokens, tok)
-				dynamic = append(dynamic, dyn)
-				brace = append(brace, false)
-				continue
-			}
-			var wordTokens []string
-			var wordDyn []bool
-			failClosed := false
-			for expanded, expErr := range expand.BracesSeq(nil, word) {
-				if expErr != nil {
-					failClosed = true
-					break
+		cont := true
+		if call, ok := node.(*syntax.CallExpr); ok && len(call.Args) > 0 {
+			tokens := make([]string, 0, len(call.Args))
+			dynamic := make([]bool, 0, len(call.Args))
+			brace := make([]bool, 0, len(call.Args))
+			expandedTotal := 0
+			for _, word := range call.Args {
+				if !syntax.SplitBraces(word) {
+					tok, dyn := wordToShellToken(word)
+					tokens = append(tokens, tok)
+					dynamic = append(dynamic, dyn)
+					brace = append(brace, false)
+					continue
 				}
-				expandedTotal++
-				if expandedTotal > maxBraceExpandedTokensPerClause {
-					failClosed = true
-					break
+				var wordTokens []string
+				var wordDyn []bool
+				failClosed := false
+				for expanded, expErr := range expand.BracesSeq(nil, word) {
+					if expErr != nil {
+						failClosed = true
+						break
+					}
+					expandedTotal++
+					if expandedTotal > maxBraceExpandedTokensPerClause {
+						failClosed = true
+						break
+					}
+					tok, dyn := wordToShellToken(expanded)
+					wordTokens = append(wordTokens, tok)
+					wordDyn = append(wordDyn, dyn)
 				}
-				tok, dyn := wordToShellToken(expanded)
-				wordTokens = append(wordTokens, tok)
-				wordDyn = append(wordDyn, dyn)
+				if failClosed || len(wordTokens) == 0 {
+					tokens = append(tokens, "")
+					dynamic = append(dynamic, true)
+					brace = append(brace, true)
+					continue
+				}
+				tokens = append(tokens, wordTokens...)
+				dynamic = append(dynamic, wordDyn...)
+				for range wordTokens {
+					brace = append(brace, true)
+				}
 			}
-			if failClosed || len(wordTokens) == 0 {
-				tokens = append(tokens, "")
-				dynamic = append(dynamic, true)
-				brace = append(brace, true)
-				continue
+			out.commands = append(out.commands, extractedShellCommand{
+				tokens:  tokens,
+				dynamic: dynamic,
+				brace:   brace,
+			})
+			unwrapped, unwrappedDyn, failClosedWrapper := unwrapCommandWrappers(tokens, dynamic)
+			if failClosedWrapper == "" && len(unwrapped) > 0 {
+				stdinFed := hasStdinFedContext(ancestors, inheritedStdinFed)
+				script, isNested, nestedErr := extractNestedShellScript(unwrapped, unwrappedDyn, stdinFed)
+				if nestedErr != nil {
+					out.failClosedErr = nestedErr
+					cont = false
+				} else if isNested {
+					if depth >= maxNestedShellDepth {
+						out.failClosedErr = fmt.Errorf("nested shell -c recursion depth exceeds limit (%d)", maxNestedShellDepth)
+						cont = false
+					} else {
+						nested := extractShellCommandsWithDepth(script, depth+1, stdinFed)
+						if nested.parseErr != nil {
+							out.parseErr = nested.parseErr
+							cont = false
+						} else if nested.failClosedErr != nil {
+							out.failClosedErr = nested.failClosedErr
+							cont = false
+						} else {
+							out.commands = append(out.commands, nested.commands...)
+						}
+					}
+				}
 			}
-			tokens = append(tokens, wordTokens...)
-			dynamic = append(dynamic, wordDyn...)
-			for range wordTokens {
-				brace = append(brace, true)
-			}
 		}
-		out.commands = append(out.commands, extractedShellCommand{
-			tokens:  tokens,
-			dynamic: dynamic,
-			brace:   brace,
-		})
-		unwrapped, unwrappedDyn, failClosedWrapper := unwrapCommandWrappers(tokens, dynamic)
-		if failClosedWrapper != "" || len(unwrapped) == 0 {
-			return true
+		if cont {
+			ancestors = append(ancestors, node)
 		}
-		script, isNested, nestedErr := extractNestedShellScript(unwrapped, unwrappedDyn)
-		if nestedErr != nil {
-			out.failClosedErr = nestedErr
-			return false
-		}
-		if !isNested {
-			return true
-		}
-		if depth >= maxNestedShellDepth {
-			out.failClosedErr = fmt.Errorf("nested shell -c recursion depth exceeds limit (%d)", maxNestedShellDepth)
-			return false
-		}
-		nested := extractShellCommandsWithDepth(script, depth+1)
-		if nested.parseErr != nil {
-			out.parseErr = nested.parseErr
-			return false
-		}
-		if nested.failClosedErr != nil {
-			out.failClosedErr = nested.failClosedErr
-			return false
-		}
-		out.commands = append(out.commands, nested.commands...)
-		return true
+		return cont
 	})
 	return out
+}
+
+// hasStdinFedContext reports whether the current AST node inherits stdin from
+// an outer stdin-fed shell, sits on the right-hand side of a pipeline (`|` or
+// `|&`), or is enclosed by a statement carrying a stdin redirection (`<`, `<>`,
+// `<&`, `<<`, `<<-`, or `<<<`).
+func hasStdinFedContext(ancestors []syntax.Node, inheritedStdinFed bool) bool {
+	if inheritedStdinFed {
+		return true
+	}
+	for i := len(ancestors) - 1; i >= 0; i-- {
+		switch n := ancestors[i].(type) {
+		case *syntax.Stmt:
+			if stmtHasStdinRedirect(n) {
+				return true
+			}
+		case *syntax.BinaryCmd:
+			if (n.Op == syntax.Pipe || n.Op == syntax.PipeAll) && i+1 < len(ancestors) && ancestors[i+1] == n.Y {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// stmtHasStdinRedirect reports whether stmt carries a redirection targeting
+// standard input (implicit fd 0 or explicit fd 0).
+func stmtHasStdinRedirect(stmt *syntax.Stmt) bool {
+	for _, r := range stmt.Redirs {
+		if r.N != nil && r.N.Value != "0" {
+			continue
+		}
+		switch r.Op {
+		case syntax.RdrIn, syntax.RdrInOut, syntax.DplIn, syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc:
+			return true
+		}
+	}
+	return false
 }
 
 // extractNestedShellScript inspects a command whose leading wrappers have
@@ -402,9 +446,11 @@ func extractShellCommandsWithDepth(command string, depth int) extractedShellAST 
 // (`sh`, `bash`, `dash`, `zsh`, `ksh`, `ash`) with `-c` (or bundled short flags
 // containing `c`), it returns the static script argument with isNested=true.
 // It returns a non-nil error (fail-closed) if an option or option operand
-// before the script is dynamic, or if `-c` is present with a missing or
-// dynamic script argument.
-func extractNestedShellScript(tokens []string, dynamic []bool) (string, bool, error) {
+// before the script is dynamic, if `-c` is present with a missing or dynamic
+// script argument, or if `-c` is absent and stdinFed is true while the shell
+// reads commands from stdin (no positional script-file operand, `-s`, a dynamic
+// operand after `--`, or a stdin device path).
+func extractNestedShellScript(tokens []string, dynamic []bool, stdinFed bool) (string, bool, error) {
 	if len(tokens) == 0 || (len(dynamic) > 0 && dynamic[0]) {
 		return "", false, nil
 	}
@@ -414,6 +460,7 @@ func extractNestedShellScript(tokens []string, dynamic []bool) (string, bool, er
 		return "", false, nil
 	}
 	hasC := false
+	hasS := false
 	i := 1
 	for i < len(tokens) {
 		if i < len(dynamic) && dynamic[i] {
@@ -448,6 +495,9 @@ func extractNestedShellScript(tokens []string, dynamic []bool) (string, bool, er
 				if isDash && ch == 'c' {
 					hasC = true
 				}
+				if isDash && ch == 's' {
+					hasS = true
+				}
 				if ch == 'o' || ch == 'O' {
 					takesArg = true
 				}
@@ -465,6 +515,21 @@ func extractNestedShellScript(tokens []string, dynamic []bool) (string, bool, er
 		break
 	}
 	if !hasC {
+		if stdinFed {
+			readsStdin := hasS || i >= len(tokens)
+			if !readsStdin && i < len(tokens) {
+				if i < len(dynamic) && dynamic[i] {
+					return "", true, fmt.Errorf("dynamic script operand %q to stdin-fed %s", tokens[i], tokens[0])
+				}
+				switch tokens[i] {
+				case "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0":
+					readsStdin = true
+				}
+			}
+			if readsStdin {
+				return "", true, fmt.Errorf("stdin-fed %s invocation cannot be statically inspected", tokens[0])
+			}
+		}
 		return "", false, nil
 	}
 	if i >= len(tokens) {
