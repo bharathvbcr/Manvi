@@ -157,6 +157,9 @@ under **Unreleased** in the same commit as the code.
   - Migration: If helper programs are refused because the repository's worktrees could not be read, restore the record or run `git worktree repair`.
 - [waylode, serve] `work.review.pr` results gain two optional fields, `budget.cache_read_tokens` and `budget.cache_write_tokens`. Both are absent when zero.
   - Migration: No action is needed to keep working: a host that ignores unknown fields reads the result as before. Regenerate types from `contracts/serve.ops.schema.json` to show prompt cache use.
+- [waylode, cli, serve] `SessionApproval` in `session.approvals.list` and `serve.status` gains optional `choices` and `multi_select` fields so parked scheduled questions preserve their options and multi-select flag across daemon parking and TUI sync. Standard Allow/Deny approvals omit both fields; the serve contract digest updates.
+  - Migration: Hosts that mirror `contracts/serve.ops.schema.json` or verify its digest: update to the matching `serve.ops.schema.json` and `manifest.json` from this Manvi revision.
+  - Migration: Hosts that do not surface parked questions need no other change: treat `choices` and `multi_select` as optional fields on `SessionApproval`.
 
 ### Added
 

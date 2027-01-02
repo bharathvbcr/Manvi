@@ -195,9 +195,6 @@ func (h *harnessHost) syncDaemonOnce(ctx context.Context) {
 	})
 
 	// Surface any newly parked daemon approvals as modal ApprovalCards in the TUI.
-	if h.runner == nil {
-		return
-	}
 	for _, appr := range approvals {
 		if h.approvalCards[appr.ApprovalID] != nil {
 			continue
@@ -216,18 +213,20 @@ func (h *harnessHost) syncDaemonOnce(ctx context.Context) {
 		h.approvalCards[appr.ApprovalID] = card
 		reply := make(chan ui.Decision, 1)
 		unanswered := make(chan struct{}, 1)
-		h.runner.Send(tui.ActionApprovalRequest{
+		post(tui.ActionApprovalRequest{
 			SessionID: targetView,
 			Request: ui.Request{
-				ID:        appr.ApprovalID,
-				Rule:      appr.Rule,
-				Severity:  appr.Severity,
-				Reason:    "scheduled session " + shortStoreID(appr.SessionID) + ": " + appr.Reason,
-				Path:      appr.Path,
-				Subject:   appr.Subject,
-				TaskID:    appr.TaskID,
-				Grantable: appr.Grantable,
-				Diff:      appr.Diff,
+				ID:          appr.ApprovalID,
+				Rule:        appr.Rule,
+				Severity:    appr.Severity,
+				Reason:      "scheduled session " + shortStoreID(appr.SessionID) + ": " + appr.Reason,
+				Path:        appr.Path,
+				Subject:     appr.Subject,
+				TaskID:      appr.TaskID,
+				Grantable:   appr.Grantable,
+				Diff:        appr.Diff,
+				Choices:     slices.Clone(appr.Choices),
+				MultiSelect: appr.MultiSelect,
 			},
 			Reply:      reply,
 			Done:       card.done,
@@ -269,6 +268,11 @@ func (h *harnessHost) awaitApproval(ctx context.Context, card *approvalCard, vie
 		}
 	}
 
+	var stopped <-chan struct{}
+	if h.runner != nil {
+		stopped = h.runner.Stopped()
+	}
+
 	var dec ui.Decision
 	select {
 	case dec = <-reply:
@@ -284,7 +288,7 @@ func (h *harnessHost) awaitApproval(ctx context.Context, card *approvalCard, vie
 		default:
 			return
 		}
-	case <-h.runner.Stopped():
+	case <-stopped:
 		// TUI exited without deciding: leave parked fail-closed in the daemon.
 		return
 	}
@@ -300,12 +304,18 @@ func (h *harnessHost) awaitApproval(ctx context.Context, card *approvalCard, vie
 		WriteIn:    dec.WriteIn,
 	})
 	if err != nil {
-		h.runner.Send(tui.ActionNotice{
-			SessionID: viewID,
-			Text: fmt.Sprintf("the daemon did not take your answer to %s: %v. If it is still waiting, you will be asked again.",
-				appr.Rule, err),
-			Status: tui.StatusWarn,
-		})
+		post := h.daemonPost
+		if post == nil && h.runner != nil {
+			post = h.runner.Send
+		}
+		if post != nil {
+			post(tui.ActionNotice{
+				SessionID: viewID,
+				Text: fmt.Sprintf("the daemon did not take your answer to %s: %v. If it is still waiting, you will be asked again.",
+					appr.Rule, err),
+				Status: tui.StatusWarn,
+			})
+		}
 	}
 	forget()
 	h.syncDaemonOnce(ctx)

@@ -1,0 +1,13 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "serve",
+    "cli",
+    "waylode"
+  ],
+  "summary": "`SessionApproval` in `session.approvals.list` and `serve.status` gains optional `choices` and `multi_select` fields so parked scheduled questions preserve their options and multi-select flag across daemon parking and TUI sync. Standard Allow/Deny approvals omit both fields; the serve contract digest updates.",
+  "migration_steps": [
+    "Hosts that mirror `contracts/serve.ops.schema.json` or verify its digest: update to the matching `serve.ops.schema.json` and `manifest.json` from this Manvi revision.",
+    "Hosts that do not surface parked questions need no other change: treat `choices` and `multi_select` as optional fields on `SessionApproval`."
+  ]
+}
