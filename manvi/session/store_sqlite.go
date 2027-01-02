@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -69,6 +70,40 @@ CREATE INDEX IF NOT EXISTS idx_schedules_session_id ON schedules(session_id, cre
 
 func (s *Store) dbPath() string {
 	return filepath.Join(s.dir, sqliteDBName)
+}
+
+// sqliteDSN builds a SQLite file URI DSN for dbFile with per-connection
+// pragmas encoded as _pragma query parameters so every pooled or replacement
+// connection inherits busy_timeout=5000, synchronous=FULL, and foreign_keys=ON.
+func sqliteDSN(dbFile string) string {
+	p := dbFile
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	slash := filepath.ToSlash(p)
+	// Windows drive-letter paths (e.g. "C:/...") need a leading slash so the
+	// file URI has an empty authority ("file:///C:/...").
+	if len(slash) >= 2 && slash[1] == ':' && !strings.HasPrefix(slash, "/") {
+		slash = "/" + slash
+	}
+	q := url.Values{}
+	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_pragma", "synchronous(FULL)")
+	q.Add("_pragma", "foreign_keys(ON)")
+	u := url.URL{
+		Scheme:   "file",
+		Path:     slash,
+		OmitHost: !strings.HasPrefix(slash, "/"),
+		RawQuery: q.Encode(),
+	}
+	return u.String()
+}
+
+// removeDBFiles removes the SQLite database file and its WAL/SHM sidecars.
+func removeDBFiles(dbFile string) {
+	for _, p := range []string{dbFile, dbFile + "-wal", dbFile + "-shm"} {
+		_ = os.Remove(p) // #nosec G703 -- removing newly created database files after failed initialization
+	}
 }
 
 // checkRegularOrNotExist verifies through an os.OpenRoot on dir that base
@@ -167,44 +202,63 @@ func (s *Store) openDB(create bool) (*sql.DB, error) {
 		return s.db, nil
 	}
 
-	db, err := sql.Open("sqlite", dbFile)
+	existed := true
+	if create {
+		if _, err := os.Stat(dbFile); err != nil { // #nosec G703 -- the store's own database file under the configured session directory, not a caller's path
+			if errors.Is(err, os.ErrNotExist) {
+				existed = false
+			} else {
+				return nil, fmt.Errorf("session: stating %s: %w", dbFile, err)
+			}
+		}
+	}
+
+	db, err := sql.Open("sqlite", sqliteDSN(dbFile))
 	if err != nil {
 		return nil, fmt.Errorf("session: opening %s: %w", dbFile, err)
 	}
-	// Single connection per Store ensures PRAGMAs apply to every query on this
-	// Store and prevents intra-process SQLITE_BUSY contention while concurrent
-	// sessions still serialize their payloads in parallel outside SQLite.
+	// Single connection per Store prevents intra-process SQLITE_BUSY contention
+	// while concurrent sessions still serialize their payloads in parallel
+	// outside SQLite. Per-connection PRAGMAs are set via the DSN so replacement
+	// connections inherit them automatically.
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	pragmas := []string{
-		"PRAGMA busy_timeout=5000",
-		"PRAGMA journal_mode=WAL",
-		"PRAGMA synchronous=FULL",
-		"PRAGMA foreign_keys=ON",
-	}
-	for _, p := range pragmas {
-		if _, err := db.Exec(p); err != nil {
-			_ = db.Close()
-			if isSQLiteCorrupt(err) {
-				return nil, &CorruptError{Path: dbFile, Detail: err.Error()}
-			}
-			return nil, fmt.Errorf("session: configuring %s (%s): %w", dbFile, p, err)
+	fail := func(handle *sql.DB) {
+		if handle != nil {
+			_ = handle.Close()
+		}
+		if create && !existed {
+			removeDBFiles(dbFile)
 		}
 	}
+
 	if create {
-		if _, err := db.Exec(sqliteSchema); err != nil {
-			_ = db.Close()
+		if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
+			fail(db)
 			if isSQLiteCorrupt(err) {
 				return nil, &CorruptError{Path: dbFile, Detail: err.Error()}
 			}
-			return nil, fmt.Errorf("session: initializing schema in %s: %w", dbFile, err)
+			return nil, fmt.Errorf("session: configuring %s (PRAGMA journal_mode=WAL): %w", dbFile, err)
+		}
+		var schemaErr error
+		if s.initSchema != nil {
+			schemaErr = s.initSchema(db)
+		} else {
+			_, schemaErr = db.Exec(sqliteSchema)
+		}
+		if schemaErr != nil {
+			fail(db)
+			if isSQLiteCorrupt(schemaErr) {
+				return nil, &CorruptError{Path: dbFile, Detail: schemaErr.Error()}
+			}
+			return nil, fmt.Errorf("session: initializing schema in %s: %w", dbFile, schemaErr)
 		}
 		// The driver creates the database, and SQLite its -wal and -shm, at the
 		// umask's 0644. They hold every session's transcript, so they are the
 		// owner's alone, including databases an earlier build left at 0644.
 		if err := restrictDBFiles(dbFile); err != nil {
-			_ = db.Close()
+			fail(db)
 			return nil, err
 		}
 	} else {
@@ -225,7 +279,7 @@ func (s *Store) openDB(create bool) (*sql.DB, error) {
 		}
 	}
 	if err := addScheduleColumns(db); err != nil {
-		_ = db.Close()
+		fail(db)
 		return nil, fmt.Errorf("session: upgrading schedules in %s: %w", dbFile, err)
 	}
 	s.db = db
