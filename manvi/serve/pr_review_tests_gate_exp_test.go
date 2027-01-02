@@ -172,7 +172,7 @@ func TestAffectedTestsGateNeverVerifiesAFixNoTestRanOn(t *testing.T) {
 	if err := verify(module(true, 0)); err != nil || ran != 0 {
 		t.Fatalf("flag off: err=%v ran=%d; an empty list is verified today without a test", err, ran)
 	}
-	t.Setenv(affectedTestsGateEnv, "1")
+	setAffectedTestsGateForTest(t, true)
 	if err := verify(module(false, 0)); err == nil {
 		t.Fatal("a fix was verified although running commands is disabled")
 	}
@@ -266,7 +266,7 @@ func TestA(t *testing.T) {
 	if res := defaultPRVerifyCmdRunnerForRoot(checkout)(t.Context(), checkout, argv, time.Minute); res.ExitCode == 0 {
 		t.Fatalf("flag off: the build passed; the study recorded that it cannot: %s", res.Output)
 	}
-	t.Setenv(affectedTestsGateEnv, "1")
+	setAffectedTestsGateForTest(t, true)
 	if res := affectedTestsGateRunner(fix, checkout)(t.Context(), fix, argv, 4*time.Minute); res.ExitCode != 0 {
 		t.Fatalf("the fixed tree: exit %d (%v): %s", res.ExitCode, res.Err, res.Output)
 	}
@@ -533,11 +533,18 @@ func TestInTreeTargetAndWritableBook(t *testing.T) {
 	}
 }
 
+func setAffectedTestsGateForTest(t *testing.T, on bool) {
+	t.Helper()
+	prev := affectedTestsGateTestOverride
+	affectedTestsGateTestOverride = on
+	t.Cleanup(func() { affectedTestsGateTestOverride = prev })
+}
+
 func TestRunAffectedTestsGateDowngradesPreBrokenBaselineToNotRun(t *testing.T) {
 	if affectedTestsGateOn() {
 		t.Fatal("affectedTestsGateOn() must stay off by default")
 	}
-	t.Setenv(affectedTestsGateEnv, "1")
+	setAffectedTestsGateForTest(t, true)
 
 	root := t.TempDir()
 	write := func(name, text string) {

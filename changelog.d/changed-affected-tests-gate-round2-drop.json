@@ -1,0 +1,7 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "serve"
+  ],
+  "summary": "Completed the `affected-tests-gate` round-2 fail-closed replay on 5 unseen repositories (`bench/affected_tests_gate/corpus-round2.json`), added `--corpus` flags to `bench/affected_tests_gate/replay.py` and `analyze.py`, recorded the final `drop` verdict in `docs/research/2027-01-01-affected-tests-gate-round2-results.md` and `docs/research/ledger.json`, and retired `MANVI_EXP_AFFECTED_TESTS_GATE` from production code."
+}

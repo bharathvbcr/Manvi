@@ -1,0 +1,56 @@
+{
+ "schema_version": 1,
+ "description": "Unseen round-2 held-out repositories of the affected-tests-gate study. Zero overlap with round-1 tuning (DevCouncil benchmarks/test-selection/corpus.json) or round-1 held-out (bench/affected_tests_gate/corpus.json).",
+ "repositories": [
+  {
+   "name": "anstyle",
+   "url": "https://github.com/rust-cli/anstyle",
+   "commit": "68b5cf0eb9981517fd55a0f1313486b1e13144bd",
+   "language": "rust",
+   "split": "held_out",
+   "source_roots": [
+    "crates/"
+   ]
+  },
+  {
+   "name": "zoxide",
+   "url": "https://github.com/ajeetdsouza/zoxide",
+   "commit": "155acd3c836306a662b02983e4b77bcfe3a5e9dd",
+   "language": "rust",
+   "split": "held_out",
+   "source_roots": [
+    "src/"
+   ]
+  },
+  {
+   "name": "cobra",
+   "url": "https://github.com/spf13/cobra",
+   "commit": "7e347144575b042e329f09a3d14110197f6d293a",
+   "language": "go",
+   "split": "held_out",
+   "source_roots": [
+    ""
+   ]
+  },
+  {
+   "name": "zerolog",
+   "url": "https://github.com/rs/zerolog",
+   "commit": "c00c0a4f6d8d1fd5d892b33f8c11aa2c700f4beb",
+   "language": "go",
+   "split": "held_out",
+   "source_roots": [
+    ""
+   ]
+  },
+  {
+   "name": "structlog",
+   "url": "https://github.com/hynek/structlog",
+   "commit": "3403c4e52671e1945ba2cd354f5b69589c17ef38",
+   "language": "python",
+   "split": "held_out",
+   "source_roots": [
+    "src/"
+   ]
+  }
+ ]
+}

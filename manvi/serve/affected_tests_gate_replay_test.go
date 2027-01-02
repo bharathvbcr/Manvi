@@ -82,6 +82,7 @@ func (cleanTree) VerifyPaths(context.Context, []string, string, devcouncil.Basel
 }
 
 func TestAffectedTestsGateReplay(t *testing.T) {
+	setAffectedTestsGateForTest(t, os.Getenv("MANVI_EXP_AFFECTED_TESTS_GATE") == "1")
 	raw, err := os.ReadFile(os.Getenv("ATG_JOB"))
 	if err != nil {
 		t.Fatal(err)

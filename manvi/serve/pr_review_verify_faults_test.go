@@ -258,7 +258,7 @@ func TestVerifyOutputTailPreservedAcrossCheckPromptAndAutoFix(t *testing.T) {
 	if _, err := mod.verifyAutoFixWorktree(t.Context(), wtDir, []string{"a.go"}, []string{"a_test.go"}); err == nil || !strings.Contains(err.Error(), failingTest) {
 		t.Fatalf("default auto-fix error missing failing test tail: %v", err)
 	}
-	t.Setenv(affectedTestsGateEnv, "1")
+	setAffectedTestsGateForTest(t, true)
 	if _, err := mod.verifyAutoFixWorktree(t.Context(), wtDir, []string{"a.go"}, []string{"a_test.go"}); err == nil || !strings.Contains(err.Error(), failingTest) {
 		t.Fatalf("prototype auto-fix error missing failing test tail: %v", err)
 	}
