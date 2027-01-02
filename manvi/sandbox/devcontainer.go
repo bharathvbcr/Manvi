@@ -93,10 +93,15 @@ func ResolveDevcontainer(workspaceRoot string, allowDevcontainer, breakGlass boo
 		}
 	}
 
-	// Validate any explicit devcontainer workspaceFolder against path traversal.
-	wsFolder := strings.TrimSpace(spec.WorkspaceFolder)
-	if wsFolder != "" && (!strings.HasPrefix(wsFolder, "/") || strings.Contains(wsFolder, "..")) {
-		return nil, fmt.Errorf("sandbox: devcontainer %s: invalid workspaceFolder %q", path, wsFolder)
+	// Validate any explicit devcontainer workspaceFolder strictly against
+	// mount injection, path traversal, root '/', and reserved container paths.
+	wsFolder := ""
+	if spec.WorkspaceFolder != "" {
+		validated, err := validateContainerWorkspaceFolder(spec.WorkspaceFolder)
+		if err != nil {
+			return nil, fmt.Errorf("sandbox: devcontainer %s: %w", path, err)
+		}
+		wsFolder = validated
 	}
 
 	if spec.Image == "" && spec.Build == nil && spec.DockerFile == "" && spec.DockerComposeFile == nil {

@@ -2753,3 +2753,141 @@ func TestResolveContainerSecretPath_MultiRoot(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkspaceFolderValidationAndMountParsing(t *testing.T) {
+	t.Run("rejects adversarial and invalid workspaceFolder values", func(t *testing.T) {
+		ws := t.TempDir()
+		dcDir := filepath.Join(ws, ".devcontainer")
+		if err := os.MkdirAll(dcDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		dcPath := filepath.Join(dcDir, "devcontainer.json")
+
+		cases := []struct {
+			name            string
+			workspaceFolder string
+		}{
+			{name: "V3-06_comma_mount_injection", workspaceFolder: "/workspace,source=/,type=bind,destination=/host"},
+			{name: "V3-07_colon_ro_injection", workspaceFolder: "/workspace:ro"},
+			{name: "V3-08_root_path", workspaceFolder: "/"},
+			{name: "V3-09_reserved_manvi_proxy", workspaceFolder: "/run/manvi-proxy"},
+			{name: "reserved_manvi_proxy_child", workspaceFolder: "/run/manvi-proxy/sub"},
+			{name: "reserved_proc", workspaceFolder: "/proc"},
+			{name: "reserved_proc_child", workspaceFolder: "/proc/self"},
+			{name: "reserved_sys", workspaceFolder: "/sys"},
+			{name: "reserved_dev", workspaceFolder: "/dev"},
+			{name: "reserved_etc", workspaceFolder: "/etc"},
+			{name: "reserved_run", workspaceFolder: "/run"},
+			{name: "control_char_newline", workspaceFolder: "/workspace\n"},
+			{name: "control_char_nul", workspaceFolder: "/workspace\x00"},
+			{name: "control_char_del", workspaceFolder: "/workspace\x7f"},
+			{name: "dotdot_segment", workspaceFolder: "/workspaces/../app"},
+			{name: "relative_path", workspaceFolder: "workspaces/app"},
+			{name: "root_via_dotslash", workspaceFolder: "/."},
+			{name: "whitespace_only", workspaceFolder: "   "},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				payload, err := json.Marshal(map[string]any{
+					"name":            "adversarial",
+					"image":           "alpine:3.20",
+					"workspaceFolder": tc.workspaceFolder,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(dcPath, payload, 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				if _, err := ResolveDevcontainer(ws, true, false); err == nil {
+					t.Errorf("ResolveDevcontainer(workspaceFolder=%q) succeeded, want non-nil error", tc.workspaceFolder)
+				}
+
+				if _, err := BuildContainerRunArgs(RuntimeDocker, ContainerSpec{
+					WorktreeRoot:    ws,
+					Image:           "alpine:3.20",
+					WorkspaceFolder: tc.workspaceFolder,
+					Egress:          EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+				}, "", []string{"sh", "-c", "true"}); err == nil {
+					t.Errorf("BuildContainerRunArgs(workspaceFolder=%q) succeeded, want non-nil error", tc.workspaceFolder)
+				}
+			})
+		}
+	})
+
+	t.Run("accepts standard custom workspaceFolder values", func(t *testing.T) {
+		ws := t.TempDir()
+		dcDir := filepath.Join(ws, ".devcontainer")
+		if err := os.MkdirAll(dcDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		dcPath := filepath.Join(dcDir, "devcontainer.json")
+
+		for _, folder := range []string{"/workspace", "/workspaces/app", "/app", "/dev-workspace"} {
+			payload, err := json.Marshal(map[string]any{
+				"name":            "valid",
+				"image":           "alpine:3.20",
+				"workspaceFolder": folder,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(dcPath, payload, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			res, err := ResolveDevcontainer(ws, true, false)
+			if err != nil {
+				t.Fatalf("ResolveDevcontainer(workspaceFolder=%q) failed: %v", folder, err)
+			}
+			if res.WorkspaceFolder != folder {
+				t.Errorf("ResolveDevcontainer WorkspaceFolder = %q, want %q", res.WorkspaceFolder, folder)
+			}
+
+			if _, err := BuildContainerRunArgs(RuntimeDocker, ContainerSpec{
+				WorktreeRoot:    ws,
+				Image:           "alpine:3.20",
+				WorkspaceFolder: folder,
+				Egress:          EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+			}, "", []string{"sh", "-c", "true"}); err != nil {
+				t.Errorf("BuildContainerRunArgs(workspaceFolder=%q) failed: %v", folder, err)
+			}
+		}
+	})
+
+	t.Run("parseBindMountSpec fails closed on extra colon segments and mixed rw", func(t *testing.T) {
+		cases := []struct {
+			spec         string
+			wantSrc      string
+			wantDst      string
+			wantReadOnly bool
+		}{
+			{spec: "/host/repo:/workspace:ro", wantSrc: "/host/repo", wantDst: "/workspace", wantReadOnly: true},
+			{spec: "/host/repo:/workspace:rw", wantSrc: "/host/repo", wantDst: "/workspace", wantReadOnly: false},
+			{spec: "/host/repo:/workspace:ro:rw", wantSrc: "/host/repo", wantDst: "/workspace", wantReadOnly: false},
+			{spec: "/host/repo:/workspace:ro,rw", wantSrc: "/host/repo", wantDst: "/workspace", wantReadOnly: false},
+			{spec: `C:\repo:/workspace:ro`, wantSrc: `C:\repo`, wantDst: "/workspace", wantReadOnly: true},
+			{spec: `C:\repo:/workspace:ro:rw`, wantSrc: `C:\repo`, wantDst: "/workspace", wantReadOnly: false},
+		}
+		for _, tc := range cases {
+			src, dst, ro := parseBindMountSpec(tc.spec)
+			if src != tc.wantSrc || dst != tc.wantDst || ro != tc.wantReadOnly {
+				t.Errorf("parseBindMountSpec(%q) = (%q, %q, %v), want (%q, %q, %v)",
+					tc.spec, src, dst, ro, tc.wantSrc, tc.wantDst, tc.wantReadOnly)
+			}
+		}
+
+		// ValidateContainerMounts must reject a writable git-common-dir mount disguised with :ro:rw.
+		repo := t.TempDir()
+		gitDir := filepath.Join(repo, ".git")
+		if err := os.MkdirAll(gitDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		malformedMount := repo + ":/workspace:ro:rw"
+		if err := ValidateContainerMounts([]string{malformedMount}, gitDir); err == nil {
+			t.Errorf("ValidateContainerMounts(%q) succeeded, want fail-closed error", malformedMount)
+		}
+	})
+}
