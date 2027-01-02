@@ -836,11 +836,11 @@ func isSecretRelPath(slashRel string, isDir bool) bool {
 		return false
 	}
 	if isDir {
-		if hit, err := policy.GoMatcher.MatchAnyFold(policy.SecretPathPatterns, slashRel+"/"+subtreeProbe); err == nil && hit {
+		if hit, _, err := matchSecretPathAnyFold(policy.GoMatcher, policy.SecretPathPatterns, slashRel+"/"+subtreeProbe); err == nil && hit {
 			return true
 		}
 	}
-	if hit, err := policy.GoMatcher.MatchAnyFold(policy.SecretPathPatterns, slashRel); err == nil && hit {
+	if hit, _, err := matchSecretPathAnyFold(policy.GoMatcher, policy.SecretPathPatterns, slashRel); err == nil && hit {
 		return true
 	}
 	return false

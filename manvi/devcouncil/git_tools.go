@@ -14,6 +14,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/internal/winpath"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -786,6 +787,14 @@ func secretPaths(m policy.Matcher, paths []string) ([]string, error) {
 		hit, err := m.MatchAnyFold(policy.SecretPathPatterns, p)
 		if err != nil {
 			return nil, err
+		}
+		if !hit {
+			if norm := winpath.NormalizeSecretMatchPath(p); norm != p {
+				hit, err = m.MatchAnyFold(policy.SecretPathPatterns, norm)
+				if err != nil {
+					return nil, err
+				}
+			}
 		}
 		if hit {
 			leaked = append(leaked, p)

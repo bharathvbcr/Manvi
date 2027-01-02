@@ -98,6 +98,44 @@ func TestHasUnsafePath(t *testing.T) {
 	}
 }
 
+func TestNormalizeSecretMatchPath(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{".", "."},
+		{"..", ".."},
+		{"./.env", "./.env"},
+		{"../.env::$DATA", "../.env"},
+		{"/.env::$DATA", "/.env"},
+		{".env::$DATA", ".env"},
+		{"id_rsa:stream", "id_rsa"},
+		{"server.pem.", "server.pem"},
+		{"server.pem. ", "server.pem"},
+		{"secrets./token", "secrets/token"},
+		{`secrets.\token`, "secrets/token"},
+		{`sub\dir.\.env::$DATA`, "sub/dir/.env"},
+		{"notes/meeting:2026.txt", "notes/meeting"},
+		{"logs/2026:01:01.txt", "logs/2026"},
+		{"src/main.go", "src/main.go"},
+		{"a..b/c.txt", "a..b/c.txt"},
+		{"a/", "a/"},
+		{"/", "/"},
+	}
+	for _, tc := range tests {
+		if got := NormalizeSecretMatchPath(tc.in); got != tc.want {
+			t.Errorf("NormalizeSecretMatchPath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		_ = NormalizeSecretMatchPath("src/internal/pkg/service.go")
+	}); allocs != 0 {
+		t.Errorf("NormalizeSecretMatchPath on clean path allocated %.1f times, want 0", allocs)
+	}
+}
+
 func TestStripExtendedLengthPrefix(t *testing.T) {
 	tests := []struct {
 		in   string

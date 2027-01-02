@@ -423,8 +423,8 @@ func (c *SecretPathCache) scanDir(
 			if childRel == ".git/objects" {
 				continue
 			}
-			c.matchCalls.Add(1)
-			hit, mErr := m.MatchAnyFold(policy.SecretPathPatterns, childRel+"/"+subtreeProbe)
+			hit, calls, mErr := matchSecretPathAnyFold(m, policy.SecretPathPatterns, childRel+"/"+subtreeProbe)
+			c.matchCalls.Add(calls)
 			if mErr != nil {
 				return nil, mErr
 			}
@@ -434,8 +434,8 @@ func (c *SecretPathCache) scanDir(
 			}
 			cd.childDirs = append(cd.childDirs, childRel)
 		default:
-			c.matchCalls.Add(1)
-			hit, mErr := m.MatchAnyFold(policy.SecretPathPatterns, childRel)
+			hit, calls, mErr := matchSecretPathAnyFold(m, policy.SecretPathPatterns, childRel)
+			c.matchCalls.Add(calls)
 			if mErr != nil {
 				return nil, mErr
 			}
