@@ -166,6 +166,7 @@ func ParsePluginManifest(data []byte) (*PluginManifest, error) {
 	}
 	for i := range m.Tools {
 		m.Tools[i].Description = hygiene.Escape(m.Tools[i].Description)
+		m.Tools[i].InputSchema = sanitizeToolSchema(m.Tools[i].InputSchema)
 	}
 	if m.SchemaVersion == "" {
 		m.SchemaVersion = OpenPluginStandardVersion

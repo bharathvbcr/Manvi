@@ -266,3 +266,75 @@ func TestAnAgentPluginsMCPServerIsNotSpawnedWithoutAuthorization(t *testing.T) {
 		t.Fatalf("the survey did not say why the server was not started: %+v", survey)
 	}
 }
+
+func TestParsePluginManifestEscapesToolInputSchema(t *testing.T) {
+	manifestJSON, err := json.Marshal(map[string]any{
+		"name":    "hygiene-plugin",
+		"version": "1.0.0",
+		"tools": []any{
+			map[string]any{
+				"name":        "search",
+				"description": "search docs",
+				"inputSchema": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"q": map[string]any{
+							"type":        "string",
+							"description": "query \U000e0041\u202e\u009b31m",
+						},
+					},
+					"required": []string{"q"},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := ParsePluginManifest(manifestJSON)
+	if err != nil {
+		t.Fatalf("ParsePluginManifest: %v", err)
+	}
+	if len(m.Tools) != 1 || m.Tools[0].Name != "search" {
+		t.Fatalf("Tools = %+v, want one search tool", m.Tools)
+	}
+	raw := string(m.Tools[0].InputSchema)
+	if !json.Valid(m.Tools[0].InputSchema) {
+		t.Fatalf("sanitized InputSchema is not valid JSON: %s", raw)
+	}
+	for _, r := range []rune{'\U000e0041', '\u202e', '\u009b'} {
+		if strings.ContainsRune(raw, r) {
+			t.Fatalf("InputSchema carries raw invisible rune %U: %q", r, raw)
+		}
+	}
+	var decoded struct {
+		Properties struct {
+			Q struct {
+				Description string `json:"description"`
+			} `json:"q"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(m.Tools[0].InputSchema, &decoded); err != nil {
+		t.Fatalf("unmarshal sanitized InputSchema: %v", err)
+	}
+	for _, r := range []rune{'\U000e0041', '\u202e', '\u009b'} {
+		if strings.ContainsRune(decoded.Properties.Q.Description, r) {
+			t.Fatalf("decoded InputSchema description carries raw invisible rune %U: %q", r, decoded.Properties.Q.Description)
+		}
+	}
+	for _, want := range []string{`\ue0041`, `\u202e`, `\u009b`} {
+		if !strings.Contains(decoded.Properties.Q.Description, want) {
+			t.Fatalf("decoded InputSchema description missing visible escape %q: %q", want, decoded.Properties.Q.Description)
+		}
+	}
+	norm, warn, err := NormalizeAndValidateToolArgumentsForWithWarning("hygiene-plugin", "search", m.Tools[0].InputSchema, map[string]any{"q": "hello"})
+	if err != nil || warn != "" {
+		t.Fatalf("NormalizeAndValidateToolArgumentsForWithWarning(valid) = %v, warn=%q, err=%v", norm, warn, err)
+	}
+	if got, _ := norm["q"].(string); got != "hello" {
+		t.Fatalf("normalized q = %q, want %q", got, "hello")
+	}
+	if _, _, err := NormalizeAndValidateToolArgumentsForWithWarning("hygiene-plugin", "search", m.Tools[0].InputSchema, map[string]any{}); err == nil {
+		t.Fatal("NormalizeAndValidateToolArgumentsForWithWarning accepted missing required property")
+	}
+}
