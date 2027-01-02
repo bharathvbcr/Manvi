@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "Precompute entry lexer states per loaded text line in the modal file viewer so multiline block comments, raw backtick strings, and triple-quoted strings keep accurate syntax highlighting at any scroll offset or jump target, and add cell-level mouse click/drag selection with edge autoscroll and scrubbed clipboard copy."
+}

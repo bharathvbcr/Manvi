@@ -105,6 +105,16 @@ func (a *App) click(t ActionClick) []Effect {
 			// would accept can be a mutating command.
 			return nil
 		}
+		if fv := o.FileView(); fv != nil {
+			if fv.mode != fileViewNormal && fv.input != nil {
+				if idx, ok := fv.input.IndexAtPoint(t.X, t.Y); ok {
+					fv.input.SetCursor(idx)
+					return nil
+				}
+			}
+			fv.BeginDrag(t.X, t.Y)
+			return nil
+		}
 		if q := o.Query(); q != nil {
 			if idx, ok := q.IndexAtPoint(t.X, t.Y); ok {
 				q.SetCursor(idx)
@@ -356,6 +366,12 @@ func (a *App) motion(t ActionMotion) []Effect {
 		return nil
 	}
 	if t.Button == 1 {
+		if a.overlay != nil {
+			if fv := a.overlay.FileView(); fv != nil && fv.Dragging() {
+				fv.UpdateDrag(t.X, t.Y)
+			}
+			return nil
+		}
 		if a.inspectorModalOpen() {
 			a.Current().Inspector.UpdateDrag(t.X, t.Y)
 			return nil

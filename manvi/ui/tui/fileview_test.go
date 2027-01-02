@@ -714,3 +714,291 @@ func BenchmarkFileViewSearchedLongLine(b *testing.B) {
 		})
 	}
 }
+
+func findTokenStyleInBuffer(buf *render.Buffer, token string) (render.Style, bool) {
+	runes := []rune(token)
+	for y := 0; y < buf.H; y++ {
+		for x := 0; x+len(runes) <= buf.W; x++ {
+			match := true
+			for i, r := range runes {
+				if buf.Cell(x+i, y).R != r {
+					match = false
+					break
+				}
+			}
+			if match {
+				return buf.Cell(x, y).Style, true
+			}
+		}
+	}
+	return render.Style{}, false
+}
+
+func TestFileViewMultilineLexerStates(t *testing.T) {
+	th := Dark()
+
+	// Build a Go file with a long block comment and a long raw backtick string so
+	// jumping into the middle scrolls the opening delimiter completely off-screen.
+	var goSrc strings.Builder
+	goSrc.WriteString("package demo\n")
+	goSrc.WriteString("/*\n")
+	for i := 1; i <= 30; i++ {
+		fmt.Fprintf(&goSrc, "func commentLine%02d() int { return %d }\n", i, i)
+	}
+	goSrc.WriteString("*/\n")
+	goSrc.WriteString("const rawDoc = `\n")
+	for i := 1; i <= 30; i++ {
+		fmt.Fprintf(&goSrc, "func rawLine%02d() int { return %d }\n", i, i)
+	}
+	goSrc.WriteString("`\n")
+	goSrc.WriteString("func afterRaw() int { return 99 }\n")
+
+	// Build a Python file with a long triple-quoted docstring.
+	var pySrc strings.Builder
+	pySrc.WriteString("\"\"\"\n")
+	for i := 1; i <= 30; i++ {
+		fmt.Fprintf(&pySrc, "def doc_line_%02d(): return %d\n", i, i)
+	}
+	pySrc.WriteString("\"\"\"\n")
+	pySrc.WriteString("def after_doc(): return 1\n")
+
+	h := &fileViewTestHost{
+		files: map[string]FileReadResult{
+			"multi.go": {Path: "multi.go", Content: goSrc.String(), Size: int64(goSrc.Len())},
+			"multi.py": {Path: "multi.py", Content: pySrc.String(), Size: int64(pySrc.Len())},
+		},
+	}
+
+	// 1. Go block comment interior line when opening `/*` is scrolled off-screen.
+	a := newFileViewTestApp(t, h)
+	a.openFileView("multi.go", 22) // line 22 is "func commentLine20()..."
+	buf, _ := renderAppText(a, 100, 16)
+	fv := mustFileView(t, a)
+	if fv.top < 2 {
+		t.Fatalf("expected opening /* (line 2) to be scrolled off screen, got top=%d", fv.top)
+	}
+	st, ok := findTokenStyleInBuffer(buf, "commentLine20")
+	if !ok {
+		t.Fatal("commentLine20 not rendered in viewport")
+	}
+	if st.Fg != th.FgSubtle || st.Attrs&render.Italic == 0 {
+		t.Fatalf("commentLine20 style = %+v, want comment style (Fg=%v, Italic)", st, th.FgSubtle)
+	}
+	if st.Bg != th.BgRaised {
+		t.Fatalf("active cursor line bg = %v, want th.BgRaised (%v)", st.Bg, th.BgRaised)
+	}
+	// Search highlight must still overlay on top of stateful multiline highlighting.
+	fv.UpdateSearch("commentLine20")
+	buf, _ = renderAppText(a, 100, 16)
+	stMatch, ok := findTokenStyleInBuffer(buf, "commentLine20")
+	if !ok {
+		t.Fatal("commentLine20 not rendered after search")
+	}
+	if stMatch.Bg != th.Status(StatusWarn).Fg || stMatch.Attrs&render.Bold == 0 {
+		t.Fatalf("active search match style = %+v, want active match highlight", stMatch)
+	}
+
+	// 2. Go raw backtick string interior line when opening `` ` `` is scrolled off-screen.
+	a.openFileView("multi.go", 55) // inside rawDoc
+	fv = mustFileView(t, a)
+	buf, _ = renderAppText(a, 100, 16)
+	st, ok = findTokenStyleInBuffer(buf, "rawLine20")
+	if !ok {
+		t.Fatal("rawLine20 not rendered in viewport")
+	}
+	if st.Fg != th.Accent {
+		t.Fatalf("rawLine20 style = %+v, want string style (Fg=%v)", st, th.Accent)
+	}
+	// Code after the closing backtick must return to normal keyword highlighting.
+	fv.JumpToLine(len(fv.lines))
+	buf, _ = renderAppText(a, 100, 16)
+	stAfter, ok := findTokenStyleInBuffer(buf, "func afterRaw")
+	if !ok {
+		t.Fatal("afterRaw not rendered in viewport")
+	}
+	if stAfter.Fg != th.Info || stAfter.Attrs&render.Bold == 0 {
+		t.Fatalf("func afterRaw style = %+v, want keyword style (Fg=%v, Bold)", stAfter, th.Info)
+	}
+
+	// 3. Python triple-quoted docstring interior line when opening `"""` is scrolled off-screen.
+	a.openFileView("multi.py", 22)
+	buf, _ = renderAppText(a, 100, 16)
+	fv = mustFileView(t, a)
+	if fv.top < 1 {
+		t.Fatalf("expected opening triple-quote to be scrolled off screen, got top=%d", fv.top)
+	}
+	stPy, ok := findTokenStyleInBuffer(buf, "doc_line_21")
+	if !ok {
+		t.Fatal("doc_line_21 not rendered in viewport")
+	}
+	if stPy.Fg != th.Accent {
+		t.Fatalf("doc_line_21 style = %+v, want string style (Fg=%v)", stPy, th.Accent)
+	}
+}
+
+func findTokenPosInBuffer(buf *render.Buffer, token string) (x, y int, ok bool) {
+	runes := []rune(token)
+	for py := 0; py < buf.H; py++ {
+		for px := 0; px+len(runes) <= buf.W; px++ {
+			match := true
+			for i, r := range runes {
+				if buf.Cell(px+i, py).R != r {
+					match = false
+					break
+				}
+			}
+			if match {
+				return px, py, true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+func TestFileViewMouseClickDragCopyAndAutoscroll(t *testing.T) {
+	src := makeNumberedGoSource(60)
+	h := &fileViewTestHost{
+		files: map[string]FileReadResult{
+			"demo.go": {Path: "demo.go", Content: src, Size: int64(len(src))},
+			"bin.dat": {Path: "bin.dat", Size: 2048, Binary: true},
+		},
+	}
+	a := newFileViewTestApp(t, h)
+	a.openFileView("demo.go", 1)
+	buf, _ := renderAppText(a, 100, 18)
+	fv := mustFileView(t, a)
+
+	// Locate "func fn03" (line 3, 0-based index 2) and "func fn05" (line 5, index 4).
+	fn03X, fn03Y, ok := findTokenPosInBuffer(buf, "func fn03")
+	if !ok {
+		t.Fatal("func fn03 not found in rendered buffer")
+	}
+	fn05X, fn05Y, ok := findTokenPosInBuffer(buf, "func fn05")
+	if !ok {
+		t.Fatal("func fn05 not found in rendered buffer")
+	}
+
+	// 1. Single left-click inside code area moves cursor and does not emit copy.
+	a.Dispatch(ActionClick{X: fn05X + 2, Y: fn05Y, Button: 1})
+	fx := a.Dispatch(ActionRelease{X: fn05X + 2, Y: fn05Y, Button: 1})
+	if fv.cursor != 4 {
+		t.Fatalf("after click on line 5: cursor=%d, want 4", fv.cursor)
+	}
+	if len(fx) != 0 {
+		t.Fatalf("single click without drag emitted effects: %v", fx)
+	}
+
+	// 2. Drag across "fn03" on line 3: highlights only code cells (never gutter) and copies on release.
+	a.Dispatch(ActionClick{X: fn03X + 5, Y: fn03Y, Button: 1})
+	a.Dispatch(ActionMotion{X: fn03X + 8, Y: fn03Y, Button: 1})
+	buf, _ = renderAppText(a, 100, 18)
+	if gotBg := buf.Cell(fn03X+5, fn03Y).Style.Bg; gotBg == a.Theme.BgRaised || gotBg == a.Theme.BgOverlay {
+		t.Fatalf("selected cell bg = %v, expected drag selection highlight distinct from row bg", gotBg)
+	}
+	if unselBg := buf.Cell(fn03X, fn03Y).Style.Bg; unselBg != a.Theme.BgRaised {
+		t.Fatalf("unselected code cell bg = %v, want Theme.BgRaised (%v)", unselBg, a.Theme.BgRaised)
+	}
+	if gutterBg := buf.Cell(fn03X-2, fn03Y).Style.Bg; gutterBg != a.Theme.BgRaised {
+		t.Fatalf("gutter cell bg = %v, want Theme.BgRaised (%v) without selection highlight", gutterBg, a.Theme.BgRaised)
+	}
+	fx = a.Dispatch(ActionRelease{X: fn03X + 8, Y: fn03Y, Button: 1})
+	if len(fx) != 1 {
+		t.Fatalf("expected 1 EffectCopy on drag release, got %v", fx)
+	}
+	cp, ok := fx[0].(EffectCopy)
+	if !ok || cp.Text != "fn03" || cp.Label != "1 line" {
+		t.Fatalf("unexpected EffectCopy: %+v", fx[0])
+	}
+
+	// 3. Clicking border, header, footer, or scrollbar must not close overlay or corrupt selection.
+	borderClicks := [][2]int{
+		{a.overlayRect.X, a.overlayRect.Y},                // border
+		{a.overlayRect.X + 2, a.overlayRect.Y + 1},        // header
+		{a.overlayRect.X + 2, a.overlayRect.Bottom() - 2}, // footer
+		{a.overlayRect.Right() - 2, fn03Y},                // scrollbar
+	}
+	for _, pt := range borderClicks {
+		a.Dispatch(ActionClick{X: pt[0], Y: pt[1], Button: 1})
+		a.Dispatch(ActionRelease{X: pt[0], Y: pt[1], Button: 1})
+		if a.overlay == nil {
+			t.Fatalf("click at %v unexpectedly closed overlay", pt)
+		}
+	}
+	// `y` copies the active selection when present (still intact after chrome clicks).
+	fx = a.Dispatch(ActionRune{Runes: []rune{'y'}})
+	if len(fx) != 1 {
+		t.Fatalf("expected y to copy active selection, got %v", fx)
+	}
+	if cp, ok := fx[0].(EffectCopy); !ok || cp.Text != "fn03" {
+		t.Fatalf("y with active selection copied %+v, want fn03", fx[0])
+	}
+
+	// 4. Horizontal pan (`colOffset > 0`) + multi-line drag + search highlight active.
+	fv.UpdateSearch("fn04")
+	fv.Pan(5) // shifts "func fn03()..." so "fn03()..." starts at column 0 of text viewport
+	buf, _ = renderAppText(a, 100, 18)
+	panX, panY, ok := findTokenPosInBuffer(buf, "fn03()")
+	if !ok {
+		t.Fatal("panned fn03() not found in rendered buffer")
+	}
+	a.Dispatch(ActionClick{X: panX, Y: panY, Button: 1})
+	a.Dispatch(ActionMotion{X: panX + 3, Y: panY + 1, Button: 1})
+	fx = a.Dispatch(ActionRelease{X: panX + 3, Y: panY + 1, Button: 1})
+	if len(fx) != 1 {
+		t.Fatalf("expected EffectCopy after panned multi-line drag, got %v", fx)
+	}
+	cp, ok = fx[0].(EffectCopy)
+	if !ok || !strings.HasPrefix(cp.Text, "fn03()") || !strings.HasSuffix(cp.Text, "func fn04") || strings.Contains(cp.Text, "│") {
+		t.Fatalf("panned multi-line copy = %q, want prefix 'fn03()' and suffix 'func fn04' without gutter", cp.Text)
+	}
+
+	// 5. Edge autoscroll when dragging below the code viewport.
+	fv.Pan(-fv.colOffset)
+	fv.JumpToLine(1)
+	buf, _ = renderAppText(a, 100, 14)
+	startX, startY, ok := findTokenPosInBuffer(buf, "package demo")
+	if !ok {
+		t.Fatal("package demo not found")
+	}
+	a.Dispatch(ActionClick{X: startX, Y: startY, Button: 1})
+	beforeTop := fv.top
+	a.Dispatch(ActionMotion{X: startX + 4, Y: a.overlayRect.Bottom() + 2, Button: 1})
+	if fv.top <= beforeTop {
+		t.Fatalf("expected drag below viewport to autoscroll top from %d, got %d", beforeTop, fv.top)
+	}
+	if !a.animating() {
+		t.Fatal("expected a.animating() to be true during edge drag")
+	}
+	topAfterMotion := fv.top
+	a.Dispatch(ActionTick{})
+	if fv.top <= topAfterMotion || !a.TickMoved() {
+		t.Fatalf("expected ActionTick to continue edge autoscroll: top %d -> %d, tickMoved=%v", topAfterMotion, fv.top, a.TickMoved())
+	}
+	fx = a.Dispatch(ActionRelease{X: startX + 4, Y: a.overlayRect.Bottom() + 2, Button: 1})
+	if len(fx) != 1 {
+		t.Fatalf("expected EffectCopy after edge-autoscrolled drag, got %v", fx)
+	}
+	if cp, ok := fx[0].(EffectCopy); !ok || !strings.HasPrefix(cp.Text, "package demo") || strings.Count(cp.Text, "\n") < 5 {
+		t.Fatalf("edge-autoscrolled copy too short: %q", cp.Text)
+	}
+
+	// 6. Click outside modal still dismisses OverlayFileView.
+	a.Dispatch(ActionClick{X: 0, Y: 0, Button: 1})
+	if a.overlay != nil {
+		t.Fatal("expected left-click outside overlayRect to dismiss OverlayFileView")
+	}
+
+	// 7. Binary file must not enable text selection or lexer scanning.
+	a.openFileView("bin.dat", 1)
+	renderAppText(a, 100, 18)
+	bfv := mustFileView(t, a)
+	if len(bfv.lineLexStates) != 0 {
+		t.Fatalf("binary file should not precompute lexer states, got %d", len(bfv.lineLexStates))
+	}
+	cx, cy := a.overlayRect.X+10, a.overlayRect.Y+4
+	a.Dispatch(ActionClick{X: cx, Y: cy, Button: 1})
+	a.Dispatch(ActionMotion{X: cx + 10, Y: cy + 1, Button: 1})
+	if fx := a.Dispatch(ActionRelease{X: cx + 10, Y: cy + 1, Button: 1}); len(fx) != 0 {
+		t.Fatalf("binary file drag should not emit copy effect, got %v", fx)
+	}
+}
