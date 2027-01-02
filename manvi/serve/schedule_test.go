@@ -3,9 +3,12 @@ package serve
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"net"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -210,4 +213,414 @@ func TestScheduleRunnerFailClosedApprovalParkingAndResolution(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for decision delivery")
 	}
+}
+
+func installFailTerminalStatusTrigger(t *testing.T, dir string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", filepath.Join(dir, "sessions.sqlite")+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	_, err = db.Exec(`
+		CREATE TRIGGER fail_terminal_status_update
+		BEFORE UPDATE ON schedules
+		WHEN NEW.status IN ('completed', 'failed')
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated disk full');
+		END;
+	`)
+	if err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+	return db
+}
+
+func TestScheduleRunnerFailedTerminalStatusLogsReconcilesAndAllowsIdleExit(t *testing.T) {
+	t.Parallel()
+
+	t.Run("reconciles_completed_and_preserves_pending_active_count", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		st := sessstore.NewStore(dir)
+		defer func() { _ = st.Close() }()
+
+		var logBuf syncBuffer
+		executed := make(chan string, 1)
+		runner, err := NewScheduleRunner(ScheduleRunnerConfig{
+			Store: st,
+			Log:   &logBuf,
+			Exec: func(_ context.Context, sched sessstore.Schedule, _ ui.Approver) error {
+				executed <- sched.ID
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewScheduleRunner: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		created, werr := runner.Create(ctx, SessionScheduleCreateParams{
+			SessionID: "sess-reconcile",
+			Prompt:    "finish turn",
+			DelayMS:   10,
+		})
+		if werr != nil {
+			t.Fatalf("Create: %v", werr)
+		}
+		db := installFailTerminalStatusTrigger(t, dir)
+
+		if err := runner.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = runner.Close() }()
+
+		select {
+		case id := <-executed:
+			if id != created.ID {
+				t.Fatalf("executed %q, want %q", id, created.ID)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for schedule execution")
+		}
+		runner.runWG.Wait()
+
+		logs := logBuf.String()
+		if !strings.Contains(logs, created.ID) || !strings.Contains(logs, string(sessstore.ScheduleCompleted)) || !strings.Contains(logs, "simulated disk full") {
+			t.Fatalf("expected failed status update log with schedule ID, target status, and error; got:\n%s", logs)
+		}
+
+		// SQLite still shows running while unwritable, yet ActiveCount must be 0.
+		stored, err := st.GetSchedule(ctx, created.ID)
+		if err != nil {
+			t.Fatalf("GetSchedule: %v", err)
+		}
+		if stored.Status != sessstore.ScheduleRunning {
+			t.Fatalf("expected stale running row while trigger active, got %q", stored.Status)
+		}
+		if got := runner.ActiveCount(ctx); got != 0 {
+			t.Fatalf("ActiveCount while finished schedule queued for reconciliation = %d, want 0", got)
+		}
+
+		// A genuinely pending future schedule must still keep ActiveCount > 0.
+		future, werr := runner.Create(ctx, SessionScheduleCreateParams{
+			SessionID: "sess-future",
+			Prompt:    "later",
+			DelayMS:   60_000,
+		})
+		if werr != nil {
+			t.Fatalf("Create future: %v", werr)
+		}
+		if got := runner.ActiveCount(ctx); got != 1 {
+			t.Fatalf("ActiveCount with 1 genuinely pending schedule = %d, want 1", got)
+		}
+		if _, werr := runner.Cancel(ctx, future.ID); werr != nil {
+			t.Fatalf("Cancel future: %v", werr)
+		}
+
+		// Restore writability and wait for reconciliation on scheduler loop ticks.
+		if _, err := db.Exec(`DROP TRIGGER fail_terminal_status_update`); err != nil {
+			t.Fatalf("drop trigger: %v", err)
+		}
+
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			stored, err = st.GetSchedule(ctx, created.ID)
+			if err == nil && stored.Status == sessstore.ScheduleCompleted {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("schedule %s was not reconciled to completed; last status=%q (err=%v)", created.ID, stored.Status, err)
+	})
+
+	t.Run("reconciles_failed_status_when_writable", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		st := sessstore.NewStore(dir)
+		defer func() { _ = st.Close() }()
+
+		var logBuf syncBuffer
+		executed := make(chan string, 1)
+		runner, err := NewScheduleRunner(ScheduleRunnerConfig{
+			Store: st,
+			Log:   &logBuf,
+			Exec: func(_ context.Context, sched sessstore.Schedule, _ ui.Approver) error {
+				executed <- sched.ID
+				return errors.New("turn boom")
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewScheduleRunner: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		created, werr := runner.Create(ctx, SessionScheduleCreateParams{
+			SessionID: "sess-reconcile-fail",
+			Prompt:    "fail turn",
+			DelayMS:   10,
+		})
+		if werr != nil {
+			t.Fatalf("Create: %v", werr)
+		}
+		db := installFailTerminalStatusTrigger(t, dir)
+
+		if err := runner.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = runner.Close() }()
+
+		select {
+		case <-executed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for schedule execution")
+		}
+		runner.runWG.Wait()
+
+		logs := logBuf.String()
+		if !strings.Contains(logs, created.ID) || !strings.Contains(logs, string(sessstore.ScheduleFailed)) || !strings.Contains(logs, "simulated disk full") {
+			t.Fatalf("expected failed status update log with schedule ID, failed status, and error; got:\n%s", logs)
+		}
+		if got := runner.ActiveCount(ctx); got != 0 {
+			t.Fatalf("ActiveCount = %d, want 0", got)
+		}
+
+		if _, err := db.Exec(`DROP TRIGGER fail_terminal_status_update`); err != nil {
+			t.Fatalf("drop trigger: %v", err)
+		}
+
+		deadline := time.Now().Add(4 * time.Second)
+		var stored sessstore.Schedule
+		for time.Now().Before(deadline) {
+			stored, err = st.GetSchedule(ctx, created.ID)
+			if err == nil && stored.Status == sessstore.ScheduleFailed {
+				if stored.LastError != "turn boom" {
+					t.Fatalf("reconciled LastError = %q, want %q", stored.LastError, "turn boom")
+				}
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("schedule %s was not reconciled to failed; last status=%q (err=%v)", created.ID, stored.Status, err)
+	})
+
+	t.Run("idle_exit_not_blocked_when_terminal_update_fails", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		st := sessstore.NewStore(dir)
+		defer func() { _ = st.Close() }()
+
+		var logBuf syncBuffer
+		executed := make(chan string, 1)
+		runner, err := NewScheduleRunner(ScheduleRunnerConfig{
+			Store: st,
+			Log:   &logBuf,
+			Exec: func(_ context.Context, sched sessstore.Schedule, _ ui.Approver) error {
+				executed <- sched.ID
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewScheduleRunner: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		created, werr := runner.Create(ctx, SessionScheduleCreateParams{
+			SessionID: "sess-idle-unwritable",
+			Prompt:    "finish turn",
+			DelayMS:   10,
+		})
+		if werr != nil {
+			t.Fatalf("Create: %v", werr)
+		}
+		_ = installFailTerminalStatusTrigger(t, dir)
+
+		if err := runner.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = runner.Close() }()
+
+		sockPath := filepath.Join(socketTestDir(t), "serve.sock")
+		srv, err := ListenSocket(ctx, SocketConfig{
+			Path:      sockPath,
+			IdleExit:  150 * time.Millisecond,
+			Scheduler: runner,
+			Options: Options{
+				HardRules: true,
+				Modules:   []Module{ScheduleModule{Runner: runner}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("ListenSocket: %v", err)
+		}
+
+		serveDone := make(chan error, 1)
+		go func() { serveDone <- srv.Serve(ctx) }()
+
+		select {
+		case id := <-executed:
+			if id != created.ID {
+				t.Fatalf("executed %q, want %q", id, created.ID)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for schedule execution")
+		}
+
+		select {
+		case err := <-serveDone:
+			if err != nil {
+				t.Fatalf("Serve returned error: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("daemon did not idle-exit after scheduled turn finished with failed terminal status write")
+		}
+
+		logs := logBuf.String()
+		if !strings.Contains(logs, created.ID) || !strings.Contains(logs, string(sessstore.ScheduleCompleted)) || !strings.Contains(logs, "simulated disk full") {
+			t.Fatalf("expected failed status update log with schedule ID, target status, and error; got:\n%s", logs)
+		}
+		if !strings.Contains(logs, "attempt 4/4") {
+			t.Fatalf("expected bounded immediate retries before reconciliation; got:\n%s", logs)
+		}
+	})
+
+	t.Run("retries_transient_failure_before_queuing", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		st := sessstore.NewStore(dir)
+		defer func() { _ = st.Close() }()
+
+		var logBuf syncBuffer
+		executed := make(chan string, 1)
+		runner, err := NewScheduleRunner(ScheduleRunnerConfig{
+			Store: st,
+			Log:   &logBuf,
+			Exec: func(_ context.Context, sched sessstore.Schedule, _ ui.Approver) error {
+				executed <- sched.ID
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewScheduleRunner: %v", err)
+		}
+
+		attempts := 0
+		runner.updateStatusFn = func(ctx context.Context, id string, status sessstore.ScheduleStatus, lastErr, approvalID string) (sessstore.Schedule, error) {
+			if status == sessstore.ScheduleCompleted {
+				attempts++
+				if attempts <= 2 {
+					return sessstore.Schedule{}, errors.New("SQLITE_BUSY")
+				}
+			}
+			return st.UpdateScheduleStatus(ctx, id, status, lastErr, approvalID)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		created, werr := runner.Create(ctx, SessionScheduleCreateParams{
+			SessionID: "sess-transient",
+			Prompt:    "finish turn",
+			DelayMS:   10,
+		})
+		if werr != nil {
+			t.Fatalf("Create: %v", werr)
+		}
+		if err := runner.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = runner.Close() }()
+
+		select {
+		case <-executed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for schedule execution")
+		}
+		runner.runWG.Wait()
+
+		stored, err := st.GetSchedule(ctx, created.ID)
+		if err != nil {
+			t.Fatalf("GetSchedule: %v", err)
+		}
+		if stored.Status != sessstore.ScheduleCompleted {
+			t.Fatalf("status = %q, want completed after transient retry", stored.Status)
+		}
+		if attempts != 3 {
+			t.Fatalf("completed update attempts = %d, want 3", attempts)
+		}
+		if runner.hasPendingStatusUpdates() {
+			t.Fatalf("expected empty reconciliation queue after immediate retry succeeded")
+		}
+		logs := logBuf.String()
+		if !strings.Contains(logs, created.ID) || !strings.Contains(logs, string(sessstore.ScheduleCompleted)) || !strings.Contains(logs, "SQLITE_BUSY") {
+			t.Fatalf("expected transient failure to be logged; got:\n%s", logs)
+		}
+	})
+
+	t.Run("logs_park_approval_status_update_errors", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		st := sessstore.NewStore(dir)
+		defer func() { _ = st.Close() }()
+
+		var logBuf syncBuffer
+		runner, err := NewScheduleRunner(ScheduleRunnerConfig{
+			Store: st,
+			Log:   &logBuf,
+			Exec: func(ctx context.Context, _ sessstore.Schedule, approver ui.Approver) error {
+				_, askErr := approver.Approve(ctx, ui.Request{
+					ID:     "appr-log-err",
+					Rule:   "command.shell",
+					Reason: "test",
+				})
+				return askErr
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewScheduleRunner: %v", err)
+		}
+		runner.updateStatusFn = func(ctx context.Context, id string, status sessstore.ScheduleStatus, lastErr, approvalID string) (sessstore.Schedule, error) {
+			if status == sessstore.ScheduleApprovalWaiting || status == sessstore.ScheduleRunning {
+				return sessstore.Schedule{}, errors.New("approval status write failed")
+			}
+			return st.UpdateScheduleStatus(ctx, id, status, lastErr, approvalID)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		created, werr := runner.Create(ctx, SessionScheduleCreateParams{
+			SessionID: "sess-appr-log",
+			Prompt:    "run",
+			DelayMS:   10,
+		})
+		if werr != nil {
+			t.Fatalf("Create: %v", werr)
+		}
+		if err := runner.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = runner.Close() }()
+
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if len(runner.ListApprovals("sess-appr-log")) == 1 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if _, derr := runner.DecideApproval(SessionApprovalsDecideParams{
+			ApprovalID: "appr-log-err",
+			Allow:      true,
+		}); derr != nil {
+			t.Fatalf("DecideApproval: %v", derr)
+		}
+		runner.runWG.Wait()
+
+		logs := logBuf.String()
+		if !strings.Contains(logs, created.ID) || !strings.Contains(logs, string(sessstore.ScheduleApprovalWaiting)) || !strings.Contains(logs, string(sessstore.ScheduleRunning)) || !strings.Contains(logs, "approval status write failed") {
+			t.Fatalf("expected approval_waiting and running status write errors to be logged; got:\n%s", logs)
+		}
+	})
 }
