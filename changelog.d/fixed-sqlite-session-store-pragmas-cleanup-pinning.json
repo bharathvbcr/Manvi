@@ -1,0 +1,5 @@
+{
+  "kind": "fixed",
+  "consumers": ["cli", "serve"],
+  "summary": "The SQLite session store now applies busy_timeout, synchronous=FULL, and foreign_keys=ON via a properly escaped file URI DSN so replacement pooled connections retain them, sets WAL mode only during writable opens, removes newly created database files on failed initial creation so read-only opens do not wedge as CorruptError, and defers in-memory Log pinning until after COMMIT succeeds."
+}

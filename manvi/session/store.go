@@ -174,6 +174,7 @@ type Store struct {
 	afterList  func()
 	beforeRead func()
 	writeStep  func(step string)
+	initSchema func(*sql.DB) error
 }
 
 func (s *Store) clock() time.Time {
@@ -791,6 +792,7 @@ func (s *Store) Save(id string, log *Log) (SaveReport, error) {
 	droppedTurns := 0
 	oversize := false
 	minKeptSeq := 1
+	var pinMap map[int]json.RawMessage
 
 	totalSerialized := arrayLenFromSum(finalEventBytes, finalEventCount)
 	if totalSerialized > maxBytes {
@@ -837,11 +839,11 @@ func (s *Store) Save(id string, log *Log) (SaveReport, error) {
 		if from > 0 {
 			cutoffSeq := headers[from].seq
 			if log.isBackedBy(s, id) {
-				pinMap, err := loadEventDataBeforeTx(ctx, conn, id, cutoffSeq)
+				var err error
+				pinMap, err = loadEventDataBeforeTx(ctx, conn, id, cutoffSeq)
 				if err != nil {
 					return SaveReport{}, err
 				}
-				log.pinFromMap(pinMap)
 			}
 			if _, err := conn.ExecContext(ctx, `DELETE FROM events WHERE session_id = ? AND seq < ?`, id, cutoffSeq); err != nil {
 				return SaveReport{}, fmt.Errorf("session: trimming events for %s: %w", id, err)
@@ -946,6 +948,10 @@ func (s *Store) Save(id string, log *Log) (SaveReport, error) {
 	s.knownTrimmed[id] = cumulative
 	s.knownCreatedAt[id] = createdAt
 	s.mu.Unlock()
+
+	// Pin trimmed events in memory only after COMMIT succeeds so a failed
+	// transaction leaves the resident Log unchanged.
+	log.pinFromMap(pinMap)
 
 	// Evict persisted payloads from the in-memory Log so resident memory stays
 	// bounded; only evict events that actually remain in SQLite (>= minKeptSeq).
