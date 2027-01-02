@@ -399,6 +399,8 @@ function parseToolVersions(text) {
  *   verifyYaml: string,
  *   nightlyVerifyYaml?: string,
  *   rollbackYaml?: string,
+ *   pinParityYaml?: string,
+ *   scorecardYaml?: string,
  *   publishScript: string,
  *   buildScript: string,
  *   toolVersionsEnv?: string,
@@ -408,7 +410,17 @@ function parseToolVersions(text) {
 export function workflowProblems(sources) {
   /** @type {string[]} */
   const errors = [];
-  const { releaseYaml, verifyYaml, nightlyVerifyYaml, rollbackYaml, publishScript, buildScript, toolVersionsEnv } = sources;
+  const {
+    releaseYaml,
+    verifyYaml,
+    nightlyVerifyYaml,
+    rollbackYaml,
+    pinParityYaml,
+    scorecardYaml,
+    publishScript,
+    buildScript,
+    toolVersionsEnv,
+  } = sources;
   if (!publishScript.includes("--notes-file") || !publishScript.includes("docs/releases/")) {
     errors.push("release publish does not read docs/releases/ via --notes-file");
   }
@@ -432,6 +444,23 @@ export function workflowProblems(sources) {
   }
   if (!releaseYaml.includes("cancel-in-progress: false")) {
     errors.push("release.yml cancels an in-progress publish");
+  }
+  const stripYamlComments = (/** @type {string} */ text) =>
+    text.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+  if (/^\s*cancel-in-progress:\s*true\b/m.test(stripYamlComments(verifyYaml))) {
+    errors.push("verify.yml sets unconditional cancel-in-progress: true; restrict cancellation to pull_request runs");
+  }
+  if (pinParityYaml !== undefined && /^\s*cancel-in-progress:\s*true\b/m.test(stripYamlComments(pinParityYaml))) {
+    errors.push("pin-parity.yml sets unconditional cancel-in-progress: true; restrict cancellation to pull_request runs");
+  }
+  if (scorecardYaml !== undefined) {
+    const scorecardNoComments = stripYamlComments(scorecardYaml);
+    if (
+      /^\s*cancel-in-progress:\s*true\b/m.test(scorecardNoComments) ||
+      !/^\s*cancel-in-progress:\s*false\b/m.test(scorecardNoComments)
+    ) {
+      errors.push("scorecard.yml sets cancel-in-progress: true or omits cancel-in-progress: false");
+    }
   }
   if (!releaseYaml.includes("scripts/release-verify-gate.sh") || !/needs:\s*\[[^\]]*\bgate\b/.test(releaseYaml)) {
     errors.push("release.yml does not make publish depend on the verify gate (scripts/release-verify-gate.sh)");
@@ -1491,6 +1520,8 @@ export function main(argv = process.argv.slice(2)) {
         verifyYaml: readFileSync(path.join(root, ".github", "workflows", "verify.yml"), "utf8"),
         nightlyVerifyYaml: readFileSync(path.join(root, ".github", "workflows", "nightly-verify.yml"), "utf8"),
         rollbackYaml: readFileSync(path.join(root, ".github", "workflows", "rollback-release.yml"), "utf8"),
+        pinParityYaml: readFileSync(path.join(root, ".github", "workflows", "pin-parity.yml"), "utf8"),
+        scorecardYaml: readFileSync(path.join(root, ".github", "workflows", "scorecard.yml"), "utf8"),
         publishScript: readFileSync(path.join(root, "scripts", "release-publish.sh"), "utf8"),
         buildScript: readFileSync(path.join(root, "scripts", "release-build.sh"), "utf8"),
         toolVersionsEnv: readFileSync(path.join(root, "scripts", "tool-versions.env"), "utf8"),

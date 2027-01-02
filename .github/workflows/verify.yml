@@ -34,12 +34,15 @@ on:
   pull_request:
   workflow_dispatch:
 
-# A superseded push has nothing to say about the branch's current head. The
-# event is part of the group so workflow_dispatch runs do not supersede push
-# runs on the same commit.
+# Only pull request runs cancel earlier runs on the same ref. Pushes to main
+# and release/v* (and workflow_dispatch runs) are never cancelled so every
+# merged commit keeps a completed verify verdict for scripts/release-verify-gate.sh.
+# Grouping non-PR events by github.run_id rather than github.ref also prevents
+# GitHub Actions from dropping queued/pending runs when consecutive pushes land
+# before earlier runs finish.
 concurrency:
-  group: verify-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: verify-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
