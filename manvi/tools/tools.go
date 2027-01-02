@@ -648,7 +648,9 @@ func NewRegistry(b *bus.Bus) *Registry {
 }
 
 // Register adds a tool. A duplicate name is an error: two tools answering to
-// one name would make which body ran depend on registration order.
+// one name would make which body ran depend on registration order. An Extended
+// tool may not belong to GroupCore because core tools are always bootstrap
+// active and core is never an unloaded extended group.
 func (r *Registry) Register(t Tool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -660,6 +662,9 @@ func (r *Registry) Register(t Tool) error {
 	}
 	if t.Handler == nil {
 		return fmt.Errorf("tools: %q has no handler", t.Schema.Name)
+	}
+	if t.Extended && t.Group == GroupCore {
+		return fmt.Errorf("tools: %q cannot be Extended in %q group", t.Schema.Name, GroupCore)
 	}
 	compiled, err := schemaval.CompileInputSchema(t.Schema.Name, t.Schema.InputSchema)
 	if err != nil {
