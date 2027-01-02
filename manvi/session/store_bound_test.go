@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Save and Load share one bound: a final turn past what Load will read is
@@ -98,4 +99,68 @@ func TestSaveAcceptsAFileExactlyAtTheLoadBound(t *testing.T) {
 		return
 	}
 	t.Fatal("could not land a file exactly on the bound")
+}
+
+func TestSaveEvictsPrunedSessionIDsFromTrackingMaps(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	store := newTestStore(t, dir)
+	store.setLimits(0, 3)
+	store.Now = func() time.Time { return now }
+
+	ids := make([]string, 6)
+	for i := range ids {
+		now = now.Add(time.Second)
+		id := newID(t)
+		ids[i] = id
+		log := NewLog()
+		conversation(t, log, "prompt", "tool", "answer")
+		if _, err := store.Save(id, log); err != nil {
+			t.Fatalf("Save(%d, %s): %v", i, id, err)
+		}
+	}
+
+	listed, err := store.List()
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(listed) != 3 {
+		t.Fatalf("List() returned %d sessions, want 3", len(listed))
+	}
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if len(store.knownGen) != 3 || len(store.knownLastSeq) != 3 || len(store.knownTrimmed) != 3 || len(store.knownCreatedAt) != 3 {
+		t.Fatalf("tracking map lengths = (gen:%d, lastSeq:%d, trimmed:%d, createdAt:%d), want all 3",
+			len(store.knownGen), len(store.knownLastSeq), len(store.knownTrimmed), len(store.knownCreatedAt))
+	}
+	for _, prunedID := range ids[:3] {
+		if _, ok := store.knownGen[prunedID]; ok {
+			t.Errorf("knownGen still contains pruned session %s", prunedID)
+		}
+		if _, ok := store.knownLastSeq[prunedID]; ok {
+			t.Errorf("knownLastSeq still contains pruned session %s", prunedID)
+		}
+		if _, ok := store.knownTrimmed[prunedID]; ok {
+			t.Errorf("knownTrimmed still contains pruned session %s", prunedID)
+		}
+		if _, ok := store.knownCreatedAt[prunedID]; ok {
+			t.Errorf("knownCreatedAt still contains pruned session %s", prunedID)
+		}
+	}
+	for _, keptID := range ids[3:] {
+		if store.knownGen[keptID] != 1 {
+			t.Errorf("knownGen[%s] = %d, want 1", keptID, store.knownGen[keptID])
+		}
+		if store.knownLastSeq[keptID] == 0 {
+			t.Errorf("knownLastSeq[%s] = 0, want > 0", keptID)
+		}
+		if _, ok := store.knownTrimmed[keptID]; !ok {
+			t.Errorf("knownTrimmed missing kept session %s", keptID)
+		}
+		if store.knownCreatedAt[keptID].IsZero() {
+			t.Errorf("knownCreatedAt[%s] is zero", keptID)
+		}
+	}
 }
