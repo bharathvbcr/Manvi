@@ -58,10 +58,27 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_WORKER_REQUEST_BYTES: usize = 21 * 1024 * 1024;
 pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 20 * 1024 * 1024;
+/// Maximum serialized byte size of an unsolicited pushed accessibility
+/// observation frame. Strictly below [`MAX_RESPONSE_BYTES`] so pushed snapshots
+/// never exceed the client scanner buffer.
+pub const MAX_PUSH_OBSERVATION_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_NODES: usize = 2_000;
 pub const MAX_DEPTH: usize = 40;
 pub const MAX_TEXT_BYTES: usize = 8_192;
 pub const MAX_IMAGE_PIXELS: usize = 8_000_000;
+
+/// Event tag carried on unsolicited broker NDJSON frames for pushed
+/// accessibility observations.
+pub const EVENT_AX_OBSERVATION: &str = "ax_observation";
+
+/// Native macOS accessibility notifications monitored by the AX watcher.
+pub const AX_WATCHER_NOTIFICATIONS: &[&str] = &[
+    "AXFocusedUIElementChanged",
+    "AXFocusedWindowChanged",
+    "AXWindowCreated",
+    "AXSheetCreated",
+    "AXValueChanged",
+];
 
 /// Serde helper: omit a recorded flag from the wire when nothing was recorded.
 fn is_false(value: &bool) -> bool {
@@ -164,6 +181,41 @@ impl SessionMode {
     }
 }
 
+/// Unsolicited NDJSON event frame emitted by the broker when a debounced
+/// accessibility-only snapshot settles for a subscribed session. Carries no
+/// request `id` so it cannot collide with RPC [`Response`] dispatch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservationEvent {
+    pub event: String,
+    pub session_id: String,
+    pub epoch: u64,
+    pub observation: Observation,
+}
+
+impl ObservationEvent {
+    pub fn ax_observation(
+        session_id: impl Into<String>,
+        epoch: u64,
+        observation: Observation,
+    ) -> Self {
+        Self {
+            event: EVENT_AX_OBSERVATION.into(),
+            session_id: session_id.into(),
+            epoch,
+            observation,
+        }
+    }
+}
+
+/// NDJSON line emitted by the supervised `ax-watcher` helper process to the
+/// broker over stdout.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum AxWatcherEvent {
+    Ready,
+    AxNotification { notification: String },
+}
+
 /// The operations a guide session answers. It shows and observes, so nothing
 /// that dispatches, approves or focuses is among them.
 pub const GUIDE_OPS: &[&str] = &[
@@ -175,6 +227,8 @@ pub const GUIDE_OPS: &[&str] = &[
     "resume",
     "detach",
     "cancel",
+    "subscribe_ax",
+    "unsubscribe_ax",
 ];
 
 /// Whether a guide session answers `op`.
