@@ -22,6 +22,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/fnmatch"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/Manvi/manvi/internal/winpath"
 )
 
 // IsolationPosture names the three ordered isolation tiers.
@@ -2041,6 +2042,7 @@ func FindSecretPathsWithOptions(ctx context.Context, root string, m policy.Match
 				}
 			}
 			name := d.Name()
+			normName := winpath.StripADSAndTrailing(name)
 			switch {
 			case d.Type()&fs.ModeSymlink != 0:
 				childRel := name
@@ -2049,9 +2051,13 @@ func FindSecretPathsWithOptions(ctx context.Context, root string, m policy.Match
 				}
 				// A link is denied when its own name matches as a file, or when
 				// it names a secret directory subtree and resolves to a directory.
-				mayFile := task.ancestorMayMatch || prefilter.mayMatchFile(name, baseRelLen+len(name))
+				mayFile := task.ancestorMayMatch ||
+					prefilter.mayMatchFile(name, baseRelLen+len(name)) ||
+					(normName != name && prefilter.mayMatchFile(normName, baseRelLen+len(name)))
+				probeLen := len(childRel) + 1 + len(subtreeProbe)
 				mayDir := task.ancestorMayMatch || prefilter.probeMayMatch ||
-					prefilter.mayMatchDirSegment(name, len(childRel)+1+len(subtreeProbe))
+					prefilter.mayMatchDirSegment(name, probeLen) ||
+					(normName != name && prefilter.mayMatchDirSegment(normName, probeLen))
 				if !mayFile && !mayDir {
 					continue
 				}
@@ -2086,9 +2092,11 @@ func FindSecretPathsWithOptions(ctx context.Context, root string, m policy.Match
 					continue
 				}
 				childPath := filepath.Join(task.path, name)
-				nameMayMatch := prefilter.mayMatchDirSegment(name, len(childRel)+1+len(subtreeProbe))
+				probeLen := len(childRel) + 1 + len(subtreeProbe)
+				nameMayMatch := prefilter.mayMatchDirSegment(name, probeLen) ||
+					(normName != name && prefilter.mayMatchDirSegment(normName, probeLen))
 				if task.ancestorMayMatch || nameMayMatch || prefilter.probeMayMatch {
-					hit, mErr := m.MatchAnyFold(patterns, childRel+"/"+subtreeProbe)
+					hit, _, mErr := matchSecretPathAnyFold(m, patterns, childRel+"/"+subtreeProbe)
 					if mErr != nil {
 						fail(mErr)
 						return
@@ -2104,14 +2112,16 @@ func FindSecretPathsWithOptions(ctx context.Context, root string, m policy.Match
 					ancestorMayMatch: task.ancestorMayMatch || nameMayMatch,
 				})
 			default:
-				if !task.ancestorMayMatch && !prefilter.mayMatchFile(name, baseRelLen+len(name)) {
+				if !task.ancestorMayMatch &&
+					!prefilter.mayMatchFile(name, baseRelLen+len(name)) &&
+					(normName == name || !prefilter.mayMatchFile(normName, baseRelLen+len(name))) {
 					continue
 				}
 				childRel := name
 				if task.rel != "" {
 					childRel = task.rel + "/" + name
 				}
-				hit, mErr := m.MatchAnyFold(patterns, childRel)
+				hit, _, mErr := matchSecretPathAnyFold(m, patterns, childRel)
 				if mErr != nil {
 					fail(mErr)
 					return
@@ -2474,38 +2484,58 @@ type secretSymlinkMatch struct {
 	fileHit bool
 }
 
-// matchSecretSymlink tests whether childRel matches patterns directly (fileHit)
-// or as a secret directory subtree via childRel + "/" + subtreeProbe (dirHit).
-func matchSecretSymlink(m policy.Matcher, patterns []string, childRel string) (fileHit, dirHit bool, err error) {
+// matchSecretPathAnyFold tests rel and, if different, its winpath-normalized
+// form against patterns using m.MatchAnyFold, returning the match result and
+// the exact number of matcher invocations performed.
+func matchSecretPathAnyFold(m policy.Matcher, patterns []string, rel string) (hit bool, calls uint64, err error) {
 	if m == nil {
 		m = policy.GoMatcher
 	}
-	fileHit, err = m.MatchAnyFold(patterns, childRel)
+	calls = 1
+	hit, err = m.MatchAnyFold(patterns, rel)
+	if err != nil || hit {
+		return hit, calls, err
+	}
+	if norm := winpath.NormalizeSecretMatchPath(rel); norm != rel {
+		calls++
+		hit, err = m.MatchAnyFold(patterns, norm)
+		if err != nil {
+			return false, calls, err
+		}
+	}
+	return hit, calls, nil
+}
+
+// matchSecretSymlink tests whether childRel (or its winpath-normalized form)
+// matches patterns directly (fileHit) or as a secret directory subtree via
+// childRel + "/" + subtreeProbe (dirHit).
+func matchSecretSymlink(m policy.Matcher, patterns []string, childRel string) (fileHit, dirHit bool, calls uint64, err error) {
+	fileHit, fileCalls, err := matchSecretPathAnyFold(m, patterns, childRel)
 	if err != nil || fileHit {
-		return fileHit, false, err
+		return fileHit, false, fileCalls, err
 	}
-	dirHit, err = m.MatchAnyFold(patterns, childRel+"/"+subtreeProbe)
+	dirHit, dirCalls, err := matchSecretPathAnyFold(m, patterns, childRel+"/"+subtreeProbe)
 	if err != nil {
-		return false, false, err
+		return false, false, fileCalls + dirCalls, err
 	}
-	return false, dirHit, nil
+	return false, dirHit, fileCalls + dirCalls, nil
 }
 
 // classifySecretSymlink classifies a symlink entry at childRel/childPath using
 // matchSecretSymlink. It returns matched=true when either fileHit or dirHit
 // matched, along with the number of matcher invocations performed.
 func classifySecretSymlink(m policy.Matcher, patterns []string, childRel, childPath string) (match secretSymlinkMatch, matched bool, calls uint64, err error) {
-	fileHit, dirHit, err := matchSecretSymlink(m, patterns, childRel)
+	fileHit, dirHit, calls, err := matchSecretSymlink(m, patterns, childRel)
 	if err != nil {
-		return secretSymlinkMatch{}, false, 1, err
+		return secretSymlinkMatch{}, false, calls, err
 	}
 	if fileHit {
-		return secretSymlinkMatch{path: childPath, fileHit: true}, true, 1, nil
+		return secretSymlinkMatch{path: childPath, fileHit: true}, true, calls, nil
 	}
 	if dirHit {
-		return secretSymlinkMatch{path: childPath, fileHit: false}, true, 2, nil
+		return secretSymlinkMatch{path: childPath, fileHit: false}, true, calls, nil
 	}
-	return secretSymlinkMatch{}, false, 2, nil
+	return secretSymlinkMatch{}, false, calls, nil
 }
 
 // resolveSecretSymlink resolves a matched secret symlink into a denied file or
