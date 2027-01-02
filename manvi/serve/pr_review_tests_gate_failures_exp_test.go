@@ -94,7 +94,7 @@ func TestBaselineComparesWholeRunsOfRealTools(t *testing.T) {
 	if sandbox.ProbeHostContainment(t.Context()).Backend != sandbox.ContainmentBackendBwrap {
 		t.Skip("needs bubblewrap")
 	}
-	t.Setenv(affectedTestsGateEnv, "1")
+	setAffectedTestsGateForTest(t, true)
 	on := true
 	run := func(root, file, broken string) PRVerificationCheck {
 		t.Helper()

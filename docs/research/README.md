@@ -33,5 +33,5 @@ Every `docs/research/<topic>.md` file must include these headings:
 | `local-model-constrained-tools` | `MANVI_EXP_LOCAL_CONSTRAINED_TOOLS` | `env` | `active` | [`local-model-constrained-tools.md`](local-model-constrained-tools.md) |
 | `claim-verification` | `MANVI_EXP_CLAIM_VERIFY` | `env` | `iterate` | [`claim-verification.md`](claim-verification.md) |
 | `task-router` | `MANVI_EXP_TASK_ROUTER` (`//go:build research_task_router`) | `env` | `iterate` | [`task-router.md`](task-router.md) |
-| `affected-tests-gate` | `MANVI_EXP_AFFECTED_TESTS_GATE` | `env` | `iterate` | [`affected-tests-gate.md`](affected-tests-gate.md) |
+| `affected-tests-gate` | `MANVI_EXP_AFFECTED_TESTS_GATE` | `env` | `drop` | [`affected-tests-gate.md`](affected-tests-gate.md) ([round-2 results](2027-01-01-affected-tests-gate-round2-results.md)) |
 | `review-dependent-code` | `MANVI_EXP_REVIEW_DEPENDENT_CODE` | `env` | `iterate` | [`review-dependent-code.md`](review-dependent-code.md) |

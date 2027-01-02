@@ -312,9 +312,11 @@ def truth_quality(repos):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--corpus", default=str(replay.HERE / "corpus.json"))
     ap.add_argument("--split", choices=["tuning", "held_out"], required=True)
     ap.add_argument("--json")
     a = ap.parse_args()
+    replay.set_corpus(a.corpus)
     everything = [r for r in replay.corpus().values() if replay.split_of(r) == a.split and r["language"] != "java"]
     gaps = missing(everything)
     for name, ids in gaps.items():
