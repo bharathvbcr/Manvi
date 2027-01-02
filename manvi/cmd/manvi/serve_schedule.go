@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path/filepath"
 	"sync"
 	"time"
 
@@ -48,7 +47,7 @@ func executeScheduledSessionTurn(
 	if err != nil {
 		return err
 	}
-	unlock, err := lockScheduledSession(ctx, filepath.Join(store.Dir(), sched.SessionID))
+	unlock, err := lockSessionTurn(ctx, store.Dir(), sched.SessionID, nil)
 	if err != nil {
 		return err
 	}
@@ -90,12 +89,13 @@ func executeScheduledSessionTurn(
 	var saveMu sync.Mutex
 	var saveErr error
 	host := &harnessHost{
-		reg:         runReg,
-		sessions:    map[string]*tuiSession{viewID: s},
-		store:       runStore,
-		storeDir:    sessionsDir(),
-		sinks:       func(string) ui.Sink { return discardSink },
-		initialOpts: tuiOptions{},
+		reg:          runReg,
+		sessions:     map[string]*tuiSession{viewID: s},
+		store:        runStore,
+		storeDir:     sessionsDir(),
+		sinks:        func(string) ui.Sink { return discardSink },
+		initialOpts:  tuiOptions{},
+		turnLockHeld: true,
 		// Nobody watches this face, so a failed save fails the schedule.
 		saveSession: func(st *session.Store, id string, log *session.Log) (session.SaveReport, error) { //nolint:contextcheck // a canceled turn must still be saved, so the save does not take the turn's context
 			report, err := st.Save(id, log)
