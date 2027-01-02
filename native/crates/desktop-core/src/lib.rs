@@ -1,4 +1,5 @@
 //! Versioned native desktop contracts. Platform handles never cross this boundary.
+pub mod ax_event;
 pub mod browser;
 mod capture_flow;
 mod chord;
@@ -10,6 +11,9 @@ mod readback;
 mod sandbox;
 mod sandbox_io;
 mod visual;
+pub use ax_event::{
+    AXEvent, AXEventKind, AXWatcherFrame, BROKER_EVENT_AX, BrokerEvent, MACOS_AX_NOTIFICATIONS,
+};
 pub use browser::{
     BrowserDomAdapter, BrowserTransportKind, COMPOSED_MAX_DEPTH, COMPOSED_MAX_MS,
     COMPOSED_MAX_NODES, DomBudget, DomNode, DomQueryRequest, DomQueryResult, DomSelector,
@@ -70,15 +74,6 @@ pub const MAX_IMAGE_PIXELS: usize = 8_000_000;
 /// Event tag carried on unsolicited broker NDJSON frames for pushed
 /// accessibility observations.
 pub const EVENT_AX_OBSERVATION: &str = "ax_observation";
-
-/// Native macOS accessibility notifications monitored by the AX watcher.
-pub const AX_WATCHER_NOTIFICATIONS: &[&str] = &[
-    "AXFocusedUIElementChanged",
-    "AXFocusedWindowChanged",
-    "AXWindowCreated",
-    "AXSheetCreated",
-    "AXValueChanged",
-];
 
 /// Serde helper: omit a recorded flag from the wire when nothing was recorded.
 fn is_false(value: &bool) -> bool {
@@ -207,15 +202,6 @@ impl ObservationEvent {
     }
 }
 
-/// NDJSON line emitted by the supervised `ax-watcher` helper process to the
-/// broker over stdout.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum AxWatcherEvent {
-    Ready,
-    AxNotification { notification: String },
-}
-
 /// The operations a guide session answers. It shows and observes, so nothing
 /// that dispatches, approves or focuses is among them.
 pub const GUIDE_OPS: &[&str] = &[
@@ -223,12 +209,12 @@ pub const GUIDE_OPS: &[&str] = &[
     "resolve",
     "resolve_target",
     "overlay",
+    "subscribe_ax",
+    "unsubscribe_ax",
     "pause",
     "resume",
     "detach",
     "cancel",
-    "subscribe_ax",
-    "unsubscribe_ax",
 ];
 
 /// Whether a guide session answers `op`.

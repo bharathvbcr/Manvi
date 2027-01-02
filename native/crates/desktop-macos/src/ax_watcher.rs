@@ -1,343 +1,441 @@
-//! Supervised macOS accessibility observer mode.
+//! Supervised macOS `AXObserver` watcher helper.
 //!
-//! Runs a dedicated `CFRunLoop` thread that registers `AXObserverCreate` and
-//! `AXObserverAddNotification` for the five UI-change notifications, forwarding
-//! notification names over stdout as NDJSON lines without blocking the run loop.
+//! Runs a dedicated `CFRunLoop` thread observing the five lightweight
+//! accessibility notifications (`kAXFocusedUIElementChangedNotification`,
+//! `kAXFocusedWindowChangedNotification`, `kAXWindowCreatedNotification`,
+//! `kAXSheetCreatedNotification`, and `kAXValueChangedNotification`) for one
+//! target process PID, emitting compact metadata-only [`AXWatcherFrame`] NDJSON
+//! lines to stdout.
 
-#[cfg(target_os = "macos")]
-use desktop_core::{AX_WATCHER_NOTIFICATIONS, AxWatcherEvent, DesktopError, Result, err};
-#[cfg(target_os = "macos")]
-use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement};
-#[cfg(target_os = "macos")]
-use objc2_core_foundation::{CFRetained, CFRunLoop, CFString, kCFRunLoopDefaultMode};
-#[cfg(target_os = "macos")]
-use std::{
-    ffi::c_void,
-    io::{self, BufRead, Write},
-    ptr::NonNull,
-    sync::mpsc,
-    thread,
+use desktop_core::{AXEventKind, AXWatcherFrame, now_ms};
+use std::collections::VecDeque;
+use std::sync::{
+    Condvar, Mutex,
+    atomic::{AtomicU64, Ordering},
 };
 
-#[cfg(target_os = "macos")]
-type AXObserverRef = *mut c_void;
-#[cfg(target_os = "macos")]
-type CFRunLoopSourceRef = *mut c_void;
-#[cfg(target_os = "macos")]
-type CFRunLoopRef = *mut c_void;
-#[cfg(target_os = "macos")]
-type CFStringRef = *const c_void;
-#[cfg(target_os = "macos")]
-type AXUIElementRef = *const c_void;
+/// Maximum number of buffered AX events awaiting stdout flush before the oldest
+/// unread event is dropped.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MAX_QUEUED_EVENTS: usize = 64;
 
-#[cfg(target_os = "macos")]
-type AXObserverCallback = unsafe extern "C" fn(
-    observer: AXObserverRef,
-    element: AXUIElementRef,
-    notification: CFStringRef,
-    refcon: *mut c_void,
-);
-
-#[cfg(target_os = "macos")]
-#[link(name = "ApplicationServices", kind = "framework")]
-unsafe extern "C" {
-    fn AXObserverCreate(
-        application: i32,
-        callback: AXObserverCallback,
-        out_observer: *mut AXObserverRef,
-    ) -> i32;
-    fn AXObserverAddNotification(
-        observer: AXObserverRef,
-        element: AXUIElementRef,
-        notification: CFStringRef,
-        refcon: *mut c_void,
-    ) -> i32;
-    fn AXObserverRemoveNotification(
-        observer: AXObserverRef,
-        element: AXUIElementRef,
-        notification: CFStringRef,
-    ) -> i32;
-    fn AXObserverGetRunLoopSource(observer: AXObserverRef) -> CFRunLoopSourceRef;
+/// Bounded, non-blocking drop-oldest queue between the `AXObserver` callback
+/// and the stdout writer thread.
+struct BoundedEventQueue {
+    state: Mutex<(VecDeque<AXWatcherFrame>, bool)>,
+    cv: Condvar,
+    cap: usize,
 }
 
-#[cfg(target_os = "macos")]
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
-    fn CFRunLoopRemoveSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
-    fn CFRunLoopStop(rl: CFRunLoopRef);
-    fn CFRetain(cf: *const c_void) -> *const c_void;
-    fn CFRelease(cf: *const c_void);
-}
+impl BoundedEventQueue {
+    fn new(cap: usize) -> Self {
+        Self {
+            state: Mutex::new((VecDeque::with_capacity(cap), false)),
+            cv: Condvar::new(),
+            cap: cap.max(1),
+        }
+    }
 
-#[cfg(target_os = "macos")]
-struct CallbackContext {
-    tx: mpsc::SyncSender<String>,
-}
+    fn push(&self, frame: AXWatcherFrame) {
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        if guard.1 {
+            return;
+        }
+        if guard.0.len() >= self.cap {
+            guard.0.pop_front();
+        }
+        guard.0.push_back(frame);
+        self.cv.notify_one();
+    }
 
-/// Wrapper for sending a retained `CFRunLoopRef` across threads solely to call
-/// `CFRunLoopStop` during teardown (Apple documents `CFRunLoopStop` as
-/// thread-safe).
-#[cfg(target_os = "macos")]
-struct StopHandle(CFRunLoopRef);
+    fn pop_blocking(&self) -> Option<AXWatcherFrame> {
+        let mut guard = self.state.lock().ok()?;
+        loop {
+            if let Some(frame) = guard.0.pop_front() {
+                return Some(frame);
+            }
+            if guard.1 {
+                return None;
+            }
+            guard = self.cv.wait(guard).ok()?;
+        }
+    }
 
-#[cfg(target_os = "macos")]
-unsafe impl Send for StopHandle {}
-
-#[cfg(target_os = "macos")]
-impl StopHandle {
-    fn stop(&self) {
-        if !self.0.is_null() {
-            unsafe { CFRunLoopStop(self.0) };
+    fn close(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.1 = true;
+            self.cv.notify_all();
         }
     }
 }
 
-#[cfg(target_os = "macos")]
-impl Drop for StopHandle {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { CFRelease(self.0.cast()) };
-            self.0 = std::ptr::null_mut();
+/// Callback context shared with `AXObserverAddNotification` refcon.
+struct WatcherContext {
+    seq: AtomicU64,
+    queue: BoundedEventQueue,
+}
+
+impl WatcherContext {
+    fn new(cap: usize) -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            queue: BoundedEventQueue::new(cap),
         }
+    }
+
+    fn record(&self, kind: AXEventKind) {
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        self.queue.push(AXWatcherFrame {
+            kind,
+            seq,
+            timestamp_ms: now_ms(),
+        });
     }
 }
 
 #[cfg(target_os = "macos")]
-unsafe extern "C" fn ax_observer_callback(
-    _observer: AXObserverRef,
-    _element: AXUIElementRef,
-    notification: CFStringRef,
-    refcon: *mut c_void,
-) {
-    if refcon.is_null() || notification.is_null() {
-        return;
-    }
-    let ctx = unsafe { &*(refcon as *const CallbackContext) };
-    // Borrow the notification CFString without taking ownership (+0).
-    let Some(ptr) = NonNull::new(notification.cast_mut().cast::<CFString>()) else {
-        return;
+mod macos {
+    use super::{MAX_QUEUED_EVENTS, WatcherContext};
+    use desktop_core::{AXEventKind, DesktopError, MACOS_AX_NOTIFICATIONS, Response, Result, err};
+    use objc2_application_services::{AXError, AXIsProcessTrusted, AXObserver, AXUIElement};
+    use objc2_core_foundation::{CFRetained, CFRunLoop, CFString, kCFRunLoopDefaultMode};
+    use serde_json::json;
+    use std::{
+        ffi::c_void,
+        io::{self, BufRead, BufReader, Write},
+        ptr::NonNull,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        thread,
     };
-    let name = unsafe { ptr.as_ref().to_string() };
-    // Non-blocking send: never stall the CFRunLoop if the broker is busy.
-    let _ = ctx.tx.try_send(name);
-}
 
-#[cfg(target_os = "macos")]
-fn write_event(event: &AxWatcherEvent) -> Result<()> {
-    let mut bytes =
-        serde_json::to_vec(event).map_err(|e| DesktopError::new("serialization", e.to_string()))?;
-    bytes.push(b'\n');
-    let stdout = io::stdout();
-    let mut writer = stdout.lock();
-    writer
-        .write_all(&bytes)
-        .and_then(|()| writer.flush())
-        .map_err(|e| DesktopError::new("transport", e.to_string()))
-}
+    /// Thread-safe wrapper around `CFRetained<CFRunLoop>` solely for invoking
+    /// `CFRunLoopStop` / `CFRunLoopWakeUp` from the supervisor stdin thread.
+    struct StoppableRunLoop(CFRetained<CFRunLoop>);
 
-/// Runs the supervised macOS `AXObserver` watcher for `target_pid` until stdin
-/// closes or stdout fails.
-#[cfg(target_os = "macos")]
-pub fn run_ax_watcher(target_pid: u32) -> Result<()> {
-    if target_pid == 0 || target_pid > i32::MAX as u32 {
-        return Err(err("invalid_pid", "Invalid target process identifier"));
-    }
-    if !unsafe { AXIsProcessTrusted() } {
-        return Err(err(
-            "accessibility_permission",
-            "Accessibility permission is not granted to the native AX watcher",
-        ));
+    // SAFETY: Apple's CoreFoundation explicitly documents `CFRunLoopStop` and
+    // `CFRunLoopWakeUp` as thread-safe operations intended to wake or stop a
+    // runloop running on another thread.
+    unsafe impl Send for StoppableRunLoop {}
+    unsafe impl Sync for StoppableRunLoop {}
+
+    impl StoppableRunLoop {
+        /// Takes `&self` so a closure captures this `Send` wrapper, not its field.
+        fn stop(&self) {
+            self.0.stop();
+            self.0.wake_up();
+        }
     }
 
-    let (notif_tx, notif_rx) = mpsc::sync_channel::<String>(64);
-    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<StopHandle>>(1);
+    unsafe extern "C-unwind" fn ax_observer_callback(
+        _observer: NonNull<AXObserver>,
+        _element: NonNull<AXUIElement>,
+        notification: NonNull<CFString>,
+        refcon: *mut c_void,
+    ) {
+        if refcon.is_null() {
+            return;
+        }
+        // The closure only reads the name and records into atomics and a mutex whose
+        // poisoning is handled, so nothing is left half-changed by a panic.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `refcon` points to the pinned `Arc<WatcherContext>` raw
+            // pointer registered on this runloop thread and reclaimed only after
+            // all notifications and the runloop source are removed.
+            let ctx = unsafe { &*(refcon as *const WatcherContext) };
+            let name = unsafe { notification.as_ref() }.to_string();
+            if let Some(kind) = AXEventKind::from_macos_notification(&name) {
+                ctx.record(kind);
+            }
+        }));
+    }
 
-    let runloop_thread = thread::Builder::new()
-        .name("manvi-ax-runloop".into())
-        .spawn(move || {
-            let mut observer: AXObserverRef = std::ptr::null_mut();
-            let status =
-                unsafe { AXObserverCreate(target_pid as i32, ax_observer_callback, &mut observer) };
-            if status != AXError::Success.0 || observer.is_null() {
-                let _ = ready_tx.send(Err(DesktopError::new(
+    fn write_json_line(bytes: &[u8]) -> io::Result<()> {
+        let stdout = io::stdout();
+        let mut lock = stdout.lock();
+        lock.write_all(bytes)?;
+        lock.write_all(b"\n")?;
+        lock.flush()
+    }
+
+    fn emit_handshake(resp: Response) -> Result<()> {
+        let raw = serde_json::to_vec(&resp)
+            .map_err(|e| DesktopError::new("serialization", e.to_string()))?;
+        write_json_line(&raw).map_err(|e| DesktopError::new("transport", e.to_string()))
+    }
+
+    /// Runs the supervised macOS `AXObserver` watcher for `target_pid` until
+    /// stdin closes or stdout disconnects.
+    pub fn run_ax_watcher(target_pid: u32) -> Result<()> {
+        if target_pid == 0 || target_pid > i32::MAX as u32 {
+            let e = err("invalid_pid", "Invalid target process identifier");
+            let _ = emit_handshake(Response::failure("ax-watcher", e.clone()));
+            return Err(e);
+        }
+        if !unsafe { AXIsProcessTrusted() } {
+            let e = err(
+                "accessibility_permission",
+                "Accessibility permission is not granted to the native helper",
+            );
+            let _ = emit_handshake(Response::failure("ax-watcher", e.clone()));
+            return Err(e);
+        }
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<StoppableRunLoop>>(1);
+        let ctx = Arc::new(WatcherContext::new(MAX_QUEUED_EVENTS));
+
+        let rl_stop = Arc::clone(&stop_flag);
+        let rl_ctx = Arc::clone(&ctx);
+        let runloop_handle = thread::Builder::new()
+            .name("manvi-ax-runloop".into())
+            .spawn(move || {
+                let Some(run_loop) = CFRunLoop::current() else {
+                    let _ = init_tx.send(Err(err(
+                        "ax_observer_failed",
+                        "Could not acquire CFRunLoop for AXObserver thread",
+                    )));
+                    return;
+                };
+
+                let app = unsafe { AXUIElement::new_application(target_pid as i32) };
+                let _ = unsafe { app.set_messaging_timeout(0.75) };
+
+                let mut raw_observer: *mut AXObserver = std::ptr::null_mut();
+                let status = unsafe {
+                    AXObserver::create(
+                        target_pid as libc::pid_t,
+                        Some(ax_observer_callback),
+                        NonNull::from(&mut raw_observer),
+                    )
+                };
+                if status != AXError::Success || raw_observer.is_null() {
+                    let _ = init_tx.send(Err(DesktopError::new(
+                        "ax_observer_failed",
+                        format!("AXObserverCreate failed with AX error {}", status.0),
+                    )));
+                    return;
+                }
+                // SAFETY: `AXObserverCreate` returns a +1 retained `AXObserverRef`.
+                let observer =
+                    unsafe { CFRetained::from_raw(NonNull::new_unchecked(raw_observer)) };
+
+                // Keep a raw pointer alive for the lifetime of the registered
+                // notifications; reclaimed strictly after removing all
+                // notifications and the runloop source below.
+                let refcon_ptr = Arc::into_raw(rl_ctx) as *mut c_void;
+                let mut registered: Vec<&'static str> =
+                    Vec::with_capacity(MACOS_AX_NOTIFICATIONS.len());
+
+                for &notif in MACOS_AX_NOTIFICATIONS {
+                    let cf_notif = CFString::from_str(notif);
+                    let add_status =
+                        unsafe { observer.add_notification(&app, &cf_notif, refcon_ptr) };
+                    if add_status == AXError::Success
+                        || add_status == AXError::NotificationAlreadyRegistered
+                    {
+                        registered.push(notif);
+                    }
+                }
+
+                if registered.is_empty() {
+                    // Clean up before reclaiming refcon.
+                    drop(observer);
+                    drop(app);
+                    // SAFETY: No notifications were registered, so refcon cannot be used.
+                    unsafe { drop(Arc::from_raw(refcon_ptr as *const WatcherContext)) };
+                    let _ = init_tx.send(Err(err(
+                        "ax_observer_failed",
+                        "Could not register any AXObserver notifications for target PID",
+                    )));
+                    return;
+                }
+
+                let source = unsafe { observer.run_loop_source() };
+                run_loop.add_source(Some(&source), unsafe { kCFRunLoopDefaultMode });
+
+                if init_tx
+                    .send(Ok(StoppableRunLoop(run_loop.clone())))
+                    .is_err()
+                {
+                    // Teardown invariant: remove notifications and runloop source
+                    // before releasing callback context.
+                    for notif in &registered {
+                        let cf_notif = CFString::from_str(notif);
+                        let _ = unsafe { observer.remove_notification(&app, &cf_notif) };
+                    }
+                    run_loop.remove_source(Some(&source), unsafe { kCFRunLoopDefaultMode });
+                    drop(source);
+                    drop(observer);
+                    drop(app);
+                    unsafe { drop(Arc::from_raw(refcon_ptr as *const WatcherContext)) };
+                    return;
+                }
+
+                while !rl_stop.load(Ordering::Acquire) {
+                    CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.05, false);
+                }
+
+                // Teardown invariant (matching Freefall AXWatcher.swift:L180-L202):
+                // 1. Remove every registered AXObserver notification.
+                for notif in &registered {
+                    let cf_notif = CFString::from_str(notif);
+                    let _ = unsafe { observer.remove_notification(&app, &cf_notif) };
+                }
+                // 2. Remove the runloop source from CFRunLoop.
+                run_loop.remove_source(Some(&source), unsafe { kCFRunLoopDefaultMode });
+                // 3. Drop CoreFoundation objects before releasing refcon.
+                drop(source);
+                drop(observer);
+                drop(app);
+                // 4. Reclaim callback context pointer only after observer teardown.
+                unsafe { drop(Arc::from_raw(refcon_ptr as *const WatcherContext)) };
+            })
+            .map_err(|e| DesktopError::new("helper_start", e.to_string()))?;
+
+        let stoppable = match init_rx.recv() {
+            Ok(Ok(rl)) => rl,
+            Ok(Err(e)) => {
+                let _ = emit_handshake(Response::failure("ax-watcher", e.clone()));
+                let _ = runloop_handle.join();
+                return Err(e);
+            }
+            Err(_) => {
+                let e = err(
                     "ax_observer_failed",
-                    format!("AXObserverCreate failed with AX error {status}"),
-                )));
-                return;
+                    "AXObserver thread exited during setup",
+                );
+                let _ = emit_handshake(Response::failure("ax-watcher", e.clone()));
+                let _ = runloop_handle.join();
+                return Err(e);
             }
+        };
 
-            let app: CFRetained<AXUIElement> =
-                unsafe { AXUIElement::new_application(target_pid as i32) };
-            let app_ref: AXUIElementRef = CFRetained::as_ptr(&app).as_ptr().cast();
-            let ctx = Box::new(CallbackContext { tx: notif_tx });
-            let refcon = Box::into_raw(ctx).cast::<c_void>();
+        emit_handshake(Response::success(
+            "ax-watcher",
+            json!({
+                "ready": true,
+                "pid": target_pid,
+                "notifications": MACOS_AX_NOTIFICATIONS,
+            }),
+        ))?;
 
-            let mut registered: Vec<CFRetained<CFString>> = Vec::new();
-            for &name in AX_WATCHER_NOTIFICATIONS {
-                let cf_name = CFString::from_str(name);
-                let name_ref: CFStringRef = CFRetained::as_ptr(&cf_name).as_ptr().cast();
-                let rc = unsafe { AXObserverAddNotification(observer, app_ref, name_ref, refcon) };
-                if rc == AXError::Success.0 || rc == AXError::NotificationAlreadyRegistered.0 {
-                    registered.push(cf_name);
+        let emitter_ctx = Arc::clone(&ctx);
+        let emitter_stop = Arc::clone(&stop_flag);
+        let emitter_rl = StoppableRunLoop(stoppable.0.clone());
+        let emitter_handle = thread::Builder::new()
+            .name("manvi-ax-emitter".into())
+            .spawn(move || {
+                while let Some(frame) = emitter_ctx.queue.pop_blocking() {
+                    if let Ok(raw) = serde_json::to_vec(&frame)
+                        && write_json_line(&raw).is_err()
+                    {
+                        emitter_stop.store(true, Ordering::Release);
+                        emitter_rl.stop();
+                        break;
+                    }
                 }
-            }
-            if registered.is_empty() {
-                unsafe {
-                    CFRelease(observer.cast());
-                    drop(Box::from_raw(refcon.cast::<CallbackContext>()));
-                }
-                let _ = ready_tx.send(Err(err(
-                    "ax_observer_failed",
-                    "Could not register any macOS AXObserver notifications",
-                )));
-                return;
-            }
+            })
+            .map_err(|e| DesktopError::new("helper_start", e.to_string()))?;
 
-            let source = unsafe { AXObserverGetRunLoopSource(observer) };
-            let Some(current_rl) = CFRunLoop::current() else {
-                for cf_name in &registered {
-                    let name_ref: CFStringRef = CFRetained::as_ptr(cf_name).as_ptr().cast();
-                    unsafe { AXObserverRemoveNotification(observer, app_ref, name_ref) };
-                }
-                unsafe {
-                    CFRelease(observer.cast());
-                    drop(Box::from_raw(refcon.cast::<CallbackContext>()));
-                }
-                let _ = ready_tx.send(Err(err(
-                    "ax_observer_failed",
-                    "No CFRunLoop available on watcher thread",
-                )));
-                return;
-            };
-            let rl_ref: CFRunLoopRef = CFRetained::as_ptr(&current_rl).as_ptr().cast();
-            let mode_ref: CFStringRef = unsafe {
-                kCFRunLoopDefaultMode
-                    .map(|m| (m as *const CFString).cast::<c_void>())
-                    .unwrap_or(std::ptr::null())
-            };
-            if source.is_null() || mode_ref.is_null() {
-                for cf_name in &registered {
-                    let name_ref: CFStringRef = CFRetained::as_ptr(cf_name).as_ptr().cast();
-                    unsafe { AXObserverRemoveNotification(observer, app_ref, name_ref) };
-                }
-                unsafe {
-                    CFRelease(observer.cast());
-                    drop(Box::from_raw(refcon.cast::<CallbackContext>()));
-                }
-                let _ = ready_tx.send(Err(err(
-                    "ax_observer_failed",
-                    "Missing AXObserver run loop source or default mode",
-                )));
-                return;
-            }
-
-            unsafe {
-                CFRunLoopAddSource(rl_ref, source, mode_ref);
-                CFRetain(rl_ref.cast());
-            }
-            if ready_tx.send(Ok(StopHandle(rl_ref))).is_ok() {
-                CFRunLoop::run();
-            }
-
-            // Teardown safety: remove notifications and run loop source before
-            // releasing the observer and freeing the callback context.
-            for cf_name in &registered {
-                let name_ref: CFStringRef = CFRetained::as_ptr(cf_name).as_ptr().cast();
-                unsafe { AXObserverRemoveNotification(observer, app_ref, name_ref) };
-            }
-            unsafe {
-                CFRunLoopRemoveSource(rl_ref, source, mode_ref);
-                CFRelease(observer.cast());
-                drop(Box::from_raw(refcon.cast::<CallbackContext>()));
-            }
-        })
-        .map_err(|e| DesktopError::new("ax_observer_failed", e.to_string()))?;
-
-    let stop_handle = ready_rx.recv().map_err(|_| {
-        err(
-            "ax_observer_failed",
-            "AX watcher runloop thread exited early",
-        )
-    })??;
-
-    write_event(&AxWatcherEvent::Ready)?;
-
-    // Stop the CFRunLoop when the broker closes stdin (on unsubscribe, detach, or exit).
-    let stop_on_eof = std::sync::Arc::new(stop_handle);
-    let eof_handle = std::sync::Arc::clone(&stop_on_eof);
-    thread::spawn(move || {
-        let stdin = io::stdin();
-        let mut reader = stdin.lock();
+        // Wait until the broker closes stdin (or sends a stop line).
+        let mut stdin_reader = BufReader::new(io::stdin());
         let mut line = String::new();
-        while let Ok(n) = reader.read_line(&mut line) {
-            if n == 0 {
-                break;
-            }
+        loop {
             line.clear();
+            match stdin_reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) if line.trim() == "stop" => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
         }
-        eof_handle.stop();
-    });
 
-    while let Ok(notification) = notif_rx.recv() {
-        if write_event(&AxWatcherEvent::AxNotification { notification }).is_err() {
-            break;
-        }
+        stop_flag.store(true, Ordering::Release);
+        stoppable.stop();
+        let _ = runloop_handle.join();
+        ctx.queue.close();
+        let _ = emitter_handle.join();
+        Ok(())
     }
-
-    stop_on_eof.stop();
-    let _ = runloop_thread.join();
-    Ok(())
 }
 
-/// Returns true for macOS AX notifications that represent structural sheet or
-/// window creation and therefore require the extended 250ms grace window.
-pub fn is_sheet_or_window_notification(notification: &str) -> bool {
-    matches!(notification, "AXWindowCreated" | "AXSheetCreated")
-}
+#[cfg(target_os = "macos")]
+pub use macos::run_ax_watcher;
 
 #[cfg(test)]
 mod tests {
-    use super::is_sheet_or_window_notification;
-    use desktop_core::{AX_WATCHER_NOTIFICATIONS, AxWatcherEvent};
+    use super::*;
+    use desktop_core::MACOS_AX_NOTIFICATIONS;
+
+    #[test]
+    fn bounded_queue_drops_oldest_when_full() {
+        let ctx = WatcherContext::new(3);
+        ctx.record(AXEventKind::FocusedElementChanged);
+        ctx.record(AXEventKind::FocusedWindowChanged);
+        ctx.record(AXEventKind::WindowCreated);
+        ctx.record(AXEventKind::SheetCreated);
+        ctx.record(AXEventKind::ValueChanged);
+        ctx.queue.close();
+
+        let mut drained = Vec::new();
+        while let Some(frame) = ctx.queue.pop_blocking() {
+            drained.push((frame.seq, frame.kind));
+        }
+        assert_eq!(
+            drained,
+            vec![
+                (3, AXEventKind::WindowCreated),
+                (4, AXEventKind::SheetCreated),
+                (5, AXEventKind::ValueChanged),
+            ]
+        );
+    }
+
+    #[test]
+    fn closed_queue_ignores_further_pushes() {
+        let ctx = WatcherContext::new(2);
+        ctx.queue.close();
+        ctx.record(AXEventKind::ValueChanged);
+        assert!(ctx.queue.pop_blocking().is_none());
+    }
 
     #[test]
     fn watches_all_five_reference_notifications() {
-        assert_eq!(AX_WATCHER_NOTIFICATIONS.len(), 5);
-        assert!(AX_WATCHER_NOTIFICATIONS.contains(&"AXFocusedUIElementChanged"));
-        assert!(AX_WATCHER_NOTIFICATIONS.contains(&"AXFocusedWindowChanged"));
-        assert!(AX_WATCHER_NOTIFICATIONS.contains(&"AXWindowCreated"));
-        assert!(AX_WATCHER_NOTIFICATIONS.contains(&"AXSheetCreated"));
-        assert!(AX_WATCHER_NOTIFICATIONS.contains(&"AXValueChanged"));
+        assert_eq!(MACOS_AX_NOTIFICATIONS.len(), 5);
+        assert!(MACOS_AX_NOTIFICATIONS.contains(&"AXFocusedUIElementChanged"));
+        assert!(MACOS_AX_NOTIFICATIONS.contains(&"AXFocusedWindowChanged"));
+        assert!(MACOS_AX_NOTIFICATIONS.contains(&"AXWindowCreated"));
+        assert!(MACOS_AX_NOTIFICATIONS.contains(&"AXSheetCreated"));
+        assert!(MACOS_AX_NOTIFICATIONS.contains(&"AXValueChanged"));
     }
 
     #[test]
     fn classifies_sheet_and_window_notifications() {
-        assert!(is_sheet_or_window_notification("AXWindowCreated"));
-        assert!(is_sheet_or_window_notification("AXSheetCreated"));
-        assert!(!is_sheet_or_window_notification("AXValueChanged"));
-        assert!(!is_sheet_or_window_notification(
-            "AXFocusedUIElementChanged"
-        ));
-        assert!(!is_sheet_or_window_notification("AXFocusedWindowChanged"));
+        assert!(AXEventKind::WindowCreated.is_sheet_or_window());
+        assert!(AXEventKind::SheetCreated.is_sheet_or_window());
+        assert!(!AXEventKind::ValueChanged.is_sheet_or_window());
+        assert!(!AXEventKind::FocusedElementChanged.is_sheet_or_window());
+        assert!(!AXEventKind::FocusedWindowChanged.is_sheet_or_window());
     }
 
     #[test]
     fn watcher_event_round_trips_ndjson() {
-        let ready = serde_json::to_string(&AxWatcherEvent::Ready).unwrap();
+        let frame = AXWatcherFrame {
+            kind: AXEventKind::ValueChanged,
+            seq: 1,
+            timestamp_ms: 2,
+        };
+        let line = serde_json::to_string(&frame).unwrap();
+        assert!(!line.contains('\n'));
         assert_eq!(
-            serde_json::from_str::<AxWatcherEvent>(&ready).unwrap(),
-            AxWatcherEvent::Ready
-        );
-        let notif = serde_json::to_string(&AxWatcherEvent::AxNotification {
-            notification: "AXValueChanged".into(),
-        })
-        .unwrap();
-        assert_eq!(
-            serde_json::from_str::<AxWatcherEvent>(&notif).unwrap(),
-            AxWatcherEvent::AxNotification {
-                notification: "AXValueChanged".into()
-            }
+            serde_json::from_str::<AXWatcherFrame>(&line).unwrap(),
+            frame
         );
     }
 }
