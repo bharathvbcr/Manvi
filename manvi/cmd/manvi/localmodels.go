@@ -30,6 +30,10 @@ import (
 // them the default. Nothing here is a catalogue — every field is either
 // something a server said or is marked as not having been said.
 func showLocal(ctx context.Context, out io.Writer, reg *flags.Registry, args []string) error {
+	return showLocalForSurface(ctx, out, reg, args, surfaceShell)
+}
+
+func showLocalForSurface(ctx context.Context, out io.Writer, reg *flags.Registry, args []string, from surface) error {
 	// Parsed by walking rather than by scanning for a prefix, so that the value
 	// of --timeout is consumed as a value. A prefix check rejected "5s" as an
 	// unknown option, and the test that was supposed to cover a malformed
@@ -51,8 +55,8 @@ func showLocal(ctx context.Context, out io.Writer, reg *flags.Registry, args []s
 		case strings.HasPrefix(args[i], "--timeout="):
 			raw = strings.TrimPrefix(args[i], "--timeout=")
 		default:
-			return fmt.Errorf("usage: manvi local [--resolve] [--timeout DURATION]\n"+
-				"  unknown option %q", args[i])
+			return fmt.Errorf("usage: %s [--resolve] [--timeout DURATION]\n"+
+				"  unknown option %q", commandInvocation("local", from), args[i])
 		}
 		d, err := time.ParseDuration(raw)
 		if err != nil {
@@ -108,9 +112,9 @@ func showLocal(ctx context.Context, out io.Writer, reg *flags.Registry, args []s
 	}
 
 	for _, srv := range servers {
-		reportServer(out, srv)
+		reportServerForSurface(out, srv, from)
 	}
-	reportHowToUse(ctx, out, reg, servers, pinned)
+	reportHowToUseForSurface(ctx, out, reg, servers, pinned, from)
 	return nil
 }
 
@@ -134,8 +138,12 @@ func reportNoLocalServers(out io.Writer, endpoints []local.Endpoint, pinned bool
 
 // reportServer renders one server and everything it said about its models.
 func reportServer(out io.Writer, srv local.Server) {
+	reportServerForSurface(out, srv, surfaceShell)
+}
+
+func reportServerForSurface(out io.Writer, srv local.Server, from surface) {
 	_, _ = fmt.Fprintf(out, "  %s\n", srv.Describe())
-	_, _ = fmt.Fprintf(out, "    %s\n\n", summariseModels(srv))
+	_, _ = fmt.Fprintf(out, "    %s\n\n", summariseModelsForSurface(srv, from))
 
 	models := append([]local.ServedModel(nil), srv.Models...)
 	sort.Slice(models, func(i, j int) bool {
@@ -168,6 +176,10 @@ func reportServer(out io.Writer, srv local.Server) {
 // silence as permission, which is right for not hiding models and wrong for
 // counting them as checked. Where nothing was published, this says so.
 func summariseModels(srv local.Server) string {
+	return summariseModelsForSurface(srv, surfaceShell)
+}
+
+func summariseModelsForSurface(srv local.Server, from surface) string {
 	known := 0
 	for _, m := range srv.Models {
 		if m.CapabilitiesKnown {
@@ -178,7 +190,7 @@ func summariseModels(srv local.Server) string {
 	case srv.AuthRequired:
 		return "requires a credential, so its models could not be listed"
 	case len(srv.Models) == 0:
-		return "answered, but serves no models; pull or load one, then run 'manvi local' again"
+		return fmt.Sprintf("answered, but serves no models; pull or load one, then run '%s' again", commandInvocation("local", from))
 	case known == 0:
 		return fmt.Sprintf("%d model(s); this server publishes no capabilities, so none could be checked",
 			len(srv.Models))
@@ -256,6 +268,10 @@ func humanTokens(n int) string {
 // what they exported, and a command that repeats settings back regardless is
 // one whose output stops being read.
 func reportHowToUse(ctx context.Context, out io.Writer, reg *flags.Registry, servers []local.Server, pinned bool) {
+	reportHowToUseForSurface(ctx, out, reg, servers, pinned, surfaceShell)
+}
+
+func reportHowToUseForSurface(ctx context.Context, out io.Writer, reg *flags.Registry, servers []local.Server, pinned bool, from surface) {
 	if !slices.ContainsFunc(servers, func(s local.Server) bool { return len(s.Models) > 0 || s.AuthRequired }) {
 		// Every server found is idle: each one's line says to pull or load a
 		// model, and there is nothing to run against yet.
@@ -282,9 +298,13 @@ func reportHowToUse(ctx context.Context, out io.Writer, reg *flags.Registry, ser
 	}
 	chosen := serverAt(servers, res.BaseURL)
 
+	useCmd := commandInvocation("use", from)
+	probeCmd := commandInvocation("probe", from)
+	localCmd := commandInvocation("local", from)
+
 	if chosen == nil {
-		_, _ = fmt.Fprintln(out, "  Pin the one you want, then run 'manvi probe local':")
-		_, _ = fmt.Fprintf(out, "    manvi use local --base-url %s\n", servers[0].BaseURL)
+		_, _ = fmt.Fprintf(out, "  Pin the one you want, then run '%s local':\n", probeCmd)
+		_, _ = fmt.Fprintf(out, "    %s local --base-url %s\n", useCmd, servers[0].BaseURL)
 		return
 	}
 
@@ -307,7 +327,7 @@ func reportHowToUse(ctx context.Context, out io.Writer, reg *flags.Registry, ser
 		// 'manvi probe local' against an empty server sends the operator to
 		// an inevitable refusal.
 		_, _ = fmt.Fprintf(out, "  %s\n", why)
-		_, _ = fmt.Fprintln(out, "  Pull a model that can generate text and call tools, then run 'manvi local' again.")
+		_, _ = fmt.Fprintf(out, "  Pull a model that can generate text and call tools, then run '%s' again.\n", localCmd)
 		return
 	case strings.TrimSpace(model) != "":
 		_, _ = fmt.Fprintf(out, "  %s is set to %s (%s)\n",
@@ -327,19 +347,19 @@ func reportHowToUse(ctx context.Context, out io.Writer, reg *flags.Registry, ser
 	}
 
 	if !needProvider && suggestedModel == "" {
-		_, _ = fmt.Fprintln(out, "\n  Nothing to set — 'manvi probe local' will exercise this server now.")
+		_, _ = fmt.Fprintf(out, "\n  Nothing to set — '%s local' will exercise this server now.\n", probeCmd)
 		return
 	}
 	_, _ = fmt.Fprintln(out, "\n  To run against it:")
 	if suggestedModel != "" {
-		_, _ = fmt.Fprintf(out, "    manvi use local --model %s\n", suggestedModel)
+		_, _ = fmt.Fprintf(out, "    %s local --model %s\n", useCmd, suggestedModel)
 	} else if needProvider {
-		_, _ = fmt.Fprintln(out, "    manvi use local")
+		_, _ = fmt.Fprintf(out, "    %s local\n", useCmd)
 	}
-	if needProvider {
+	if needProvider && from == surfaceShell {
 		_, _ = fmt.Fprintln(out, "    # or for a single local run without changing your global default: manvi-local")
 	}
-	_, _ = fmt.Fprintln(out, "    manvi probe local")
+	_, _ = fmt.Fprintf(out, "    %s local\n", probeCmd)
 }
 
 // serverAt finds the scanned server at an address, or nil.

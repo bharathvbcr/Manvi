@@ -48,6 +48,30 @@ const useUsage = `usage:
 
   ('manvi global' is an alias for 'manvi use')`
 
+const useSessionUsage = `usage:
+  /use                                       Show active provider and mode
+  /use cloud [--model ID]                    Switch to Claude via Anthropic API
+  /use local [--base-url URL] [--model ID]   Switch to a local model server (/local finds them)
+  /use bedrock [--region REGION] [--model ID]
+                                             Switch to Amazon Bedrock Runtime
+  /use --json                                Show status as JSON`
+
+const useSessionSyntax = "/use [cloud|local|bedrock] [--model ID] [--base-url URL] [--region REGION] [--json]"
+
+func useUsageFor(from surface) string {
+	if from == surfaceSession {
+		return useSessionUsage
+	}
+	return useUsage
+}
+
+func useParseError(from surface, msg string) error {
+	if from == surfaceSession {
+		return fmt.Errorf("/use: %s (usage: %s)", msg, useSessionSyntax)
+	}
+	return fmt.Errorf("manvi use: %s\n\n%s", msg, useUsage)
+}
+
 // Modes as the operator names them, and the provider each one is.
 const (
 	modeCloud   = "cloud"
@@ -140,23 +164,26 @@ func applyUseWithLoader(out io.Writer, loadReg func() (*flags.Registry, error), 
 	if helpRequested(args) {
 		// Anywhere: the flag set stops at the mode, so 'use --model X cloud
 		// --help' was refused as an unexpected argument rather than answered.
-		_, err := fmt.Fprintln(out, useUsage)
+		_, err := fmt.Fprintln(out, useUsageFor(from))
 		return nil, err
 	}
 	values, positional, err := parseInterleavedFlags(args, clidocs.UseFlags)
 	if err != nil {
+		if from == surfaceSession {
+			return nil, fmt.Errorf("/use: %w (usage: %s)", err, useSessionSyntax)
+		}
 		return nil, fmt.Errorf("manvi use: %w\n\n%s", err, useUsage)
 	}
 	var asJSON bool
 	if rawJSON, ok := values[clidocs.UseFlagJSON.Name]; ok {
 		b, parseErr := strconv.ParseBool(rawJSON)
 		if parseErr != nil {
-			return nil, fmt.Errorf("manvi use: invalid boolean value %q for --%s\n\n%s", rawJSON, clidocs.UseFlagJSON.Name, useUsage)
+			return nil, useParseError(from, fmt.Sprintf("invalid boolean value %q for --%s", rawJSON, clidocs.UseFlagJSON.Name))
 		}
 		asJSON = b
 	}
 	if len(positional) > 1 {
-		return nil, fmt.Errorf("manvi use: unexpected %q\n\n%s", strings.Join(positional[1:], " "), useUsage)
+		return nil, useParseError(from, fmt.Sprintf("unexpected %q", strings.Join(positional[1:], " ")))
 	}
 	var mode string
 	if len(positional) == 1 {
@@ -170,20 +197,20 @@ func applyUseWithLoader(out io.Writer, loadReg func() (*flags.Registry, error), 
 	baseURL := values[clidocs.UseFlagBaseURL.Name]
 	region := values[clidocs.UseFlagRegion.Name]
 	if mode == "help" {
-		_, err := fmt.Fprintln(out, useUsage)
+		_, err := fmt.Fprintln(out, useUsageFor(from))
 		return nil, err
 	}
 	if mode != "" && mode != modeCloud && mode != modeLocal && mode != modeBedrock {
-		return nil, fmt.Errorf("manvi use: %q is not a mode; use 'cloud', 'local', or 'bedrock'\n\n%s", mode, useUsage)
+		return nil, useParseError(from, fmt.Sprintf("%q is not a mode; use 'cloud', 'local', or 'bedrock'", mode))
 	}
 	if (given[clidocs.UseFlagModel.Name] || given[clidocs.UseFlagBaseURL.Name] || given[clidocs.UseFlagRegion.Name]) && mode == "" {
-		return nil, fmt.Errorf("manvi use: --model, --base-url, and --region go with 'cloud', 'local', or 'bedrock'\n\n%s", useUsage)
+		return nil, useParseError(from, "--model, --base-url, and --region go with 'cloud', 'local', or 'bedrock'")
 	}
 	if given[clidocs.UseFlagBaseURL.Name] && mode != modeLocal {
-		return nil, fmt.Errorf("manvi use: --base-url goes with 'manvi use local'\n\n%s", useUsage)
+		return nil, useParseError(from, fmt.Sprintf("--base-url goes with '%s local'", commandInvocation("use", from)))
 	}
 	if given[clidocs.UseFlagRegion.Name] && mode != modeBedrock {
-		return nil, fmt.Errorf("manvi use: --region goes with 'manvi use bedrock'\n\n%s", useUsage)
+		return nil, useParseError(from, fmt.Sprintf("--region goes with '%s bedrock'", commandInvocation("use", from)))
 	}
 
 	reg, err := loadReg()
@@ -191,25 +218,26 @@ func applyUseWithLoader(out io.Writer, loadReg func() (*flags.Registry, error), 
 		return nil, err
 	}
 
+	cmdPrefix := commandInvocation("use", from)
 	var written []configPair
 	if mode != "" {
 		pairs, err := useChange(mode, model, baseURL, region, given)
 		if err != nil {
-			return nil, fmt.Errorf("manvi use %s: %w", mode, err)
+			return nil, fmt.Errorf("%s %s: %w", cmdPrefix, mode, err)
 		}
 		path, err := userConfigPath()
 		if err != nil {
-			return nil, fmt.Errorf("manvi use: %w", err)
+			return nil, fmt.Errorf("%s: %w", cmdPrefix, err)
 		}
 		if err := refuseUserConfigInside(path, projectRoot()); err != nil {
-			return nil, fmt.Errorf("manvi use: %w", err)
+			return nil, fmt.Errorf("%s: %w", cmdPrefix, err)
 		}
 		if err := setUserConfigValues(path, pairs); err != nil {
-			return nil, fmt.Errorf("manvi use: %w", err)
+			return nil, fmt.Errorf("%s: %w", cmdPrefix, err)
 		}
 		written = pairs
 		if reg, err = rebuild(); err != nil {
-			return nil, fmt.Errorf("manvi use: %w: %w", errSavedButUnloadable, err)
+			return nil, fmt.Errorf("%s: %w: %w", cmdPrefix, errSavedButUnloadable, err)
 		}
 	}
 

@@ -65,12 +65,30 @@ type parsedArgs struct {
 	positional  []string
 }
 
+func commandInvocation(cmd string, from surface) string {
+	if from == surfaceSession {
+		return "/" + cmd
+	}
+	return "manvi " + cmd
+}
+
+func helpPointer(cmd string, from surface) string {
+	return "(see: " + commandInvocation(cmd, from) + " --help)"
+}
+
 // parseStrictSpecArgs validates and parses args for cmd against specs. It
 // supports flag aliases, repeatable value flags, inline "--flag=value" syntax,
 // and "--" as the option terminator: tokens after "--" are recorded verbatim
 // as positional arguments. Any unknown option or missing flag value returns an
 // error naming the offending token and referencing "manvi <cmd> --help".
 func parseStrictSpecArgs(cmd string, args []string, specs []strictFlagSpec) (parsedArgs, error) {
+	return parseStrictSpecArgsForSurface(cmd, args, specs, surfaceShell)
+}
+
+// parseStrictSpecArgsForSurface is parseStrictSpecArgs with surface-aware help
+// pointers ("/<cmd> --help" for surfaceSession, "manvi <cmd> --help" for
+// surfaceShell).
+func parseStrictSpecArgsForSurface(cmd string, args []string, specs []strictFlagSpec, from surface) (parsedArgs, error) {
 	byFlag := indexStrictFlagSpecs(specs)
 	res := parsedArgs{
 		bools:       make(map[string]bool),
@@ -93,7 +111,7 @@ func parseStrictSpecArgs(cmd string, args []string, specs []strictFlagSpec) (par
 				continue
 			}
 			if len(rest) == 0 || rest[0] == "" || rest[0] == "--" {
-				return parsedArgs{}, fmt.Errorf("option %q requires a value (see: manvi %s --help)", arg, cmd)
+				return parsedArgs{}, fmt.Errorf("option %q requires a value %s", arg, helpPointer(cmd, from))
 			}
 			val := rest[0]
 			rest = rest[1:]
@@ -107,7 +125,7 @@ func parseStrictSpecArgs(cmd string, args []string, specs []strictFlagSpec) (par
 		if name, val, hasEq := strings.Cut(arg, "="); hasEq {
 			if spec, ok := byFlag[name]; ok && spec.takesValue {
 				if val == "" {
-					return parsedArgs{}, fmt.Errorf("option %q requires a value (see: manvi %s --help)", name, cmd)
+					return parsedArgs{}, fmt.Errorf("option %q requires a value %s", name, helpPointer(cmd, from))
 				}
 				res.values[spec.name] = val
 				res.counts[spec.name]++
@@ -118,7 +136,7 @@ func parseStrictSpecArgs(cmd string, args []string, specs []strictFlagSpec) (par
 			}
 		}
 		if strings.HasPrefix(arg, "-") && arg != "-" {
-			return parsedArgs{}, unknownOptionError(cmd, arg)
+			return parsedArgs{}, unknownOptionErrorForSurface(cmd, arg, from)
 		}
 		res.positional = append(res.positional, arg)
 	}
@@ -168,6 +186,10 @@ func scanStrictFlagValues(args []string, specs []strictFlagSpec, target string) 
 // value returns an error naming the offending token and referencing
 // "manvi <cmd> --help".
 func parseStrictArgs(cmd string, args []string, boolFlags []string, valueFlags []string) (parsedArgs, error) {
+	return parseStrictArgsForSurface(cmd, args, boolFlags, valueFlags, surfaceShell)
+}
+
+func parseStrictArgsForSurface(cmd string, args []string, boolFlags []string, valueFlags []string, from surface) (parsedArgs, error) {
 	specs := make([]strictFlagSpec, 0, len(boolFlags)+len(valueFlags))
 	for _, f := range boolFlags {
 		specs = append(specs, strictFlagSpec{name: f})
@@ -175,26 +197,38 @@ func parseStrictArgs(cmd string, args []string, boolFlags []string, valueFlags [
 	for _, f := range valueFlags {
 		specs = append(specs, strictFlagSpec{name: f, takesValue: true})
 	}
-	return parseStrictSpecArgs(cmd, args, specs)
+	return parseStrictSpecArgsForSurface(cmd, args, specs, from)
 }
 
 func unknownOptionError(cmd, opt string) error {
-	return fmt.Errorf("unknown option %q (see: manvi %s --help)", opt, cmd)
+	return unknownOptionErrorForSurface(cmd, opt, surfaceShell)
+}
+
+func unknownOptionErrorForSurface(cmd, opt string, from surface) error {
+	return fmt.Errorf("unknown option %q %s", opt, helpPointer(cmd, from))
 }
 
 func unexpectedArgError(cmd, arg string) error {
-	return fmt.Errorf("unexpected argument %q (see: manvi %s --help)", arg, cmd)
+	return unexpectedArgErrorForSurface(cmd, arg, surfaceShell)
+}
+
+func unexpectedArgErrorForSurface(cmd, arg string, from surface) error {
+	return fmt.Errorf("unexpected argument %q %s", arg, helpPointer(cmd, from))
 }
 
 // requireNoArgs rejects any flag or positional argument for commands that take
 // no arguments (respecting "--" as an empty option terminator).
 func requireNoArgs(cmd string, args []string) error {
-	parsed, err := parseStrictArgs(cmd, args, nil, nil)
+	return requireNoArgsForSurface(cmd, args, surfaceShell)
+}
+
+func requireNoArgsForSurface(cmd string, args []string, from surface) error {
+	parsed, err := parseStrictArgsForSurface(cmd, args, nil, nil, from)
 	if err != nil {
 		return err
 	}
 	if len(parsed.positional) > 0 {
-		return unexpectedArgError(cmd, parsed.positional[0])
+		return unexpectedArgErrorForSurface(cmd, parsed.positional[0], from)
 	}
 	return nil
 }

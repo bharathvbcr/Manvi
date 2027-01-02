@@ -44,26 +44,34 @@ type probeOptions struct {
 }
 
 func probeUsageError() error {
-	return errors.New("usage: manvi probe PROVIDER " + clidocs.FormatFlagsSyntax(clidocs.ProbeFlags, false) + "\n" +
+	return probeUsageErrorForSurface(surfaceShell)
+}
+
+func probeUsageErrorForSurface(from surface) error {
+	return errors.New("usage: " + commandInvocation("probe", from) + " PROVIDER " + clidocs.FormatFlagsSyntax(clidocs.ProbeFlags, false) + "\n" +
 		"  providers: " + strings.Join(providerNames(), ", "))
 }
 
 func parseProbeArgs(args []string) (probeOptions, error) {
+	return parseProbeArgsForSurface(args, surfaceShell)
+}
+
+func parseProbeArgsForSurface(args []string, from surface) (probeOptions, error) {
 	if len(args) == 0 {
-		return probeOptions{}, probeUsageError()
+		return probeOptions{}, probeUsageErrorForSurface(from)
 	}
-	parsed, err := parseStrictArgs("probe", args, nil, []string{
+	parsed, err := parseStrictArgsForSurface("probe", args, nil, []string{
 		clidocs.ProbeFlagModel.Flag(),
 		clidocs.ProbeFlagEffort.Flag(),
-	})
+	}, from)
 	if err != nil {
 		return probeOptions{}, err
 	}
 	if len(parsed.positional) == 0 {
-		return probeOptions{}, probeUsageError()
+		return probeOptions{}, probeUsageErrorForSurface(from)
 	}
 	if len(parsed.positional) > 1 {
-		return probeOptions{}, unexpectedArgError("probe", parsed.positional[1])
+		return probeOptions{}, unexpectedArgErrorForSurface("probe", parsed.positional[1], from)
 	}
 	// Named on the command line rather than read from llm.effort, for the same
 	// reason the model is: a probe reports on the request it was asked to make.
@@ -78,7 +86,11 @@ func parseProbeArgs(args []string) (probeOptions, error) {
 }
 
 func probe(ctx context.Context, out io.Writer, reg *flags.Registry, args []string) error {
-	opts, err := parseProbeArgs(args)
+	return probeForSurface(ctx, out, reg, args, surfaceShell)
+}
+
+func probeForSurface(ctx context.Context, out io.Writer, reg *flags.Registry, args []string, from surface) error {
+	opts, err := parseProbeArgsForSurface(args, from)
 	if err != nil {
 		return err
 	}

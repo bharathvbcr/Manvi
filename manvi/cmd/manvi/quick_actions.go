@@ -150,8 +150,19 @@ func runQuickAction(
 	args []string,
 	runner quickCommandRunner,
 ) error {
+	return runQuickActionForSurface(ctx, out, root, name, args, runner, surfaceShell)
+}
+
+func runQuickActionForSurface(
+	ctx context.Context,
+	out io.Writer,
+	root, name string,
+	args []string,
+	runner quickCommandRunner,
+	from surface,
+) error {
 	if len(args) != 0 {
-		return fmt.Errorf("usage: manvi %s", name)
+		return fmt.Errorf("usage: %s", commandInvocation(name, from))
 	}
 	switch name {
 	case "pull":
