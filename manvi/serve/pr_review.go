@@ -852,7 +852,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		mergePRGateSARIFInputs(&gate, root, params.SARIFInputs)
 		grepClient, grepStatus, grepReason = m.resolvePRReviewGrepClient(runCtx, root)
 		var changedPaths []string
-		if affectedTestsGateOn() {
+		if params.RunAffectedTests != nil && *params.RunAffectedTests {
 			if changedPaths, err = prChangedPaths(runCtx, root, mergeBase, params.HeadSHA); err != nil {
 				return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("list the changed files: %v", err)}
 			}
