@@ -1,0 +1,10 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "serve",
+    "cli",
+    "waylode",
+    "jarvis"
+  ],
+  "summary": "`manvi serve` now unbinds `HostRPC` and closes pending reverse host RPC calls before draining in-flight lanes on client EOF so callers fail fast with `ErrHostUnavailable` while non-RPC lanes still flush owed responses, and `manvi serve --attach` now checks socket peer-credential platform support before dialing and guards stdout writes with the 30 s write watchdog."
+}

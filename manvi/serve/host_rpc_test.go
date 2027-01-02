@@ -721,3 +721,279 @@ func TestHostRPCBudgetAuthorityFailsClosedWhileDetached(t *testing.T) {
 	}
 	detach(inB, doneB)
 }
+
+type hostRPCTestModule func(*Router) error
+
+func (f hostRPCTestModule) Configure(r *Router) error { return f(r) }
+
+// TestHostRPCUnblocksOnClientEOFBeforeDrain verifies that when a client closes
+// its input stream (io.EOF), Server.attach unbinds hostRPC and closes pending
+// host calls BEFORE pool.drain() waits for in-flight lanes. Pending
+// Server.CallHost and concurrent HostRPC.Call must fail fast with
+// ErrHostUnavailable instead of blocking until timeout, while accepted non-RPC
+// lanes still finish and flush their owed responses.
+func TestHostRPCUnblocksOnClientEOFBeforeDrain(t *testing.T) {
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+
+	hostRPC := NewHostRPC(false)
+
+	var srv *Server
+	callHostStarted := make(chan struct{})
+	callHostErrCh := make(chan error, 1)
+	drainStarted := make(chan struct{})
+	releaseDrain := make(chan struct{})
+
+	mod := hostRPCTestModule(func(r *Router) error {
+		if err := r.Register("test.call_host", func(ctx context.Context, _ json.RawMessage) (any, *Error) {
+			close(callHostStarted)
+			callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			err := srv.CallHost(callCtx, "budget.reserve", map[string]any{"provider": "xai"}, nil)
+			callHostErrCh <- err
+			return map[string]any{"done": true}, nil
+		}); err != nil {
+			return err
+		}
+		return r.Register("work.scan.test_drain_flush", func(ctx context.Context, _ json.RawMessage) (any, *Error) {
+			close(drainStarted)
+			select {
+			case <-releaseDrain:
+			case <-ctx.Done():
+				return nil, &Error{Code: ErrCancelled, Message: ctx.Err().Error()}
+			}
+			return map[string]any{"flushed": true}, nil
+		})
+	})
+
+	srv = New(outW, Options{
+		Posture: PostureHost,
+		HostRPC: hostRPC,
+		Modules: []Module{mod},
+	})
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- srv.Serve(context.Background(), inR)
+		_ = outW.Close()
+	}()
+
+	// Drain responses from the server without ever answering reverse RPCs.
+	responses := make(chan Response, 8)
+	hostReqSeen := make(chan struct{}, 1)
+	go func() {
+		sc := bufio.NewScanner(outR)
+		for sc.Scan() {
+			var frame struct {
+				ID     string          `json:"id"`
+				Op     string          `json:"op"`
+				OK     *bool           `json:"ok"`
+				Result json.RawMessage `json:"result"`
+				Error  *Error          `json:"error"`
+			}
+			if err := json.Unmarshal(sc.Bytes(), &frame); err != nil {
+				continue
+			}
+			if frame.Op == "budget.reserve" {
+				select {
+				case hostReqSeen <- struct{}{}:
+				default:
+				}
+				continue
+			}
+			if frame.OK != nil {
+				responses <- Response{ID: frame.ID, OK: *frame.OK, Result: frame.Result, Error: frame.Error}
+			}
+		}
+	}()
+
+	writeReq := func(id, op string) {
+		t.Helper()
+		line, err := json.Marshal(Request{ID: id, Op: op})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := inW.Write(append(line, '\n')); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeReq("req-call-host", "test.call_host")
+	writeReq("req-drain-flush", "work.scan.test_drain_flush")
+
+	select {
+	case <-callHostStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("test.call_host did not start")
+	}
+	select {
+	case <-hostReqSeen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("reverse RPC budget.reserve frame was not emitted")
+	}
+	select {
+	case <-drainStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("work.scan.test_drain_flush did not start")
+	}
+
+	// Client closes stdin (io.EOF) while both lanes are active.
+	if err := inW.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pending Server.CallHost must unblock immediately with ErrHostUnavailable
+	// even while work.scan.test_drain_flush is still holding pool.drain().
+	select {
+	case err := <-callHostErrCh:
+		if !errors.Is(err, ErrHostUnavailable) {
+			t.Fatalf("pending Server.CallHost error = %v, want ErrHostUnavailable", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("pending Server.CallHost blocked through pool.drain() after client EOF")
+	}
+
+	// Concurrent HostRPC.Call during pool.drain() must also fail fast with
+	// ErrHostUnavailable because hostRPC.Unbind(s) ran before pool.drain().
+	concurrentCtx, concurrentCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer concurrentCancel()
+	if err := hostRPC.Call(concurrentCtx, "budget.reserve", nil, nil); !errors.Is(err, ErrHostUnavailable) {
+		t.Fatalf("concurrent HostRPC.Call during drain = %v, want ErrHostUnavailable", err)
+	}
+
+	// Release the non-RPC lane and verify its owed response is still flushed
+	// before Serve returns.
+	close(releaseDrain)
+
+	select {
+	case err := <-serveDone:
+		if err != nil {
+			t.Fatalf("Serve returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve did not finish after releasing drain lane")
+	}
+
+	got := map[string]Response{}
+	deadline := time.After(2 * time.Second)
+	for len(got) < 2 {
+		select {
+		case resp := <-responses:
+			got[resp.ID] = resp
+		case <-deadline:
+			t.Fatalf("expected 2 flushed responses, got %d: %+v", len(got), got)
+		}
+	}
+	if !got["req-drain-flush"].OK {
+		t.Fatalf("non-RPC lane response was not OK: %+v", got["req-drain-flush"])
+	}
+}
+
+func TestHostRPCTeardownNilAndAbortSafe(t *testing.T) {
+	t.Run("nil hostRPC on EOF", func(t *testing.T) {
+		inR, inW := io.Pipe()
+		srv := New(io.Discard, Options{Posture: PostureHost})
+		done := make(chan error, 1)
+		go func() {
+			done <- srv.Serve(context.Background(), inR)
+		}()
+		_ = inW.Close()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Serve with nil HostRPC returned error: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Serve with nil HostRPC did not exit on EOF")
+		}
+	})
+
+	t.Run("context cancel unblocks pending CallHost", func(t *testing.T) {
+		inR, inW := io.Pipe()
+		defer func() { _ = inW.Close() }()
+		hostRPC := NewHostRPC(false)
+		var srv *Server
+		callStarted := make(chan struct{})
+		callErrCh := make(chan error, 1)
+		mod := hostRPCTestModule(func(r *Router) error {
+			return r.Register("test.call_host", func(ctx context.Context, _ json.RawMessage) (any, *Error) {
+				close(callStarted)
+				callErrCh <- srv.CallHost(context.Background(), "budget.reserve", nil, nil)
+				return map[string]any{"done": true}, nil
+			})
+		})
+		srv = New(io.Discard, Options{Posture: PostureHost, HostRPC: hostRPC, Modules: []Module{mod}})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- srv.Serve(ctx, inR)
+		}()
+		line, _ := json.Marshal(Request{ID: "1", Op: "test.call_host"})
+		_, _ = inW.Write(append(line, '\n'))
+		select {
+		case <-callStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("test.call_host did not start")
+		}
+		cancel()
+		select {
+		case err := <-callErrCh:
+			if !errors.Is(err, ErrHostUnavailable) {
+				t.Fatalf("CallHost after cancel = %v, want ErrHostUnavailable", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("CallHost did not unblock on context cancel")
+		}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Serve did not exit on context cancel")
+		}
+	})
+
+	t.Run("stream abort unblocks pending CallHost", func(t *testing.T) {
+		inR, inW := io.Pipe()
+		defer func() { _ = inW.Close() }()
+		hostRPC := NewHostRPC(false)
+		var srv *Server
+		callStarted := make(chan struct{})
+		callErrCh := make(chan error, 1)
+		mod := hostRPCTestModule(func(r *Router) error {
+			return r.Register("test.call_host", func(ctx context.Context, _ json.RawMessage) (any, *Error) {
+				close(callStarted)
+				callErrCh <- srv.CallHost(context.Background(), "budget.reserve", nil, nil)
+				return map[string]any{"done": true}, nil
+			})
+		})
+		srv = New(io.Discard, Options{Posture: PostureHost, HostRPC: hostRPC, Modules: []Module{mod}})
+		done := make(chan error, 1)
+		go func() {
+			done <- srv.Serve(context.Background(), inR)
+		}()
+		line, _ := json.Marshal(Request{ID: "1", Op: "test.call_host"})
+		_, _ = inW.Write(append(line, '\n'))
+		select {
+		case <-callStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("test.call_host did not start")
+		}
+		abortErr := errors.New("stream aborted")
+		srv.AbortStream(abortErr)
+		select {
+		case err := <-callErrCh:
+			if !errors.Is(err, ErrHostUnavailable) {
+				t.Fatalf("CallHost after AbortStream = %v, want ErrHostUnavailable", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("CallHost did not unblock on AbortStream")
+		}
+		select {
+		case err := <-done:
+			if !errors.Is(err, abortErr) {
+				t.Fatalf("Serve error = %v, want %v", err, abortErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Serve did not exit on AbortStream")
+		}
+	})
+}

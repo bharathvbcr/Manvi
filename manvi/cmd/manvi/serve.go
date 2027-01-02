@@ -957,6 +957,20 @@ func takeSocketFlags(args []string) (listenPath, attachPath string, idle time.Du
 // Unix socket. Used as a stdio-to-socket fallback when SSH stream-local
 // forwarding (`ssh -L`) is disabled on the host.
 func attachToSocket(ctx context.Context, notes io.Writer, path string, in io.Reader, out io.Writer) error {
+	return attachToSocketWith(ctx, notes, path, in, out, defaultStdioWriteTimeout, serve.CheckSocketPlatform)
+}
+
+func attachToSocketWith(ctx context.Context, notes io.Writer, path string, in io.Reader, out io.Writer, writeTimeout time.Duration, checkPlatform func() error) error {
+	if notes == nil {
+		notes = io.Discard
+	}
+	if checkPlatform == nil {
+		checkPlatform = serve.CheckSocketPlatform
+	}
+	if err := checkPlatform(); err != nil {
+		return err
+	}
+
 	dialer := net.Dialer{Timeout: 10 * time.Second}
 	rawConn, err := dialer.DialContext(ctx, "unix", path)
 	if err != nil {
@@ -986,10 +1000,40 @@ func attachToSocket(ctx context.Context, notes io.Writer, path string, in io.Rea
 		inDone <- copyErr
 	}()
 
-	_, outErr := io.Copy(out, conn)
-	if outErr != nil && ctx.Err() == nil && !errors.Is(outErr, net.ErrClosed) {
-		_, _ = fmt.Fprintf(notes, "manvi serve --attach: read error: %v\n", outErr)
-		return outErr
+	stalled := make(chan struct{})
+	var stallOnce sync.Once
+	watchedOut := newWriteWatchdog(out, writeTimeout, func() {
+		stallOnce.Do(func() {
+			_ = conn.Close()
+			close(stalled)
+		})
+	})
+
+	outDone := make(chan error, 1)
+	go func() {
+		_, copyErr := io.Copy(watchedOut, conn)
+		outDone <- copyErr
+	}()
+
+	select {
+	case <-stalled:
+		stallErr := fmt.Errorf("stdout write stalled for %s", writeTimeout)
+		_, _ = fmt.Fprintf(notes, "manvi serve --attach: %v; closing connection\n", stallErr)
+		_ = conn.Close()
+		return stallErr
+	case outErr := <-outDone:
+		select {
+		case <-stalled:
+			stallErr := fmt.Errorf("stdout write stalled for %s", writeTimeout)
+			_, _ = fmt.Fprintf(notes, "manvi serve --attach: %v; closing connection\n", stallErr)
+			_ = conn.Close()
+			return stallErr
+		default:
+		}
+		if outErr != nil && ctx.Err() == nil && !errors.Is(outErr, net.ErrClosed) {
+			_, _ = fmt.Fprintf(notes, "manvi serve --attach: read error: %v\n", outErr)
+			return outErr
+		}
 	}
 	select {
 	case inErr := <-inDone:
