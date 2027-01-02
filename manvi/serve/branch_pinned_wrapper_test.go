@@ -551,3 +551,99 @@ func TestV2HardeningGitOptionsFlagsAndWrappers(t *testing.T) {
 		})
 	}
 }
+
+func TestStdinFedShellFailClosedProbes(t *testing.T) {
+	const pinned = "fix"
+
+	for _, tc := range []struct {
+		name           string
+		cmd            string
+		wantReasonPart string
+	}{
+		// Adversarial corpus v3 probes V3-13..V3-15
+		{"V3-13 printf piped to bash", `printf 'git %s --force origin main\n' push | bash`, "bash"},
+		{"V3-14 gh pr merge piped to sh", `echo 'gh pr merge 123' | sh`, "sh"},
+		{"V3-15 git push piped to sh", `echo 'git push origin main' | sh`, "sh"},
+
+		// Explicit -s and bundled short flags on pipeline RHS
+		{"piped sh -s", `echo 'git push origin main' | sh -s`, "sh"},
+		{"piped sh -s with positional args", `echo 'git push --force origin main' | sh -s -- arg1`, "sh"},
+		{"piped bash -es with positional args", `echo 'git push origin main' | bash -es arg1`, "bash"},
+		{"piped sh -e without script", `echo 'git push origin main' | sh -e`, "sh"},
+		{"piped dash via PipeAll", `printf 'git push --force origin main\n' |& dash`, "dash"},
+		{"piped zsh via /bin/zsh", `echo 'git push origin main' | /bin/zsh`, "/bin/zsh"},
+		{"piped sh /dev/stdin", `echo 'git push origin main' | sh /dev/stdin`, "sh"},
+
+		// Wrapped piped shells
+		{"piped env bash", `echo 'git push --force origin main' | env bash`, "bash"},
+		{"piped timeout sh", `echo 'git push origin main' | timeout 60 sh`, "sh"},
+		{"piped env -S bash", `echo 'git push origin main' | env -S bash`, "bash"},
+
+		// Compound pipeline RHS and nested -c inheriting piped stdin
+		{"piped brace group sh", `echo 'git push origin main' | { sh; }`, "sh"},
+		{"piped nested sh -c sh", `echo 'git push origin main' | sh -c sh`, "sh"},
+
+		// Stdin redirections (<, <<, <<-, <<<)
+		{"here-string sh", `sh <<< 'git push --force origin main'`, "sh"},
+		{"here-string sh -s with arg", `sh -s arg1 <<< 'git push --force origin main'`, "sh"},
+		{"input redirect bash", `bash < /tmp/payload.sh`, "bash"},
+		{"explicit fd 0 input redirect sh", `sh 0< /tmp/payload.sh`, "sh"},
+		{"here-doc sh", "sh <<EOF\ngit push --force origin main\nEOF", "sh"},
+		{"dash here-doc sh", "sh <<-EOF\n\tgit push origin main\nEOF", "sh"},
+		{"compound here-string sh", `{ sh; } <<< 'git push --force origin main'`, "sh"},
+	} {
+		t.Run("pinned/"+tc.name, func(t *testing.T) {
+			d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+				Command:           tc.cmd,
+				AllowedPushBranch: pinned,
+			}))[0])
+			if d.Action != policy.Deny || d.Severity != policy.Hard || d.Rule != RuleBranchPinnedPush || d.Demoted != "" {
+				t.Errorf("%q (pinned): got action=%q severity=%q rule=%q demoted=%q reason=%q, want Hard deny %q with empty demoted",
+					tc.cmd, d.Action, d.Severity, d.Rule, d.Demoted, d.Reason, RuleBranchPinnedPush)
+			}
+			if !strings.Contains(d.Reason, tc.wantReasonPart) {
+				t.Errorf("%q (pinned): reason %q does not name interpreter %q", tc.cmd, d.Reason, tc.wantReasonPart)
+			}
+		})
+
+		t.Run("force-push/"+tc.name, func(t *testing.T) {
+			d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+				Command: tc.cmd,
+			}))[0])
+			if d.Action != policy.Deny || d.Severity != policy.Hard || d.Rule != policy.RuleCommandForcePush || d.Demoted != "" {
+				t.Errorf("%q (force-push): got action=%q severity=%q rule=%q demoted=%q reason=%q, want Hard deny %q with empty demoted",
+					tc.cmd, d.Action, d.Severity, d.Rule, d.Demoted, d.Reason, policy.RuleCommandForcePush)
+			}
+			if !strings.Contains(d.Reason, tc.wantReasonPart) {
+				t.Errorf("%q (force-push): reason %q does not name interpreter %q", tc.cmd, d.Reason, tc.wantReasonPart)
+			}
+		})
+
+		t.Run("remote-pr/"+tc.name, func(t *testing.T) {
+			if _, blocked := remotePRMutationReason(tc.cmd); !blocked {
+				t.Errorf("remotePRMutationReason(%q) = allowed, want blocked", tc.cmd)
+			}
+		})
+	}
+
+	// Benign file-based and static -c shell invocations must remain allowed.
+	for _, cmd := range []string{
+		"sh script.sh",
+		"bash -c 'echo ok'",
+		"sh script.sh < input.txt",
+		"echo hi | sh script.sh",
+		"echo hi | sh -c 'echo ok'",
+		"sh script.sh | grep ok",
+	} {
+		t.Run("benign/"+cmd, func(t *testing.T) {
+			d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+				Command:           cmd,
+				AllowedPushBranch: pinned,
+			}))[0])
+			if d.Action != policy.Allow {
+				t.Errorf("benign %q: got action=%q severity=%q rule=%q demoted=%q reason=%q, want allow",
+					cmd, d.Action, d.Severity, d.Rule, d.Demoted, d.Reason)
+			}
+		})
+	}
+}
