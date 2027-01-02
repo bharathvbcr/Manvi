@@ -2753,3 +2753,171 @@ func TestResolveContainerSecretPath_MultiRoot(t *testing.T) {
 		}
 	}
 }
+
+func TestContainerEgressValidationFailClosed(t *testing.T) {
+	oldRunner := containerExecRunner
+	oldBridge := containerProxyBridgeResolver
+	t.Cleanup(func() {
+		containerExecRunner = oldRunner
+		containerProxyBridgeResolver = oldBridge
+	})
+
+	execCalls := 0
+	containerExecRunner = func(_ context.Context, binary string, _ []string) (string, string, error) {
+		execCalls++
+		if binary == "docker" {
+			return "27.0.0", "", nil
+		}
+		return "", "not found", errors.New("not found")
+	}
+
+	fakeBridge := filepath.Join(t.TempDir(), "manvi-proxy-bridge")
+	if err := execfiletest.WriteFile(fakeBridge, []byte("#!/bin/sh\n")); err != nil {
+		t.Fatal(err)
+	}
+	containerProxyBridgeResolver = func(context.Context, string, ...string) (string, error) {
+		return fakeBridge, nil
+	}
+
+	ws := t.TempDir()
+	baseSpec := func(ep EgressPolicy) ContainerSpec {
+		return ContainerSpec{
+			WorktreeRoot:    ws,
+			Runtime:         RuntimeDocker,
+			Image:           "alpine:3.20",
+			Egress:          ep,
+			ProxySocketPath: "/tmp/manvi-px-egress-test/p.sock",
+			ProxyBridgePath: fakeBridge,
+		}
+	}
+
+	invalidCases := []struct {
+		name    string
+		policy  EgressPolicy
+		wantSub string
+	}{
+		{
+			name:    "V3-03_EgressOpen_DenyRawIPs",
+			policy:  EgressPolicy{Mode: EgressOpen, DenyRawIPs: true},
+			wantSub: "DenyRawIPs cannot be enforced in open egress mode",
+		},
+		{
+			name:    "V3-04_EgressAllowlist_EmptyDomains",
+			policy:  EgressPolicy{Mode: EgressAllowlist, EnforcedByProxy: true},
+			wantSub: "at least one allowed domain",
+		},
+		{
+			name:    "V3-05_DefaultIsolationPolicy_Egress",
+			policy:  DefaultIsolationPolicy().Egress,
+			wantSub: "DenyRawIPs cannot be enforced in open egress mode",
+		},
+		{
+			name:    "EgressAllowlist_EnforcedByProxy_False",
+			policy:  EgressPolicy{Mode: EgressAllowlist, AllowedDomains: []string{"api.github.com"}, EnforcedByProxy: false},
+			wantSub: "EnforcedByProxy",
+		},
+		{
+			name:    "UnknownMode",
+			policy:  EgressPolicy{Mode: EgressMode("unrestricted")},
+			wantSub: "invalid egress policy mode",
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.policy.Validate(); err == nil {
+				t.Fatalf("precondition failed: EgressPolicy.Validate() returned nil for %+v", tc.policy)
+			}
+
+			spec := baseSpec(tc.policy)
+
+			args, err := BuildContainerRunArgs(RuntimeDocker, spec, "", []string{"true"})
+			if err == nil {
+				t.Fatalf("BuildContainerRunArgs(%+v) = %v, nil; want fail-closed validation error", tc.policy, args)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Errorf("BuildContainerRunArgs error = %q, want substring %q", err.Error(), tc.wantSub)
+			}
+
+			execCalls = 0
+			wrapped, err := WrapContainerCommand(context.Background(), spec, []string{"true"})
+			if err == nil {
+				_ = wrapped.Close()
+				t.Fatalf("WrapContainerCommand(%+v) succeeded with argv %v; want fail-closed validation error", tc.policy, wrapped.Argv)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Errorf("WrapContainerCommand error = %q, want substring %q", err.Error(), tc.wantSub)
+			}
+			if execCalls != 0 {
+				t.Errorf("WrapContainerCommand invoked container runtime %d time(s) before rejecting invalid egress policy", execCalls)
+			}
+		})
+	}
+
+	// V3-05 parity: DefaultIsolationPolicy().Egress must fail closed in both
+	// Tier 1 (resolveWorkspaceEgress) and Tier 2 container entrypoints.
+	t.Run("V3-05_Tier1_Tier2_Parity", func(t *testing.T) {
+		defaultEgress := DefaultIsolationPolicy().Egress
+		_, tier1Err := resolveWorkspaceEgress(WorkspaceSpec{
+			WorktreeRoot: ws,
+			EgressPolicy: &defaultEgress,
+		})
+		if tier1Err == nil {
+			t.Fatal("expected Tier 1 resolveWorkspaceEgress to reject DefaultIsolationPolicy().Egress")
+		}
+		_, runArgsErr := BuildContainerRunArgs(RuntimeDocker, baseSpec(defaultEgress), "", []string{"true"})
+		if runArgsErr == nil {
+			t.Fatal("expected BuildContainerRunArgs to reject DefaultIsolationPolicy().Egress")
+		}
+		_, wrapErr := WrapContainerCommand(context.Background(), baseSpec(defaultEgress), []string{"true"})
+		if wrapErr == nil {
+			t.Fatal("expected WrapContainerCommand to reject DefaultIsolationPolicy().Egress")
+		}
+		if runArgsErr.Error() != tier1Err.Error() || wrapErr.Error() != tier1Err.Error() {
+			t.Errorf("Tier 1 / Tier 2 error mismatch: tier1=%q build=%q wrap=%q", tier1Err, runArgsErr, wrapErr)
+		}
+	})
+
+	// Valid egress policies must continue to succeed.
+	t.Run("ValidPolicies", func(t *testing.T) {
+		validCases := []struct {
+			name            string
+			policy          EgressPolicy
+			wantNetworkNone bool
+		}{
+			{
+				name:            "EmptyDefaultsToDenyAll",
+				policy:          EgressPolicy{},
+				wantNetworkNone: true,
+			},
+			{
+				name:            "DenyAll",
+				policy:          EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+				wantNetworkNone: true,
+			},
+			{
+				name:            "OpenExplicitAllowRawIPs",
+				policy:          EgressPolicy{Mode: EgressOpen, DenyRawIPs: false},
+				wantNetworkNone: false,
+			},
+			{
+				name:            "AllowlistEnforcedByProxy",
+				policy:          EgressPolicy{Mode: EgressAllowlist, AllowedDomains: []string{"api.github.com"}, DenyRawIPs: true, EnforcedByProxy: true},
+				wantNetworkNone: true,
+			},
+		}
+
+		for _, tc := range validCases {
+			t.Run(tc.name, func(t *testing.T) {
+				args, err := buildContainerRunArgsForOS(RuntimeDocker, baseSpec(tc.policy), "", []string{"true"}, "linux")
+				if err != nil {
+					t.Fatalf("buildContainerRunArgsForOS(%+v): %v", tc.policy, err)
+				}
+				hasNetworkNone := slices.Contains(args, "--network=none")
+				if hasNetworkNone != tc.wantNetworkNone {
+					t.Errorf("has --network=none = %v, want %v (args=%v)", hasNetworkNone, tc.wantNetworkNone, args)
+				}
+			})
+		}
+	})
+}

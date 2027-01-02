@@ -1210,6 +1210,19 @@ func resolveContainerSecretPath(rawPath string, roots []plannedContainerRoot) (h
 	return cleanPath, containerPaths, info, true, nil
 }
 
+// resolveContainerEgress normalizes empty Mode to EgressDenyAll and enforces
+// EgressPolicy.Validate() so Tier 2 container entrypoints fail closed on
+// un-enforceable egress policies with parity to Tier 1 sandboxes.
+func resolveContainerEgress(ep EgressPolicy) (EgressPolicy, error) {
+	if ep.Mode == "" {
+		ep.Mode = EgressDenyAll
+	}
+	if err := ep.Validate(); err != nil {
+		return EgressPolicy{}, err
+	}
+	return ep, nil
+}
+
 // BuildContainerRunArgs constructs validated OCI CLI arguments for `run`.
 // Secrets and environment variables are passed only via envFilePath (`--env-file`).
 func BuildContainerRunArgs(kind ContainerRuntimeKind, spec ContainerSpec, envFilePath string, argv []string) ([]string, error) {
@@ -1231,12 +1244,9 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 		return nil, err
 	}
 
-	egress := spec.Egress
-	if egress.Mode == "" {
-		egress.Mode = EgressDenyAll
-	}
-	if !egress.Mode.Valid() {
-		return nil, fmt.Errorf("sandbox: unknown egress mode %q", egress.Mode)
+	egress, err := resolveContainerEgress(spec.Egress)
+	if err != nil {
+		return nil, err
 	}
 
 	var proxySocketMount, proxyBridgeMount string
@@ -1707,6 +1717,11 @@ func WrapContainerCommand(ctx context.Context, spec ContainerSpec, argv []string
 	if strings.TrimSpace(spec.WorktreeRoot) == "" {
 		return nil, errors.New("sandbox: worktree root is required for container isolation")
 	}
+	egress, err := resolveContainerEgress(spec.Egress)
+	if err != nil {
+		return nil, err
+	}
+	spec.Egress = egress
 	if realRoot, err := filepath.EvalSymlinks(spec.WorktreeRoot); err == nil {
 		spec.WorktreeRoot = realRoot
 	} else {
