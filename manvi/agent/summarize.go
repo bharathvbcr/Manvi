@@ -23,6 +23,11 @@ var ErrNothingToSummarize = errors.New("there is nothing to compact yet")
 // is held to what the window has left (see summaryMaxTokens).
 const maxSummaryTokens = 16384
 
+// minSummaryMaxTokens is the small positive floor summaryMaxTokens uses when
+// estimated remaining room is non-positive, so local adapters never mistake a
+// zero bound for "unset" and substitute a larger default output cap.
+const minSummaryMaxTokens = 256
+
 // summaryInstruction asks for the text that will stand for the conversation.
 const summaryInstruction = `The conversation above is about to be replaced by a summary, to free space in the context window. Write that summary now. It is the only record of the conversation you will have when the work continues, so anything left out is lost.
 
@@ -292,16 +297,32 @@ func (l *Loop) summaryStep(ctx context.Context, out *Outcome, covered []session.
 		through = step.Seq
 	}
 
-	request, before, err := l.summaryRequest(ctx)
+	request, beforeRaw, err := l.summaryRequest(ctx)
 	if err != nil {
 		return report, err
 	}
-	response, err := l.stream(ctx, request, func(llm.Chunk) error { return nil })
-	if hasUsage(response.Usage) || err == nil {
-		l.recordUsage(out, step.Step, response.Usage)
-	}
-	if err != nil {
-		return report, err
+	var response llm.Response
+	for overflowRetries := 0; ; {
+		response, err = l.stream(ctx, request, func(llm.Chunk) error { return nil })
+		if err == nil {
+			l.recordUsage(out, step.Step, response.Usage)
+			break
+		}
+		if hasUsage(response.Usage) {
+			l.recordUsage(out, step.Step, response.Usage)
+		}
+		if !isContextLengthError(err) || overflowRetries >= maxOverflowRetries {
+			return report, err
+		}
+		nextReq, recovered, recoverErr := l.recoverSummaryOverflow(ctx, request, err)
+		if recoverErr != nil {
+			return report, recoverErr
+		}
+		if !recovered {
+			return report, err
+		}
+		overflowRetries++
+		request = nextReq
 	}
 	if report.Text, err = summaryText(request, response); err != nil {
 		return report, err
@@ -321,7 +342,7 @@ func (l *Loop) summaryStep(ctx context.Context, out *Outcome, covered []session.
 	}
 	fixed := l.requestTokens(ctx, nil)
 	report.Request = l.requestTokens(ctx, after)
-	report.Before, report.After = before-fixed, report.Request-fixed
+	report.Before, report.After = l.calib.Calibrated(beforeRaw), report.Request-fixed
 	if report.After >= report.Before {
 		return report, fmt.Errorf("the summary is no smaller than the conversation (about %d tokens against %d), so the conversation was kept",
 			report.After, report.Before)
@@ -339,8 +360,9 @@ func (l *Loop) summaryStep(ctx context.Context, out *Outcome, covered []session.
 	return report, l.endStep()
 }
 
-// summaryRequest is the request that asks for the summary, and the estimated
-// size of a request carrying the conversation as it stands.
+// summaryRequest is the request that asks for the summary, and the uncalibrated
+// token estimate of the conversation messages (excluding fixed system/tool
+// overhead) as it stands.
 func (l *Loop) summaryRequest(ctx context.Context) (llm.Request, int, error) {
 	if err := l.settleFrame(ctx); err != nil {
 		return llm.Request{}, 0, err
@@ -349,7 +371,7 @@ func (l *Loop) summaryRequest(ctx context.Context) (llm.Request, int, error) {
 	if err != nil {
 		return llm.Request{}, 0, err
 	}
-	before := l.requestTokens(ctx, messages)
+	beforeRaw := l.uncalibratedRequestTokens(ctx, messages) - l.uncalibratedRequestTokens(ctx, nil)
 	l.summarizing = true
 	prepared, _, err := l.compactPrepared(ctx, messages)
 	l.summarizing = false
@@ -391,33 +413,123 @@ func (l *Loop) summaryRequest(ctx context.Context) (llm.Request, int, error) {
 			return llm.Request{}, 0, err
 		}
 	}
-	return request, before, nil
+	return request, beforeRaw, nil
 }
 
-// summaryMaxTokens raises the face's output bound to maxSummaryTokens where the
-// model and what is left of the window allow it. A face that names no bound
-// leaves it to the adapter, here as everywhere.
-func (l *Loop) summaryMaxTokens(ctx context.Context, request llm.Request) int {
-	if l.cfg.MaxTokens <= 0 || l.cfg.MaxTokens >= maxSummaryTokens {
-		return l.cfg.MaxTokens
+// recoverSummaryOverflow tightens the loop's effective context window and
+// tokenizer calibration after a server context-length refusal on a summary
+// request, then shrinks request.MaxTokens (or rebuilds the request with tighter
+// compaction once MaxTokens is already at the floor) before retrying.
+func (l *Loop) recoverSummaryOverflow(ctx context.Context, request llm.Request, overflowErr error) (llm.Request, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return llm.Request{}, false, err
 	}
-	limit := maxSummaryTokens
+	currentWindow := l.budgetFor(ctx).ContextWindow
+	failedEst := l.calib.Calibrated(l.lastEstimate)
+
+	var nextCeiling int
+	var source string
+	parsedLimit, hasParsedLimit := parseContextLimitFromError(overflowErr)
+	if hasParsedLimit && parsedLimit > 0 {
+		nextCeiling = parsedLimit
+		if currentWindow > 0 && nextCeiling > currentWindow {
+			nextCeiling = currentWindow
+		}
+		source = "overflow_parsed"
+	} else {
+		if failedEst > 0 {
+			nextCeiling = int(float64(failedEst) * 0.85)
+		}
+		if currentWindow > 0 && (nextCeiling <= 0 || nextCeiling >= currentWindow) {
+			nextCeiling = int(float64(currentWindow) * 0.85)
+		}
+		if nextCeiling < minSmallThreshold {
+			nextCeiling = minSmallThreshold
+		}
+		source = "overflow_inferred"
+	}
+
+	windowShrank := false
+	if nextCeiling > 0 && (l.effectiveWindow <= 0 || nextCeiling < l.effectiveWindow) {
+		if currentWindow <= 0 || nextCeiling < currentWindow {
+			windowShrank = true
+		}
+		l.effectiveWindow = nextCeiling
+		l.effectiveWindowAuthoritative = false
+		if l.log != nil {
+			if _, err := l.appendEvent(session.ContextWindowDiscovered, session.ContextWindowData{
+				Provider:      l.cfg.Provider.Name(),
+				Model:         l.cfg.Model,
+				ContextWindow: nextCeiling,
+				Source:        source,
+			}); err != nil {
+				return llm.Request{}, false, err
+			}
+		}
+	}
+
+	budget := l.budgetFor(ctx)
+	ceiling := budget.ContextWindow - request.MaxTokens
+	if ceiling <= 0 {
+		ceiling = budget.Threshold()
+	}
+	if !hasParsedLimit || !windowShrank || l.calib.Calibrated(l.lastEstimate) <= ceiling {
+		l.calib.Tighten(l.lastEstimate, ceiling)
+	}
+
+	// First try shrinking MaxTokens without evicting exchanges the summary is
+	// about to replace.
+	if request.MaxTokens > minSummaryMaxTokens {
+		nextMaxTokens := l.summaryMaxTokens(ctx, request)
+		if nextMaxTokens >= request.MaxTokens {
+			nextMaxTokens = max(minSummaryMaxTokens, request.MaxTokens/2)
+		}
+		if nextMaxTokens < request.MaxTokens {
+			request.MaxTokens = nextMaxTokens
+			return request, true, nil
+		}
+	}
+
+	// MaxTokens is already at the floor; rebuild the summary request so
+	// compaction can free prompt room under the tighter window/calibration.
+	nextReq, _, err := l.summaryRequest(ctx)
+	if err != nil {
+		return llm.Request{}, false, err
+	}
+	return nextReq, true, nil
+}
+
+// summaryMaxTokens chooses a positive output bound for a summary request,
+// clamped to the model's output capability and what remains of the context
+// window so prompt_tokens + max_tokens fits even when MaxTokens is unset (0) or
+// exceeds remaining room.
+func (l *Loop) summaryMaxTokens(ctx context.Context, request llm.Request) int {
+	limit := max(maxSummaryTokens, l.cfg.MaxTokens)
 	if c, ok := llm.CapabilityFor(ctx, l.cfg.Provider, l.cfg.Model); ok && c.MaxOutputTokens > 0 {
 		limit = min(limit, c.MaxOutputTokens)
 	}
 	budget := l.budgetFor(ctx)
-	limit = min(limit, budget.ContextWindow-budget.Overhead-l.requestTokens(ctx, request.Messages))
-	return max(limit, l.cfg.MaxTokens)
+	remaining := budget.ContextWindow - budget.Overhead - l.requestTokens(ctx, request.Messages)
+	if remaining < minSummaryMaxTokens {
+		remaining = minSummaryMaxTokens
+	}
+	return min(limit, remaining)
 }
 
-// requestTokens estimates a request of this conversation carrying messages.
-func (l *Loop) requestTokens(ctx context.Context, messages []llm.Message) int {
+// uncalibratedRequestTokens estimates a request of this conversation carrying
+// messages before applying the tokenizer calibration ratio.
+func (l *Loop) uncalibratedRequestTokens(ctx context.Context, messages []llm.Message) int {
 	system := l.cfg.SystemPrompt
 	if frame := l.frozenFrame(ctx); frame != nil {
 		system = frame.System
 	}
-	return l.calib.Calibrated(countRequestTokensFor(system, l.wireSchemas(ctx), messages,
-		CompactionTarget{Provider: l.cfg.Provider, Model: l.cfg.Model}, nil))
+	return countRequestTokensFor(system, l.wireSchemas(ctx), messages,
+		CompactionTarget{Provider: l.cfg.Provider, Model: l.cfg.Model}, nil)
+}
+
+// requestTokens estimates a request of this conversation carrying messages.
+func (l *Loop) requestTokens(ctx context.Context, messages []llm.Message) int {
+	return l.calib.Calibrated(l.uncalibratedRequestTokens(ctx, messages))
 }
 
 // summaryText is the summary in response, or why it cannot stand for the
