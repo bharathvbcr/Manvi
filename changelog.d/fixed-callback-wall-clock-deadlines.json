@@ -1,0 +1,5 @@
+{
+  "kind": "fixed",
+  "consumers": ["serve"],
+  "summary": "Managed approval and question callback deadlines now evaluate wall-clock time across all providers with bounded wait checks so runs do not stall after host sleep and wake."
+}

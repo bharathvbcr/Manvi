@@ -172,3 +172,118 @@ func TestAFollowUpEndsTheImmediateDenialOfAnInspectRun(t *testing.T) {
 	m.stop()
 	m.finished()
 }
+
+// Simulating OS sleep past a 5-minute callback deadline (wall clock jumps
+// ahead while monotonic elapsed time stays well below waitsUntil) must not
+// stall the run: inspect runs cancel/refuse and continue, ask runs fail with
+// the expiry error, and a decision saved before the deadline is still
+// delivered if wall-clock time remains before storeExpiry.
+func TestWallClockJumpPastDeadlineResolvesAfterSleep(t *testing.T) {
+	setForTest(t, &callbackWaitSlice, 20*time.Millisecond)
+	waitDone := func(t *testing.T, m *managedLifecycle, limit time.Duration) (managedRun, json.RawMessage) {
+		t.Helper()
+		m.runner.mu.Lock()
+		job := m.runner.jobs["run"]
+		m.runner.mu.Unlock()
+		select {
+		case <-job.done:
+		case <-time.After(limit):
+			m.stop()
+			<-job.done
+			t.Fatalf("managed run stalled for %v after wall-clock jump past callback deadline", limit)
+		}
+		run, raw, err := m.runner.run(m.t.Context(), "run")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return run, raw
+	}
+
+	t.Run("inspect_unanswered_expires_after_sleep", func(t *testing.T) {
+		var wallUnix atomic.Int64
+		wallUnix.Store(time.Now().Unix())
+		m := unansweredRun(t, "inspect", 5*time.Minute, func(s *managedTestSession) {
+			s.onRefuse = func(int, codingagent.Request) {
+				s.events <- codingagent.Event{Text: "Continued after sleep", Status: "completed"}
+			}
+		})
+		m.runner.now = func() time.Time { return time.Unix(wallUnix.Load(), 0) }
+		m.start("launch")
+		m.awaitDecisions(1)
+
+		// Jump wall clock +10 minutes past the 5-minute deadline without waiting.
+		wallUnix.Add(int64((10 * time.Minute) / time.Second))
+
+		run, raw := waitDone(t, m, 2*time.Second)
+		session := m.provider()
+		if run.ProviderState != "completed" || session.replies.Load() != 0 || len(session.denials()) != 1 {
+			t.Fatalf("inspect after sleep: state=%s replies=%d denied=%v raw=%s", run.ProviderState, session.replies.Load(), session.denials(), raw)
+		}
+		rows := m.decisions()
+		if len(rows) != 1 || rows[0].State != "cancelled" {
+			t.Fatalf("inspect after sleep decision rows: %+v", rows)
+		}
+	})
+
+	t.Run("inspect_decided_then_slept_past_expiry_is_refused", func(t *testing.T) {
+		var wallUnix atomic.Int64
+		wallUnix.Store(time.Now().Unix())
+		m := unansweredRun(t, "inspect", 5*time.Minute, func(s *managedTestSession) {
+			s.onRefuse = func(int, codingagent.Request) {
+				s.events <- codingagent.Event{Text: "Refused expired decision after sleep", Status: "completed"}
+			}
+		})
+		m.runner.now = func() time.Time { return time.Unix(wallUnix.Load(), 0) }
+		m.start("launch")
+		row := m.awaitDecisions(1)[0]
+		// Save a decision directly in the store (no wake yet), then sleep past expiry.
+		enhancementCall(t, m.client, "decisions.decide", fmt.Sprintf(`{"id":%q,"request_id":"human-late","expected_revision":%d,"payload_digest":%q,"decision":"allow_once"}`, row.ID, row.Revision, row.Digest))
+		wallUnix.Add(int64((10 * time.Minute) / time.Second))
+
+		run, raw := waitDone(t, m, 2*time.Second)
+		session := m.provider()
+		if run.ProviderState != "completed" || session.replies.Load() != 0 || len(session.denials()) != 1 {
+			t.Fatalf("inspect decided-then-slept: state=%s replies=%d denied=%v raw=%s", run.ProviderState, session.replies.Load(), session.denials(), raw)
+		}
+		rows := m.decisions()
+		if len(rows) != 1 || rows[0].State != "cancelled" {
+			t.Fatalf("inspect decided-then-slept decision rows: %+v", rows)
+		}
+	})
+
+	t.Run("ask_unanswered_fails_with_expiry_after_sleep", func(t *testing.T) {
+		var wallUnix atomic.Int64
+		wallUnix.Store(time.Now().Unix())
+		m := unansweredRun(t, "ask", 5*time.Minute, nil)
+		m.runner.now = func() time.Time { return time.Unix(wallUnix.Load(), 0) }
+		m.start("launch")
+		m.awaitDecisions(1)
+
+		wallUnix.Add(int64((10 * time.Minute) / time.Second))
+
+		run, raw := waitDone(t, m, 2*time.Second)
+		session := m.provider()
+		if run.ProviderState != "failed" || !strings.Contains(string(raw), "expired without confirmation") || len(session.denials()) != 0 {
+			t.Fatalf("ask after sleep: state=%s denied=%v raw=%s", run.ProviderState, session.denials(), raw)
+		}
+	})
+
+	t.Run("decision_saved_before_deadline_delivered_after_brief_sleep", func(t *testing.T) {
+		var wallUnix atomic.Int64
+		wallUnix.Store(time.Now().Unix())
+		m := unansweredRun(t, "inspect", 5*time.Minute, nil)
+		m.runner.now = func() time.Time { return time.Unix(wallUnix.Load(), 0) }
+		m.start("launch")
+		row := m.awaitDecisions(1)[0]
+
+		// Brief 2-minute sleep: wall clock is still before the 5-minute storeExpiry.
+		wallUnix.Add(int64((2 * time.Minute) / time.Second))
+		m.allow(row)
+
+		run, raw := waitDone(t, m, 2*time.Second)
+		session := m.provider()
+		if run.ProviderState != "completed" || session.replies.Load() != 1 || len(session.denials()) != 0 {
+			t.Fatalf("brief sleep delivery: state=%s replies=%d denied=%v raw=%s", run.ProviderState, session.replies.Load(), session.denials(), raw)
+		}
+	})
+}

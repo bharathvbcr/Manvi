@@ -60,6 +60,13 @@ func TestEveryAdapterRejectsEachStaleCallbackField(t *testing.T) {
 			_, err := s.response(request, response)
 			return err
 		}},
+		{"agy", "managed Antigravity", func(c callbackState, request Request) error {
+			src := source
+			src.ExpiresAt = c.exp
+			s := &Agy{finished: c.finish, pending: map[string]*agyPending{"r1": {source: src, sent: c.sent}}}
+			_, err := s.response(request, response)
+			return err
+		}},
 	}
 	for _, a := range adapters {
 		for _, tc := range cases {
@@ -83,4 +90,77 @@ func TestEveryAdapterRejectsEachStaleCallbackField(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestCallbackDeadlinesUseWallClockAcrossSleep verifies that callbackDeadline
+// strips monotonic readings, truncates to whole seconds to match dcstore, and
+// callbackStale across Codex, Claude, and Antigravity evaluates wall-clock
+// expiry even when a deadline carries a monotonic reading and monotonic time
+// has not elapsed.
+func TestCallbackDeadlinesUseWallClockAcrossSleep(t *testing.T) {
+	base := time.Now().Round(0)
+	fakeNow := base
+	prevNow := callbackNow
+	callbackNow = func() time.Time { return fakeNow }
+	t.Cleanup(func() { callbackNow = prevNow })
+
+	dl := callbackDeadline(5 * time.Minute)
+	if strings.Contains(dl.String(), "m=") {
+		t.Fatalf("callbackDeadline retained monotonic reading: %s", dl.String())
+	}
+	if want := time.Unix(base.Add(5*time.Minute).Unix(), 0); !dl.Equal(want) {
+		t.Fatalf("callbackDeadline = %v, want %v", dl, want)
+	}
+
+	// Construct a source with a real monotonic reading 5 minutes in the future.
+	payload := `{"method":"item/commandExecution/requestApproval"}`
+	source := Request{
+		ID: "r1", ThreadID: "th", TurnID: "tu", Kind: "permission",
+		Payload: payload, Digest: payloadDigest(payload),
+		ExpiresAt: time.Now().Add(5 * time.Minute),
+	}
+	response := Response{Decision: "deny"}
+
+	checkAll := func(wantStale bool) {
+		t.Helper()
+		adapters := []struct {
+			name string
+			err  error
+		}{
+			{"claude", func() error {
+				s := &Claude{pending: map[string]*claudePending{"r1": {source: source, requestID: "r1"}}}
+				_, err := s.response(source, response)
+				return err
+			}()},
+			{"codex", func() error {
+				s := &Codex{pending: map[string]*pendingRequest{"r1": {source: source}}}
+				_, err := s.response(source, response)
+				return err
+			}()},
+			{"agy", func() error {
+				s := &Agy{pending: map[string]*agyPending{"r1": {source: source}}}
+				_, err := s.response(source, response)
+				return err
+			}()},
+		}
+		for _, a := range adapters {
+			if wantStale && a.err == nil {
+				t.Fatalf("%s accepted callback after wall-clock jump past expiry", a.name)
+			}
+			if !wantStale && a.err != nil {
+				t.Fatalf("%s rejected live callback before wall-clock expiry: %v", a.name, a.err)
+			}
+		}
+	}
+
+	// Before expiry: all three providers accept.
+	checkAll(false)
+
+	// Brief 2-minute wall-clock sleep: still before expiry, all three accept.
+	fakeNow = base.Add(2 * time.Minute)
+	checkAll(false)
+
+	// 10-minute wall-clock sleep past expiry (monotonic time barely moved): all three reject.
+	fakeNow = base.Add(10 * time.Minute)
+	checkAll(true)
 }

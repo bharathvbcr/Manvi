@@ -879,7 +879,7 @@ func (s *Agy) capture(p packet) (Event, bool, error) {
 		TurnID:    s.turnID,
 		Kind:      "permission",
 		Payload:   string(payload),
-		ExpiresAt: time.Now().Add(5 * time.Minute),
+		ExpiresAt: callbackDeadline(5 * time.Minute),
 	}
 	r.Digest = payloadDigest(r.Payload)
 	s.pending[id] = &agyPending{

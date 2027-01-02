@@ -1221,7 +1221,7 @@ func (s *Claude) capture(f claudeFrame) (Event, bool, error) {
 			Payload:   string(payload),
 			Digest:    payloadDigest(string(payload)),
 			Questions: questions,
-			ExpiresAt: time.Now().Add(5 * time.Minute),
+			ExpiresAt: callbackDeadline(5 * time.Minute),
 		}
 		s.pending[f.RequestID] = &claudePending{
 			source:       r,
@@ -1287,7 +1287,7 @@ func (s *Claude) capture(f claudeFrame) (Event, bool, error) {
 		Payload:   string(payload),
 		Digest:    payloadDigest(string(payload)),
 		Questions: questions,
-		ExpiresAt: time.Now().Add(5 * time.Minute),
+		ExpiresAt: callbackDeadline(5 * time.Minute),
 	}
 	pending.source = r
 	s.pending[f.RequestID] = pending

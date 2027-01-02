@@ -479,6 +479,7 @@ under **Unreleased** in the same commit as the code.
 - [cli] The GPU benchmark workflow runs its jobs when another workflow calls it. They were always skipped, so a release gate that called it passed without running anything.
 - [cli] A workflow that calls the GPU benchmark workflow with a `runtime` other than `all`, `ollama`, `vllm` or `lm-studio` now fails. It used to pass without running a benchmark.
 - [waylode, jarvis] A price policy that declines a model refuses the request whichever authorizer settles it. With a host authorizer it was reserved at zero cost. An authority inside `budget.Stack` keeps its price policy, and a PR review meters a provider at the prices the host gave it.
+- [serve] Managed approval and question callback deadlines now evaluate wall-clock time across all providers with bounded wait checks so runs do not stall after host sleep and wake.
 - [cli, serve] `MANVI_EXP_CLAIM_VERIFY=1` checks claims again in ordinary, core-only, dynamic and plan-mode turns and in the sub-agents they start. The registry built for each turn had lost the verifier, so the experiment reported nothing and said nothing.
 - [cli] `manvi review` now enforces fail-closed `dcredact` redaction for non-local providers via the shared `prReviewRedactionConfig` helper, matching `manvi serve`, and logs a `WEAKENED` warning to stderr (`notes`) when `MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION` is explicitly enabled.
 - [cli, serve] A web fetch whose time limit has passed now fails, instead of sometimes returning an empty page as if the server had sent it.

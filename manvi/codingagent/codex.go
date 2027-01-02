@@ -1093,7 +1093,7 @@ func (s *Codex) event(p packet) (Event, bool, error) {
 // every one of them was reported as "no matching active turn", which names
 // neither what the agent asked nor why nobody answered.
 func (s *Codex) capture(p packet, thread, turn, item string) (Event, bool, error) {
-	r := Request{ThreadID: thread, TurnID: turn, Kind: "permission", ExpiresAt: time.Now().Add(5 * time.Minute)}
+	r := Request{ThreadID: thread, TurnID: turn, Kind: "permission", ExpiresAt: callbackDeadline(5 * time.Minute)}
 	var extra json.RawMessage
 	switch p.Method {
 	case "item/commandExecution/requestApproval":
@@ -1136,7 +1136,7 @@ func (s *Codex) capture(p packet, thread, turn, item string) (Event, bool, error
 		}
 		r.Questions = pms.Questions
 		if pms.AutoResolution != nil && *pms.AutoResolution < 300000 {
-			r.ExpiresAt = time.Now().Add(time.Duration(*pms.AutoResolution) * time.Millisecond)
+			r.ExpiresAt = callbackDeadline(time.Duration(*pms.AutoResolution) * time.Millisecond)
 		}
 	default:
 		return Event{}, false, fmt.Errorf("unsupported Codex callback %q; no response was granted", p.Method)
