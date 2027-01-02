@@ -82,6 +82,7 @@ ap.add_argument("--post-turn-max-bounces", type=int, default=0)
 ap.add_argument("--devmap-mode", default="off")
 ap.add_argument("--devmap-bin", default="")
 ap.add_argument("--devmap-sha256", default="")
+ap.add_argument("--allow-network-clone", action="store_true")
 args = ap.parse_args()
 
 with LOG.open("a", encoding="utf-8") as fh:
@@ -95,6 +96,12 @@ if args.tasks_dir:
     tasks = sorted(p.name for p in Path(args.tasks_dir).iterdir() if p.is_dir() and (p / "task.json").is_file())
 else:
     m = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+    for t in m["tasks"]:
+        repo = t.get("repo") if isinstance(t, dict) else None
+        if isinstance(repo, dict) and isinstance(repo.get("url"), str) and repo["url"].strip():
+            if not args.allow_network_clone:
+                print(f"network clone refused for task {{t.get('name')}}: pass --allow-network-clone", file=sys.stderr)
+                sys.exit(2)
     tasks = [t["name"] for t in m["tasks"]]
 
 cell_dir = Path(args.results_dir) / f"{{slugify(args.model)}}__{{slugify(args.config)}}__{{slugify(args.tag)}}"
@@ -121,6 +128,12 @@ for i in range(args.repeat):
             bounces = 0
 
         wall_s = 10.0 + rep * 0.5 + idx * 0.2 + (0.15 if args.config == "gated" else 0.0)
+        prompt_tokens = 2000 + rep * 100
+        output_tokens = 500 + rep * 50
+        if args.config == "devmap-on":
+            wall_s *= 0.74 + rep * 0.015
+            prompt_tokens = int(prompt_tokens * (0.76 + rep * 0.015))
+            output_tokens = int(output_tokens * 0.8)
         row = {{
             "task": t,
             "rep": rep,
@@ -131,8 +144,8 @@ for i in range(args.repeat):
             "steps": 4 + (1 if args.config == "gated" else 0),
             "tool_calls": 6,
             "wall_s": wall_s,
-            "prompt_tokens": 2000 + rep * 100,
-            "output_tokens": 500 + rep * 50,
+            "prompt_tokens": prompt_tokens,
+            "output_tokens": output_tokens,
             "cost_usd": COST,
             "tool_errors": 0,
             "devmap_mode": args.devmap_mode,
@@ -464,6 +477,168 @@ def test_study2_separate_approval_and_sha256(tmp: Path) -> None:
         "--dry-run",
     ])
     check("Study 2 separate approval with matching SHA-256 passes dry-run", r_ok.returncode == 0, r_ok.stderr)
+
+    # Manifest with repo.url requires allow_network_clone: true in signed approval
+    url_manifest = s2_dir / "manifest_url.json"
+    url_manifest.write_text(
+        json.dumps({
+            "tasks": [
+                {"name": "ext-1", "repo": {"url": "https://example.com/repo.git", "commit": "abc123"}},
+                {"name": "ext-2", "repo": {"url": "https://example.com/repo2.git", "commit": "def456"}},
+            ]
+        }),
+        encoding="utf-8",
+    )
+
+    def write_s2_approval(name: str, extra: dict[str, object]) -> Path:
+        p = s2_dir / name
+        doc: dict[str, object] = {
+            "schema_version": 1,
+            "study": "devmap-lift",
+            "tag": "devmap-study2-clone-v1",
+            "provider": "gemini",
+            "model": "gemini-2.5-pro",
+            "repeat": 3,
+            "cap_usd": 15.0,
+            "estimated_episode_usd": 0.10,
+            "approved_by": "bharathvbcr",
+            "approved_at": "2026-12-18T22:05:00Z",
+            "manifest": str(url_manifest),
+        }
+        doc.update(extra)
+        p.write_text(json.dumps(doc), encoding="utf-8")
+        return p
+
+    # Absent allow_network_clone -> preflight refusal
+    appr_absent = write_s2_approval("s2_url_absent.json", {})
+    r_absent = run_cli([
+        "--approval", str(appr_absent),
+        "--devmap-bin", str(fake_devmap),
+        "--devmap-sha256", good_sha,
+        "--dry-run",
+    ])
+    check(
+        "repo.url manifest refused when allow_network_clone is absent",
+        r_absent.returncode == cloud_study.EXIT_PREFLIGHT_REFUSED and "allow_network_clone" in r_absent.stderr,
+        r_absent.stderr,
+    )
+
+    # Explicit allow_network_clone: false -> preflight refusal
+    appr_false = write_s2_approval("s2_url_false.json", {"allow_network_clone": False})
+    r_false = run_cli([
+        "--approval", str(appr_false),
+        "--devmap-bin", str(fake_devmap),
+        "--devmap-sha256", good_sha,
+        "--dry-run",
+    ])
+    check(
+        "repo.url manifest refused when allow_network_clone is false",
+        r_false.returncode == cloud_study.EXIT_PREFLIGHT_REFUSED and "allow_network_clone" in r_false.stderr,
+        r_false.stderr,
+    )
+
+    # Non-boolean allow_network_clone -> preflight refusal
+    appr_nonbool = write_s2_approval("s2_url_nonbool.json", {"allow_network_clone": "yes"})
+    r_nonbool = run_cli([
+        "--approval", str(appr_nonbool),
+        "--devmap-bin", str(fake_devmap),
+        "--devmap-sha256", good_sha,
+        "--dry-run",
+    ])
+    check(
+        "non-boolean allow_network_clone rejected at preflight",
+        r_nonbool.returncode == cloud_study.EXIT_PREFLIGHT_REFUSED and "boolean" in r_nonbool.stderr,
+        r_nonbool.stderr,
+    )
+
+    # build_cell_cmd unit checks for --allow-network-clone
+    cmd_no_clone = cloud_study.build_cell_cmd(
+        manvibench_bin="/bin/manvibench",
+        approval=cloud_study.load_approval(appr_false),
+        cell_config="devmap-off",
+        rep=0,
+        results_dir=s2_dir / "results",
+        tasks_dir=s2_dir,
+        dcverify_bin=None,
+        devmap_bin=str(fake_devmap),
+        devmap_sha256=good_sha,
+        manifest_path=url_manifest,
+    )
+    check(
+        "build_cell_cmd omits --allow-network-clone when allow_network_clone is false",
+        "--allow-network-clone" not in cmd_no_clone,
+        cmd_no_clone,
+    )
+
+    appr_true = write_s2_approval("s2_url_true.json", {"allow_network_clone": True})
+    cmd_with_clone = cloud_study.build_cell_cmd(
+        manvibench_bin="/bin/manvibench",
+        approval=cloud_study.load_approval(appr_true),
+        cell_config="devmap-on",
+        rep=0,
+        results_dir=s2_dir / "results",
+        tasks_dir=s2_dir,
+        dcverify_bin=None,
+        devmap_bin=str(fake_devmap),
+        devmap_sha256=good_sha,
+        manifest_path=url_manifest,
+    )
+    check(
+        "build_cell_cmd emits --allow-network-clone when allow_network_clone is true",
+        "--allow-network-clone" in cmd_with_clone,
+        cmd_with_clone,
+    )
+
+    # End-to-end Study 2 run with repo.url manifest and allow_network_clone: true
+    s2_run_dir = s2_dir / "e2e_clone"
+    s2_run_dir.mkdir()
+    fake_mb_s2 = make_fake_manvibench(s2_run_dir, cost_per_ep=0.10)
+    s2_res_dir = s2_run_dir / "results"
+    s2_cmp_out = s2_run_dir / "compare.json"
+    r_s2_e2e = run_cli([
+        "--approval", str(appr_true),
+        "--devmap-bin", str(fake_devmap),
+        "--devmap-sha256", good_sha,
+        "--results-dir", str(s2_res_dir),
+        "--compare-out", str(s2_cmp_out),
+        "--manvibench-bin", str(fake_mb_s2),
+    ])
+    check(
+        "Study 2 repo.url manifest completes end-to-end when allow_network_clone is true",
+        r_s2_e2e.returncode == 0,
+        f"rc={r_s2_e2e.returncode} stderr={r_s2_e2e.stderr}",
+    )
+    s2_invs = [
+        json.loads(line)
+        for line in (s2_run_dir / "manvibench_invocations.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    check(
+        "Study 2 passed --allow-network-clone to every manvibench invocation",
+        len(s2_invs) == 6 and all(inv["allow_network_clone"] is True for inv in s2_invs),
+        s2_invs,
+    )
+
+    # Verify make_fake_manvibench itself refuses repo.url manifests without --allow-network-clone
+    r_fake_refuse = subprocess.run(
+        [
+            str(fake_mb_s2),
+            "--results-dir", str(s2_run_dir / "refuse_results"),
+            "--manifest", str(url_manifest),
+            "--provider", "gemini",
+            "--model", "gemini-2.5-pro",
+            "--config", "devmap-off",
+            "--tag", "refuse-check",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    check(
+        "make_fake_manvibench refuses repo.url manifest without --allow-network-clone",
+        r_fake_refuse.returncode != 0 and "allow-network-clone" in r_fake_refuse.stderr,
+        f"rc={r_fake_refuse.returncode} stderr={r_fake_refuse.stderr}",
+    )
 
 
 def test_decision_and_cost_units() -> None:

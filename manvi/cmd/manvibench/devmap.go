@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"io"
@@ -236,7 +237,8 @@ var nativeDevMapTools = map[string]bool{
 
 // CountDevMapInvocations counts how many tool calls in log invoked DevMap
 // either via a native code-graph tool, a devmap-named tool, or via
-// devcouncil_exec_command running devmap.
+// devcouncil_exec_command running devmap, including inner calls inside
+// devcouncil_batch payloads.
 func CountDevMapInvocations(log *session.Log) int {
 	if log == nil {
 		return 0
@@ -251,22 +253,42 @@ func CountDevMapInvocations(log *session.Log) int {
 			continue
 		}
 		nameLower := strings.ToLower(strings.TrimSpace(tc.Name))
-		if nativeDevMapTools[nameLower] || strings.Contains(nameLower, "devmap") {
-			count++
+		if nameLower == "devcouncil_batch" {
+			var payload struct {
+				Calls []struct {
+					Tool string         `json:"tool"`
+					Args jsontext.Value `json:"args"`
+				} `json:"calls"`
+			}
+			if err := json.Unmarshal(tc.Arguments, &payload); err != nil {
+				continue
+			}
+			for _, call := range payload.Calls {
+				count += countSingleDevMapToolCall(call.Tool, call.Args)
+			}
 			continue
 		}
-		if nameLower == "devcouncil_exec_command" || strings.HasSuffix(nameLower, "exec_command") {
-			var args struct {
-				Command string `json:"command"`
-			}
-			if err := json.Unmarshal(tc.Arguments, &args); err == nil {
-				if devmapCommandRe.MatchString(args.Command) {
-					count++
-				}
+		count += countSingleDevMapToolCall(tc.Name, tc.Arguments)
+	}
+	return count
+}
+
+func countSingleDevMapToolCall(name string, rawArgs []byte) int {
+	nameLower := strings.ToLower(strings.TrimSpace(name))
+	if nativeDevMapTools[nameLower] || strings.Contains(nameLower, "devmap") {
+		return 1
+	}
+	if nameLower == "devcouncil_exec_command" || strings.HasSuffix(nameLower, "exec_command") {
+		var args struct {
+			Command string `json:"command"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err == nil {
+			if devmapCommandRe.MatchString(args.Command) {
+				return 1
 			}
 		}
 	}
-	return count
+	return 0
 }
 
 func fileSHA256(path string) (string, error) {

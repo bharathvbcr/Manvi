@@ -217,6 +217,44 @@ def test_compare_devmap_lift_and_noise_floor_gate():
           "control_arm_contaminated" in lift_contam["m3"]["noise_floor_gate"]["reasons"],
           lift_contam["m3"]["noise_floor_gate"])
 
+    # 4. 5-repeat 9-task run with constant pass_deltas ([0.0]*5, e.g., 9/9 pass in both arms)
+    #    and varied continuous metrics must pass the noise-floor gate while keeping
+    #    pass_rate_delta recorded as degenerate and above_noise_floor.pass_rate == False.
+    const_pass_off = []
+    const_pass_on = []
+    rep_wall_off = [100.0, 104.0, 98.0, 102.0, 99.0]
+    rep_wall_on = [74.0, 77.5, 73.2, 76.1, 74.4]
+    rep_tok_off = [10000, 10300, 9800, 10150, 9950]
+    rep_tok_on = [7550, 7820, 7460, 7710, 7560]
+    for rep in range(5):
+        for t_idx in range(9):
+            const_pass_off.append({
+                "task": f"task-{t_idx}", "rep": rep, "passed": True,
+                "wall_s": rep_wall_off[rep] / 9.0,
+                "prompt_tokens": int(rep_tok_off[rep] / 9), "output_tokens": 100,
+                "devmap_invocations": 0,
+            })
+            const_pass_on.append({
+                "task": f"task-{t_idx}", "rep": rep, "passed": True,
+                "wall_s": rep_wall_on[rep] / 9.0,
+                "prompt_tokens": int(rep_tok_on[rep] / 9), "output_tokens": 80,
+                "devmap_invocations": 2,
+            })
+    cells_const_pass = {
+        ("m4", "devmap-off"): _make_cell("m4", "devmap-off", "off", const_pass_off),
+        ("m4", "devmap-on"): _make_cell("m4", "devmap-on", "on", const_pass_on),
+    }
+    lift_const_pass = compare.evaluate_devmap_lift(cells_const_pass, n_boot=2000)
+    g4 = lift_const_pass["m4"]["noise_floor_gate"]
+    check("5-repeat 9-task constant pass_deltas passes noise-floor gate when continuous metrics vary",
+          g4["passed"] is True and "identical_repeats_zero_variance" not in g4["reasons"], g4)
+    check("constant pass_deltas stays recorded in degenerate_metrics",
+          "pass_rate_delta" in g4["degenerate_metrics"], g4)
+    check("constant pass_deltas keeps above_noise_floor.pass_rate False",
+          g4["above_noise_floor"]["pass_rate"] is False, g4)
+    check("5-repeat 9-task continuous metrics clear noise floor",
+          g4["above_noise_floor"]["wall_s"] is True and g4["above_noise_floor"]["tokens"] is True, g4)
+
 
 def test_manifest_verify_command_and_regression():
     print("mh.bench verify --manifest: verify_command + regression_commands")
