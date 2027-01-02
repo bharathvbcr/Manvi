@@ -147,6 +147,20 @@ type parkedApproval struct {
 	done  chan struct{}
 }
 
+type pendingStatusUpdate struct {
+	status     sessstore.ScheduleStatus
+	lastErr    string
+	approvalID string
+}
+
+// defaultTerminalStatusRetryDelays bounds the immediate retry backoff for
+// failed terminal schedule status updates before deferring to reconciliation.
+var defaultTerminalStatusRetryDelays = []time.Duration{
+	25 * time.Millisecond,
+	50 * time.Millisecond,
+	100 * time.Millisecond,
+}
+
 // ScheduleRunner wakes due session.Store schedules inside `manvi serve --listen`
 // even when no TUI client is connected, and parks gated tool approvals
 // fail-closed until an operator attaches and decides them.
@@ -154,18 +168,25 @@ type ScheduleRunner struct {
 	store    *sessstore.Store
 	exec     SessionTurnExecutor
 	log      io.Writer
+	logMu    sync.Mutex
 	now      func() time.Time
 	wakeCh   chan struct{}
 	stopOnce sync.Once
 	cancel   context.CancelFunc
 
-	mu        sync.Mutex
-	started   bool
-	closed    bool
-	active    map[string]*activeScheduleRun
-	approvals map[string]*parkedApproval
-	runWG     sync.WaitGroup
-	loopDone  chan struct{}
+	// Test seams (unexported; nil/zero uses production defaults).
+	updateStatusFn    func(ctx context.Context, id string, status sessstore.ScheduleStatus, lastErr, approvalID string) (sessstore.Schedule, error)
+	statusRetryDelays []time.Duration
+	reconcileInterval time.Duration
+
+	mu            sync.Mutex
+	started       bool
+	closed        bool
+	active        map[string]*activeScheduleRun
+	approvals     map[string]*parkedApproval
+	pendingStatus map[string]pendingStatusUpdate
+	runWG         sync.WaitGroup
+	loopDone      chan struct{}
 }
 
 // ScheduleRunnerConfig configures NewScheduleRunner.
@@ -188,14 +209,15 @@ func NewScheduleRunner(cfg ScheduleRunnerConfig) (*ScheduleRunner, error) {
 		cfg.Now = time.Now
 	}
 	return &ScheduleRunner{
-		store:     cfg.Store,
-		exec:      cfg.Exec,
-		log:       cfg.Log,
-		now:       cfg.Now,
-		wakeCh:    make(chan struct{}, 1),
-		active:    map[string]*activeScheduleRun{},
-		approvals: map[string]*parkedApproval{},
-		loopDone:  make(chan struct{}),
+		store:         cfg.Store,
+		exec:          cfg.Exec,
+		log:           cfg.Log,
+		now:           cfg.Now,
+		wakeCh:        make(chan struct{}, 1),
+		active:        map[string]*activeScheduleRun{},
+		approvals:     map[string]*parkedApproval{},
+		pendingStatus: map[string]pendingStatusUpdate{},
+		loopDone:      make(chan struct{}),
 	}, nil
 }
 
@@ -247,18 +269,18 @@ func (r *ScheduleRunner) Close() error {
 		r.approvals = map[string]*parkedApproval{}
 		r.mu.Unlock()
 
+		for _, run := range runs {
+			run.cancel()
+		}
+		if cancel != nil {
+			cancel()
+		}
 		for _, p := range parked {
 			select {
 			case p.reply <- ui.Decision{Allow: false, Reason: "daemon shutting down before operator approval"}:
 			default:
 			}
 			close(p.done)
-		}
-		for _, run := range runs {
-			run.cancel()
-		}
-		if cancel != nil {
-			cancel()
 		}
 		if started {
 			<-r.loopDone
@@ -278,6 +300,13 @@ func (r *ScheduleRunner) ActiveCount(ctx context.Context) int {
 	r.mu.Lock()
 	live := len(r.active) + len(r.approvals)
 	closed := r.closed
+	var reconciled map[string]struct{}
+	if len(r.pendingStatus) > 0 {
+		reconciled = make(map[string]struct{}, len(r.pendingStatus))
+		for id := range r.pendingStatus {
+			reconciled[id] = struct{}{}
+		}
+	}
 	r.mu.Unlock()
 	if closed {
 		return 0
@@ -292,8 +321,15 @@ func (r *ScheduleRunner) ActiveCount(ctx context.Context) int {
 	if err != nil {
 		return live
 	}
-	if len(pending) > live {
-		return len(pending)
+	storeActive := 0
+	for _, item := range pending {
+		if _, finished := reconciled[item.ID]; finished {
+			continue
+		}
+		storeActive++
+	}
+	if storeActive > live {
+		return storeActive
 	}
 	return live
 }
@@ -342,6 +378,9 @@ func (r *ScheduleRunner) StopAll(ctx context.Context, wait time.Duration) (stopp
 	r.approvals = map[string]*parkedApproval{}
 	r.mu.Unlock()
 
+	for _, run := range runs {
+		run.cancel()
+	}
 	for _, p := range parked {
 		select {
 		case p.reply <- ui.Decision{Allow: false, Reason: "stopped by serve.stop_all"}:
@@ -351,8 +390,9 @@ func (r *ScheduleRunner) StopAll(ctx context.Context, wait time.Duration) (stopp
 	}
 	cancelCtx := context.WithoutCancel(ctx)
 	for _, run := range runs {
-		run.cancel()
-		_, _, _ = r.store.CancelSchedule(cancelCtx, run.sched.ID)
+		if _, _, err := r.store.CancelSchedule(cancelCtx, run.sched.ID); err != nil && !errors.Is(err, sessstore.ErrScheduleNotFound) {
+			r.logf("cancel schedule %s during stop_all: %v", run.sched.ID, err)
+		}
 	}
 
 	deadline := time.NewTimer(wait)
@@ -456,6 +496,7 @@ func (r *ScheduleRunner) Cancel(ctx context.Context, id string) (SessionSchedule
 	// Cancel live run & parked approval if currently executing.
 	r.mu.Lock()
 	run := r.active[updated.ID]
+	delete(r.pendingStatus, updated.ID)
 	var toDeny []*parkedApproval
 	for aid, p := range r.approvals {
 		if p.info.ScheduleID == updated.ID {
@@ -464,15 +505,15 @@ func (r *ScheduleRunner) Cancel(ctx context.Context, id string) (SessionSchedule
 		}
 	}
 	r.mu.Unlock()
+	if run != nil {
+		run.cancel()
+	}
 	for _, p := range toDeny {
 		select {
 		case p.reply <- ui.Decision{Allow: false, Reason: "scheduled session was cancelled"}:
 		default:
 		}
 		close(p.done)
-	}
-	if run != nil {
-		run.cancel()
 	}
 	r.poke()
 	return SessionScheduleCancelResult{
@@ -559,6 +600,9 @@ func (a daemonApprover) Approve(ctx context.Context, req ui.Request) (ui.Decisio
 }
 
 func (r *ScheduleRunner) parkApproval(ctx context.Context, sched sessstore.Schedule, req ui.Request) (ui.Decision, error) {
+	if err := ctx.Err(); err != nil {
+		return ui.Decision{Allow: false, Reason: "unattended scheduled turn cancelled while awaiting operator approval"}, err
+	}
 	aid := strings.TrimSpace(req.ID)
 	if aid == "" {
 		var raw [6]byte
@@ -588,18 +632,33 @@ func (r *ScheduleRunner) parkApproval(ctx context.Context, sched sessstore.Sched
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
-		return ui.Decision{Allow: false, Reason: "daemon is shutting down; failing closed"}, nil
+		err := ctx.Err()
+		if err == nil {
+			err = context.Canceled
+		}
+		return ui.Decision{Allow: false, Reason: "daemon is shutting down; failing closed"}, err
+	}
+	if err := ctx.Err(); err != nil {
+		r.mu.Unlock()
+		return ui.Decision{Allow: false, Reason: "unattended scheduled turn cancelled while awaiting operator approval"}, err
 	}
 	r.approvals[aid] = entry
 	r.mu.Unlock()
 
 	statusCtx := context.WithoutCancel(ctx)
-	_, _ = r.store.UpdateScheduleStatus(statusCtx, sched.ID, sessstore.ScheduleApprovalWaiting, "", aid)
+	if _, err := r.updateScheduleStatus(statusCtx, sched.ID, sessstore.ScheduleApprovalWaiting, "", aid); err != nil {
+		r.logf("update schedule %s status to %s: %v", sched.ID, sessstore.ScheduleApprovalWaiting, err)
+	}
 
 	select {
 	case dec := <-entry.reply:
+		if err := ctx.Err(); err != nil {
+			return ui.Decision{Allow: false, Reason: "unattended scheduled turn cancelled while awaiting operator approval"}, err
+		}
 		// Restore status to running while the turn continues.
-		_, _ = r.store.UpdateScheduleStatus(statusCtx, sched.ID, sessstore.ScheduleRunning, "", "")
+		if _, err := r.updateScheduleStatus(statusCtx, sched.ID, sessstore.ScheduleRunning, "", ""); err != nil {
+			r.logf("update schedule %s status to %s: %v", sched.ID, sessstore.ScheduleRunning, err)
+		}
 		return dec, nil
 	case <-ctx.Done():
 		r.mu.Lock()
@@ -607,7 +666,102 @@ func (r *ScheduleRunner) parkApproval(ctx context.Context, sched sessstore.Sched
 			delete(r.approvals, aid)
 		}
 		r.mu.Unlock()
-		return ui.Decision{Allow: false, Reason: "unattended scheduled turn cancelled while awaiting operator approval"}, nil
+		return ui.Decision{Allow: false, Reason: "unattended scheduled turn cancelled while awaiting operator approval"}, ctx.Err()
+	}
+}
+
+func (r *ScheduleRunner) updateScheduleStatus(ctx context.Context, id string, status sessstore.ScheduleStatus, lastErr, approvalID string) (sessstore.Schedule, error) {
+	if r.updateStatusFn != nil {
+		return r.updateStatusFn(ctx, id, status, lastErr, approvalID)
+	}
+	return r.store.UpdateScheduleStatus(ctx, id, status, lastErr, approvalID)
+}
+
+func (r *ScheduleRunner) recordTerminalStatus(ctx context.Context, id string, status sessstore.ScheduleStatus, lastErr string) {
+	delays := r.statusRetryDelays
+	if delays == nil {
+		delays = defaultTerminalStatusRetryDelays
+	}
+	for attempt := 0; ; attempt++ {
+		_, err := r.updateScheduleStatus(ctx, id, status, lastErr, "")
+		if err == nil {
+			return
+		}
+		r.logf("update schedule %s status to %s (attempt %d/%d): %v", id, status, attempt+1, len(delays)+1, err)
+		if errors.Is(err, sessstore.ErrScheduleNotFound) {
+			return
+		}
+		if attempt >= len(delays) {
+			break
+		}
+		if delays[attempt] > 0 {
+			timer := time.NewTimer(delays[attempt])
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				r.enqueuePendingStatus(id, status, lastErr)
+				return
+			}
+		}
+	}
+	r.enqueuePendingStatus(id, status, lastErr)
+}
+
+func (r *ScheduleRunner) enqueuePendingStatus(id string, status sessstore.ScheduleStatus, lastErr string) {
+	r.mu.Lock()
+	if r.pendingStatus == nil {
+		r.pendingStatus = map[string]pendingStatusUpdate{}
+	}
+	r.pendingStatus[id] = pendingStatusUpdate{
+		status:  status,
+		lastErr: lastErr,
+	}
+	r.mu.Unlock()
+	r.poke()
+}
+
+func (r *ScheduleRunner) hasPendingStatusUpdates() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.pendingStatus) > 0
+}
+
+func (r *ScheduleRunner) reconcileDelay() time.Duration {
+	if r.reconcileInterval > 0 {
+		return r.reconcileInterval
+	}
+	return scheduleRetryDelay
+}
+
+func (r *ScheduleRunner) flushPendingStatusUpdates(ctx context.Context) {
+	r.mu.Lock()
+	if len(r.pendingStatus) == 0 {
+		r.mu.Unlock()
+		return
+	}
+	snapshot := make(map[string]pendingStatusUpdate, len(r.pendingStatus))
+	for id, upd := range r.pendingStatus {
+		snapshot[id] = upd
+	}
+	r.mu.Unlock()
+
+	for id, upd := range snapshot {
+		if ctx.Err() != nil {
+			return
+		}
+		_, err := r.updateScheduleStatus(ctx, id, upd.status, upd.lastErr, upd.approvalID)
+		if err != nil {
+			r.logf("reconcile schedule %s status to %s: %v", id, upd.status, err)
+			if !errors.Is(err, sessstore.ErrScheduleNotFound) {
+				continue
+			}
+		}
+		r.mu.Lock()
+		if cur, ok := r.pendingStatus[id]; ok && cur == upd {
+			delete(r.pendingStatus, id)
+		}
+		r.mu.Unlock()
 	}
 }
 
@@ -641,6 +795,8 @@ func (r *ScheduleRunner) dispatchLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		r.flushPendingStatusUpdates(ctx)
+
 		now := r.now().UTC()
 		claimed, err := r.store.ClaimDueSchedules(ctx, now, 4)
 		if err != nil && ctx.Err() == nil {
@@ -651,6 +807,12 @@ func (r *ScheduleRunner) dispatchLoop(ctx context.Context) {
 		}
 
 		nextWait := r.nextWakeDelay(ctx, now)
+		if r.hasPendingStatusUpdates() {
+			retryDelay := r.reconcileDelay()
+			if nextWait < 0 || nextWait > retryDelay {
+				nextWait = retryDelay
+			}
+		}
 		stopTimer()
 		var timerCh <-chan time.Time
 		if nextWait > 0 {
@@ -727,7 +889,7 @@ func (r *ScheduleRunner) launch(ctx context.Context, sched sessstore.Schedule) {
 
 		statusCtx := context.WithoutCancel(runCtx)
 		if r.exec == nil {
-			_, _ = r.store.UpdateScheduleStatus(statusCtx, sched.ID, sessstore.ScheduleFailed, "no scheduled turn executor configured", "")
+			r.recordTerminalStatus(statusCtx, sched.ID, sessstore.ScheduleFailed, "no scheduled turn executor configured")
 			return
 		}
 		err := r.exec(runCtx, sched, daemonApprover{runner: r, sched: sched})
@@ -737,14 +899,19 @@ func (r *ScheduleRunner) launch(ctx context.Context, sched sessstore.Schedule) {
 			if getErr == nil && cur.Status == sessstore.ScheduleCancelled {
 				return
 			}
-			_, _ = r.store.UpdateScheduleStatus(statusCtx, sched.ID, sessstore.ScheduleFailed, err.Error(), "")
+			r.recordTerminalStatus(statusCtx, sched.ID, sessstore.ScheduleFailed, err.Error())
 			return
 		}
-		_, _ = r.store.UpdateScheduleStatus(statusCtx, sched.ID, sessstore.ScheduleCompleted, "", "")
+		r.recordTerminalStatus(statusCtx, sched.ID, sessstore.ScheduleCompleted, "")
 	}()
 }
 
 func (r *ScheduleRunner) logf(format string, args ...any) {
+	if r == nil || r.log == nil {
+		return
+	}
+	r.logMu.Lock()
+	defer r.logMu.Unlock()
 	_, _ = fmt.Fprintf(r.log, "manvi serve: scheduler: "+format+"\n", args...)
 }
 
