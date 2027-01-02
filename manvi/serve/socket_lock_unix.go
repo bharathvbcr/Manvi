@@ -5,6 +5,7 @@ package serve
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"syscall"
 )
@@ -68,7 +69,7 @@ func acquireSocketLock(socketPath string, uid uint32) (*socketLock, error) {
 	}
 	if err != nil {
 		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-			return nil, fmt.Errorf("%s is already being served (lock %s is held)", socketPath, lockPath)
+			return nil, &socketLockHeldError{socketPath: socketPath, lockPath: lockPath}
 		}
 		return nil, fmt.Errorf("lock %s: %w", lockPath, err)
 	}
@@ -87,4 +88,25 @@ func (l *socketLock) Release() error {
 	unlockErr := syscall.Flock(fd, syscall.LOCK_UN)
 	closeErr := f.Close()
 	return errors.Join(unlockErr, closeErr)
+}
+
+// isPeerAlreadyClosed reports whether the peer of a freshly accepted Unix
+// stream connection has already closed without sending any bytes (such as a
+// liveness probe from a concurrent ListenSocket caller).
+func isPeerAlreadyClosed(conn *net.UnixConn) bool {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return false
+	}
+	var closed bool
+	if ctrlErr := raw.Control(func(fd uintptr) {
+		var b [1]byte
+		n, _, recvErr := syscall.Recvfrom(int(fd), b[:], syscall.MSG_PEEK|syscall.MSG_DONTWAIT) // #nosec G115 -- unix file descriptors are non-negative ints
+		if (recvErr == nil && n == 0) || errors.Is(recvErr, syscall.ECONNRESET) {
+			closed = true
+		}
+	}); ctrlErr != nil {
+		return false
+	}
+	return closed
 }

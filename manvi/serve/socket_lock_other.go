@@ -2,7 +2,10 @@
 
 package serve
 
-import "errors"
+import (
+	"errors"
+	"net"
+)
 
 type socketLock struct{}
 
@@ -11,3 +14,5 @@ func acquireSocketLock(string, uint32) (*socketLock, error) {
 }
 
 func (*socketLock) Release() error { return nil }
+
+func isPeerAlreadyClosed(*net.UnixConn) bool { return false }

@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "serve",
+    "waylode"
+  ],
+  "summary": "manvi serve --listen now waits briefly for an exiting daemon whose listener is already closed to finish shutdown and release serve.sock.lock before binding, while still failing fast when an active daemon is listening on the socket."
+}
