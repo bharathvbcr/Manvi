@@ -99,8 +99,18 @@ type PRReviewAttestation struct {
 	PriorRecordSignature string `json:"prior_record_signature,omitempty"`
 	ChainDepth           int    `json:"chain_depth,omitempty"`
 	CarriedFindings      int    `json:"carried_findings,omitempty"`
-	KeyID                string `json:"key_id"`
-	Signature            string `json:"signature"`
+	// ManviVersion, ManviCommit, ProviderName, EndpointClass, ResolvedEndpoint,
+	// and ModelsUsed bind binary and model/endpoint provenance into the signed
+	// attestation so benchmark comparators and auditors can verify which exact
+	// Manvi build, endpoint, and model identifiers produced the review.
+	ManviVersion     string   `json:"manvi_version,omitempty"`
+	ManviCommit      string   `json:"manvi_commit,omitempty"`
+	ProviderName     string   `json:"provider_name,omitempty"`
+	EndpointClass    string   `json:"endpoint_class,omitempty" contract:"enum=aws_bedrock|anthropic_api|loopback"`
+	ResolvedEndpoint string   `json:"resolved_endpoint,omitempty"`
+	ModelsUsed       []string `json:"models_used,omitempty"`
+	KeyID            string   `json:"key_id"`
+	Signature        string   `json:"signature"`
 }
 
 // prAttestationScrubOptions keeps the scrubber off the attestation's own
@@ -109,7 +119,7 @@ type PRReviewAttestation struct {
 // and then match nothing.
 func prAttestationScrubOptions() dcredact.StructuredOptions {
 	return dcredact.StructuredOptions{
-		ExtraAllowFields: []string{"lappi_first_pass_sha256", "prior_record_signature", "prior_head_sha"},
+		ExtraAllowFields: []string{"lappi_first_pass_sha256", "prior_record_signature", "prior_head_sha", "manvi_commit"},
 	}
 }
 

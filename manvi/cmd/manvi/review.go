@@ -551,6 +551,7 @@ func buildCLIReviewModule(ctx context.Context, reg *flags.Registry, storeDB stri
 		reviewStore = sc
 	}
 
+	build := currentBuild()
 	mapProgram := component("MANVI_MAP_BINARY", "devmap")
 	verifierProgram := component("MANVI_VERIFY_BINARY", "dcverify")
 	grepProgram := component("MANVI_GREP_BINARY", "dcgrep")
@@ -577,6 +578,8 @@ func buildCLIReviewModule(ctx context.Context, reg *flags.Registry, storeDB stri
 		AllowVerificationExec: allowVerificationExec,
 		SigningKeyID:          keyID,
 		SigningKey:            privKey,
+		BuildVersion:          build.Version,
+		BuildCommit:           build.Revision,
 		ExtraCleanups:         extraCleanups,
 	})
 }
