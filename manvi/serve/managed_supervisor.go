@@ -93,6 +93,8 @@ type supervisedSession struct {
 	pendingEvent          *codingagent.Event
 }
 
+func (s *supervisedSession) Unwrap() ManagedSession { return s.inner }
+
 func newSupervisedSession(inner ManagedSession, cfg SupervisorConfig) *supervisedSession {
 	if cfg.StallLimit <= 0 {
 		cfg.StallLimit = agent.NoProgressLimit

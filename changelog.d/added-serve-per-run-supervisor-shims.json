@@ -1,0 +1,5 @@
+{
+  "kind": "added",
+  "consumers": ["serve", "cli"],
+  "summary": "Added per-run supervisor shims (manvi _run-shim), persisted run manifests, and disk-persisted checkout holds for socket-mode manvi serve so active managed coding runs survive daemon SIGKILL crashes and planned SIGTERM/SIGINT upgrades without losing buffered output, orphaning provider process groups, or corrupting checkout instruction files during harness recovery."
+}

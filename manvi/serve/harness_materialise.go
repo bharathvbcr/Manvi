@@ -716,6 +716,9 @@ func harnessRecordPending(root string) bool {
 func recoverPendingHarness(root string) (string, error) {
 	recordMu.Lock()
 	defer recordMu.Unlock()
+	if err := checkPersistedCheckoutHold(root); err != nil {
+		return "", err
+	}
 	w := harnessWriter{root: root}
 	raw, err := devcouncil.ReadPinned(root, harnessPendingFile, maxPendingBytes)
 	switch {

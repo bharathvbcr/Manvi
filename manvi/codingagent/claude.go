@@ -309,7 +309,7 @@ func startClaude(ctx context.Context, options Options, argv func(mode, session s
 		}
 	}
 	extraEnv, seatOverrides := claudeLaunchEnv(options, seatOverrides)
-	wire, err := startConnectionOverridesWithHooks(ctx, program, args, cwd, mergeExtraEnv(childenv.Inherit(), extraEnv), seatOverrides, options.GitHooksPath, validateClaudeFrame)
+	wire, err := startConnectionEnvWithContainment(ctx, program, args, cwd, applyEnvOverrides(mergeExtraEnv(childenv.Inherit(), extraEnv), seatOverrides), options.GitHooksPath, options.BindParentDeath, validateClaudeFrame)
 	if err != nil {
 		return nil, err
 	}
