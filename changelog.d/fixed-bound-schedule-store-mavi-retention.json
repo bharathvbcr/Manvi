@@ -1,0 +1,5 @@
+{
+  "kind": "fixed",
+  "consumers": ["serve", "cli"],
+  "summary": "Long-running daemons now prune excess terminal schedule rows, evict pruned session IDs from in-memory store tracking maps, and proactively expire finished Mavi session buffers on a coalesced TTL timer instead of waiting for the next `work.mavi.start`."
+}

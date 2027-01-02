@@ -24,6 +24,11 @@ const (
 	ScheduleCancelled       ScheduleStatus = "cancelled"
 )
 
+// DefaultMaxTerminalSchedules bounds how many terminal (completed, failed,
+// cancelled) schedule rows are retained in sessions.sqlite. Active rows
+// (pending, running, approval_waiting) are never pruned.
+const DefaultMaxTerminalSchedules = 200
+
 // ErrScheduleNotFound is returned when a schedule id does not exist in the store.
 var ErrScheduleNotFound = errors.New("session: schedule not found")
 
@@ -316,6 +321,10 @@ func (s *Store) CancelSchedule(ctx context.Context, idOrPrefix string) (Schedule
 		rollback(ctx, conn)
 		return Schedule{}, false, fmt.Errorf("session: cancel schedule %s: %w", cur.ID, err)
 	}
+	if err := pruneTerminalSchedulesTx(ctx, conn, s.maxTerminalSchedulesLimit()); err != nil {
+		rollback(ctx, conn)
+		return Schedule{}, false, err
+	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		rollback(ctx, conn)
 		return Schedule{}, false, fmt.Errorf("session: commit cancel schedule %s: %w", cur.ID, err)
@@ -457,6 +466,12 @@ func (s *Store) UpdateScheduleStatus(ctx context.Context, id string, status Sche
 		}
 		return Schedule{}, err
 	}
+	if isTerminalScheduleStatus(status) {
+		if err := pruneTerminalSchedulesTx(ctx, conn, s.maxTerminalSchedulesLimit()); err != nil {
+			rollback(ctx, conn)
+			return Schedule{}, err
+		}
+	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		rollback(ctx, conn)
 		return Schedule{}, fmt.Errorf("session: commit schedule %s: %w", id, err)
@@ -499,11 +514,51 @@ func (s *Store) RecoverInterruptedSchedules(ctx context.Context) (int, error) {
 		return 0, fmt.Errorf("session: recover interrupted schedules: %w", err)
 	}
 	n, _ := res.RowsAffected()
+	if err := pruneTerminalSchedulesTx(ctx, conn, s.maxTerminalSchedulesLimit()); err != nil {
+		rollback(ctx, conn)
+		return 0, err
+	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		rollback(ctx, conn)
 		return 0, fmt.Errorf("session: commit recover schedules: %w", err)
 	}
 	return int(n), nil
+}
+
+func isTerminalScheduleStatus(status ScheduleStatus) bool {
+	return status == ScheduleCompleted || status == ScheduleFailed || status == ScheduleCancelled
+}
+
+func (s *Store) maxTerminalSchedulesLimit() int {
+	s.mu.Lock()
+	limit := s.maxTerminalSchedules
+	s.mu.Unlock()
+	if limit <= 0 {
+		return DefaultMaxTerminalSchedules
+	}
+	return limit
+}
+
+func pruneTerminalSchedulesTx(ctx context.Context, conn *sql.Conn, maxTerminal int) error {
+	if maxTerminal <= 0 {
+		return nil
+	}
+	_, err := conn.ExecContext(ctx, `
+		DELETE FROM schedules
+		WHERE status IN (?, ?, ?) AND id IN (
+			SELECT id FROM schedules
+			WHERE status IN (?, ?, ?)
+			ORDER BY finished_at DESC, updated_at DESC, id DESC
+			LIMIT -1 OFFSET ?
+		)`,
+		string(ScheduleCompleted), string(ScheduleFailed), string(ScheduleCancelled),
+		string(ScheduleCompleted), string(ScheduleFailed), string(ScheduleCancelled),
+		maxTerminal,
+	)
+	if err != nil {
+		return fmt.Errorf("session: pruning terminal schedules: %w", err)
+	}
+	return nil
 }
 
 func schedulesTableExists(ctx context.Context, db *sql.DB) (bool, error) {

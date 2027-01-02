@@ -142,3 +142,116 @@ func TestScheduleCancelledMidTransactionRollsBack(t *testing.T) {
 		t.Fatalf("status = %s, want %s", got.Status, ScheduleRunning)
 	}
 }
+
+func TestSchedulePrunesTerminalRowsAndKeepsActive(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	st := NewStore(t.TempDir())
+	st.maxTerminalSchedules = 3
+	st.Now = func() time.Time { return now }
+	defer func() { _ = st.Close() }()
+
+	ctx := context.Background()
+	mustCreate := func(id string) Schedule {
+		t.Helper()
+		sched, err := st.CreateSchedule(ctx, Schedule{
+			ID:        id,
+			SessionID: "sess-1",
+			Prompt:    "p " + id,
+			RunAt:     now.Add(time.Hour),
+			WorkDir:   "/repo",
+		})
+		if err != nil {
+			t.Fatalf("CreateSchedule(%s): %v", id, err)
+		}
+		return sched
+	}
+
+	// Create three active schedules in each non-terminal state.
+	activePending := mustCreate("sched-active-pending")
+	activeRunning := mustCreate("sched-active-running")
+	activeApproval := mustCreate("sched-active-approval")
+	if _, err := st.UpdateScheduleStatus(ctx, activeRunning.ID, ScheduleRunning, "", ""); err != nil {
+		t.Fatalf("set running: %v", err)
+	}
+	if _, err := st.UpdateScheduleStatus(ctx, activeApproval.ID, ScheduleApprovalWaiting, "", "appr-1"); err != nil {
+		t.Fatalf("set approval_waiting: %v", err)
+	}
+
+	// Create 4 schedules and finish them via UpdateScheduleStatus; cap is 3.
+	termIDs := []string{"sched-term-1", "sched-term-2", "sched-term-3", "sched-term-4"}
+	statuses := []ScheduleStatus{ScheduleCompleted, ScheduleFailed, ScheduleCompleted, ScheduleFailed}
+	for i, id := range termIDs {
+		mustCreate(id)
+		now = now.Add(time.Minute)
+		if _, err := st.UpdateScheduleStatus(ctx, id, statuses[i], "", ""); err != nil {
+			t.Fatalf("UpdateScheduleStatus(%s): %v", id, err)
+		}
+	}
+
+	idsInStore := func() map[string]ScheduleStatus {
+		t.Helper()
+		list, err := st.ListSchedules(ctx, ScheduleFilter{})
+		if err != nil {
+			t.Fatalf("ListSchedules: %v", err)
+		}
+		out := make(map[string]ScheduleStatus, len(list))
+		for _, item := range list {
+			out[item.ID] = item.Status
+		}
+		return out
+	}
+
+	got := idsInStore()
+	if len(got) != 6 {
+		t.Fatalf("after UpdateScheduleStatus: got %d rows (%v), want 6 (3 active + 3 terminal)", len(got), got)
+	}
+	for _, id := range []string{activePending.ID, activeRunning.ID, activeApproval.ID, "sched-term-2", "sched-term-3", "sched-term-4"} {
+		if _, ok := got[id]; !ok {
+			t.Fatalf("expected %s to remain, got %v", id, got)
+		}
+	}
+	if _, ok := got["sched-term-1"]; ok {
+		t.Fatalf("expected oldest terminal sched-term-1 to be pruned, got %v", got)
+	}
+
+	// Cancel a new schedule; CancelSchedule must also prune excess terminal rows.
+	cancelSched := mustCreate("sched-term-5")
+	now = now.Add(time.Minute)
+	if _, didCancel, err := st.CancelSchedule(ctx, cancelSched.ID); err != nil || !didCancel {
+		t.Fatalf("CancelSchedule: didCancel=%v err=%v", didCancel, err)
+	}
+	got = idsInStore()
+	if len(got) != 6 {
+		t.Fatalf("after CancelSchedule: got %d rows (%v), want 6", len(got), got)
+	}
+	if _, ok := got["sched-term-2"]; ok {
+		t.Fatalf("expected sched-term-2 to be pruned after cancel, got %v", got)
+	}
+	if got[cancelSched.ID] != ScheduleCancelled {
+		t.Fatalf("expected %s cancelled, got %v", cancelSched.ID, got)
+	}
+
+	// RecoverInterruptedSchedules turns running + approval_waiting into failed
+	// and must prune older terminal rows while keeping pending untouched.
+	now = now.Add(time.Minute)
+	recovered, err := st.RecoverInterruptedSchedules(ctx)
+	if err != nil {
+		t.Fatalf("RecoverInterruptedSchedules: %v", err)
+	}
+	if recovered != 2 {
+		t.Fatalf("recovered = %d, want 2", recovered)
+	}
+	got = idsInStore()
+	if len(got) != 4 {
+		t.Fatalf("after RecoverInterruptedSchedules: got %d rows (%v), want 4 (1 pending + 3 terminal)", len(got), got)
+	}
+	if got[activePending.ID] != SchedulePending {
+		t.Fatalf("pending schedule was modified or pruned: %v", got)
+	}
+	for _, id := range []string{activeRunning.ID, activeApproval.ID, cancelSched.ID} {
+		if _, ok := got[id]; !ok {
+			t.Fatalf("expected newest terminal %s to remain after recovery, got %v", id, got)
+		}
+	}
+}
