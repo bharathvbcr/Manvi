@@ -2238,7 +2238,7 @@ func (r *ManagedRunner) drive(job *managedJob, brief string) {
 				if err = r.decisions(ctx, job); err != nil {
 					break
 				}
-				if err = callbackExpiry(job); err != nil {
+				if err = r.callbackExpiry(job); err != nil {
 					break
 				}
 				continue
@@ -2489,9 +2489,19 @@ const (
 	toolsMarker      = "\n[tools]\n"
 )
 
+// callbackWaitSlice caps how long await blocks on a single monotonic timer
+// while an unanswered callback is open, so a host waking from OS sleep
+// re-evaluates wall-clock expiry within one slice. Tests shorten it.
+var callbackWaitSlice = time.Second
+
+func (r *ManagedRunner) wallNow() time.Time {
+	return r.nowTime().Round(0)
+}
+
 // await blocks on the provider until the next frame, a decision wake, or the
-// earliest unanswered callback's own deadline. With no callback open there is
-// no timer: the read waits on the provider. A nil wake channel never fires.
+// earliest unanswered callback's own wall-clock deadline. With no callback
+// open there is no timer: the read waits on the provider. A nil wake channel
+// never fires.
 func (r *ManagedRunner) await(ctx context.Context, job *managedJob) (codingagent.Event, error) {
 	deadline := time.Time{}
 	for _, callback := range job.callbacks {
@@ -2502,32 +2512,52 @@ func (r *ManagedRunner) await(ctx context.Context, job *managedJob) (codingagent
 			deadline = until
 		}
 	}
-	if !deadline.IsZero() && !time.Now().Before(deadline) {
+	if !deadline.IsZero() && !r.wallNow().Before(deadline) {
 		return codingagent.Event{}, context.DeadlineExceeded
 	}
-	observe, stop := context.WithCancel(ctx)
-	defer stop()
-	if !deadline.IsZero() {
-		var cancel context.CancelFunc
-		observe, cancel = context.WithDeadline(observe, deadline)
-		defer cancel()
-	}
+	wakeCtx, stopWake := context.WithCancel(ctx)
+	defer stopWake()
 	if job.wake != nil {
 		go func() {
 			select {
 			case <-job.wake:
-				stop()
-			case <-observe.Done():
+				stopWake()
+			case <-wakeCtx.Done():
 			}
 		}()
 	}
-	return job.provider.Next(observe)
+	if deadline.IsZero() {
+		return job.provider.Next(wakeCtx)
+	}
+	for {
+		now := r.wallNow()
+		if !now.Before(deadline) {
+			return codingagent.Event{}, context.DeadlineExceeded
+		}
+		wait := deadline.Sub(now)
+		if callbackWaitSlice > 0 && wait > callbackWaitSlice {
+			wait = callbackWaitSlice
+		}
+		observe, cancel := context.WithTimeout(wakeCtx, wait)
+		e, err := job.provider.Next(observe)
+		cancel()
+		if err == nil {
+			return e, nil
+		}
+		if wakeCtx.Err() != nil {
+			return codingagent.Event{}, wakeCtx.Err()
+		}
+		if errors.Is(err, context.DeadlineExceeded) && r.wallNow().Before(deadline) {
+			continue
+		}
+		return codingagent.Event{}, err
+	}
 }
 
-func callbackExpiry(job *managedJob) error {
-	now := time.Now()
+func (r *ManagedRunner) callbackExpiry(job *managedJob) error {
+	now := r.wallNow()
 	for _, callback := range job.callbacks {
-		if !callback.delivered && !now.Before(callback.request.ExpiresAt) {
+		if !callback.delivered && !now.Before(storeExpiry(callback)) {
 			return errors.New("the managed provider request expired without confirmation")
 		}
 	}
@@ -3033,15 +3063,22 @@ var beforeRefusalWrite = func() {}
 // storeExpiry is when the store stops taking a decision or a claim on the
 // callback: its deadline is in whole seconds.
 func storeExpiry(callback *managedCallback) time.Time {
+	if callback.request.ExpiresAt.IsZero() {
+		return time.Time{}
+	}
 	return time.Unix(callback.request.ExpiresAt.Unix(), 0)
 }
 
 // waitsUntil is when a callback stops being waited for.
 func waitsUntil(job *managedJob, callback *managedCallback) time.Time {
-	if _, ok := refuserFor(job); ok {
-		return callback.request.ExpiresAt.Add(-refusalLead)
+	expiry := storeExpiry(callback)
+	if expiry.IsZero() {
+		return time.Time{}
 	}
-	return callback.request.ExpiresAt
+	if _, ok := refuserFor(job); ok {
+		return expiry.Add(-refusalLead)
+	}
+	return expiry
 }
 
 // refuse denies one callback nobody decided. The row is cancelled first: the
@@ -3052,7 +3089,7 @@ func (r *ManagedRunner) refuse(ctx context.Context, job *managedJob, session ses
 	for attempt := 0; ; attempt++ {
 		// Past its expiry a saved decision cannot be delivered, so it is
 		// cancelled with the rest.
-		pendingOnly := time.Now().Before(storeExpiry(callback))
+		pendingOnly := r.wallNow().Before(storeExpiry(callback))
 		closed, err := r.settle(ctx, job, callback, pendingOnly, "cancelled", refusedReason)
 		if closed {
 			break
@@ -3084,7 +3121,7 @@ func (r *ManagedRunner) refuseExpired(ctx context.Context, job *managedJob) erro
 	if !ok {
 		return nil
 	}
-	now := time.Now()
+	now := r.wallNow()
 	for _, callback := range job.callbacks {
 		if !callback.delivered && !now.Before(waitsUntil(job, callback)) {
 			if err := r.refuse(ctx, job, session, callback); err != nil {
@@ -3142,7 +3179,7 @@ func (r *ManagedRunner) deliverDecided(ctx context.Context, job *managedJob) err
 			return errors.New("saved decision belongs to another live callback")
 		}
 		// An inspect run denies this one below: it can no longer be delivered.
-		if _, ok := refuserFor(job); ok && !time.Now().Before(storeExpiry(callback)) {
+		if _, ok := refuserFor(job); ok && !r.wallNow().Before(storeExpiry(callback)) {
 			continue
 		}
 		response := codingagent.Response{Decision: item.Decision}

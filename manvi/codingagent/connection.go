@@ -946,13 +946,34 @@ func withdrawAtEnd(ctx context.Context, deferred *[]Event, withdraw func() []Eve
 	return leadWith(deferred, events), true, nil
 }
 
+// callbackNow returns the current wall-clock time used for callback deadlines
+// and staleness checks. Tests override it to simulate wall-clock advances
+// across host sleep without real sleeps.
+var callbackNow = func() time.Time { return time.Now().Round(0) }
+
+// wallClockExpiry normalizes a callback deadline to the whole-second wall-clock
+// timestamp (stripped of any monotonic reading) persisted in dcstore.
+func wallClockExpiry(t time.Time) time.Time {
+	if t.IsZero() {
+		return time.Time{}
+	}
+	return time.Unix(t.Unix(), 0)
+}
+
+// callbackDeadline returns a pure wall-clock deadline d from callbackNow,
+// truncated to whole seconds to match the Unix-second deadline persisted by
+// dcstore.
+func callbackDeadline(d time.Duration) time.Time {
+	return wallClockExpiry(callbackNow().Add(d))
+}
+
 // callbackStale reports whether a host's copy of a callback no longer matches
 // the one the adapter retained when the provider asked: already sent, run
 // finished, expired, or any of payload, digest (stored and recomputed),
 // thread, turn or kind changed. It is the single predicate that gates approval
 // delivery, so a field added here protects every adapter at once.
 func callbackStale(request, source Request, sent, finished bool) bool {
-	return sent || finished || !time.Now().Before(source.ExpiresAt) ||
+	return sent || finished || !callbackNow().Round(0).Before(wallClockExpiry(source.ExpiresAt)) ||
 		request.ID != source.ID ||
 		request.Payload != source.Payload || request.Digest != source.Digest ||
 		payloadDigest(request.Payload) != source.Digest ||
