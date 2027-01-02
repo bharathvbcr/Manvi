@@ -55,6 +55,13 @@ func TestAffectedTestsThatRanNothingAreNotRun(t *testing.T) {
 		}
 		run(t)
 	})
+	t.Run("private copy with gate", func(t *testing.T) {
+		if sandbox.ProbeHostContainment(t.Context()).Backend != sandbox.ContainmentBackendBwrap {
+			t.Skip("needs bubblewrap")
+		}
+		t.Setenv(affectedTestsGateEnv, "1")
+		run(t)
+	})
 	t.Run("in place", func(t *testing.T) {
 		passThroughContainment(t)
 		run(t)
