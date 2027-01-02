@@ -124,9 +124,9 @@ func (a *App) chromeStateFor(target *AgentView) ChromeState {
 		area = area.Pad(0, m, 0, m)
 	}
 
-	strict, _ := target.Status.StrictSummary()
+	hasAlerts := len(CollectSafetyAlerts(target.Status, target.err)) > 0
 	room := area.H
-	if !strict {
+	if hasAlerts {
 		room--
 	}
 
@@ -151,8 +151,8 @@ func (a *App) chromeStateFor(target *AgentView) ChromeState {
 				fallbackInFooter = true
 			}
 		case area.H <= 6:
-			if !strict && area.H >= 5 {
-				area, _ = area.SplitBottom(1)
+			if hasAlerts {
+				_, area = area.SplitTop(1)
 			}
 			ch := card.Height(a.Theme, area.W)
 			if ch > area.H {
@@ -165,7 +165,7 @@ func (a *App) chromeStateFor(target *AgentView) ChromeState {
 				area, pr = area.SplitBottom(promptH)
 				st.PromptVisible = !pr.Empty()
 			}
-			if !strict && area.H > 3 {
+			if hasAlerts && area.H > 3 {
 				area, _ = area.SplitBottom(1)
 			}
 			if len(target.queued) > 0 {
@@ -204,7 +204,7 @@ func (a *App) chromeStateFor(target *AgentView) ChromeState {
 		area, pr = area.SplitBottom(promptH)
 		st.PromptVisible = !pr.Empty()
 
-		if !strict {
+		if hasAlerts && area.H >= 1 {
 			area, _ = area.SplitBottom(1)
 		}
 

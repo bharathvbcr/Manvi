@@ -185,6 +185,13 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 
 	area, hints := area.SplitBottom(1)
 
+	dashAlerts := CollectDashboardSafetyAlerts(views)
+	if len(dashAlerts) > 0 && area.H >= 2 {
+		var rail render.Rect
+		rail, area = area.SplitTop(1)
+		drawAlertRail(b, rail, th, dashAlerts)
+	}
+
 	if len(views) == 0 {
 		body := area.Pad(1, 2, 1, 2)
 		render.Styled("no sessions "+g.Dash+" ctrl+n to start one", th.Subtle()).
@@ -257,6 +264,9 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 		case v.Approval() != nil:
 			chip = "blocked"
 			chipStyle = rowStyle(th.Status(StatusWarn))
+		case v.Status.ScheduledState == "approval_waiting" || v.Status.DaemonParkedApprovals > 0:
+			chip = "approval_waiting"
+			chipStyle = rowStyle(th.Status(StatusWarn))
 		case v.Error() != "":
 			chip = "error"
 			chipStyle = rowStyle(th.Status(StatusBlock))
@@ -279,8 +289,10 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 		case v.ID == active:
 			marker = g.Caret + " "
 		}
+		chipText := " " + chip + " "
+		chipW := max(9, render.StringWidth(chipText))
 		line := render.Styled(marker, rowStyle(render.Style{Fg: th.Accent, Bg: th.Bg})).
-			Append(render.PadWidth(" "+chip+" ", 9), chipStyle).
+			Append(render.PadWidth(chipText, chipW), chipStyle).
 			Append(" ", metaStyle).
 			Append(render.TruncateWidth(v.Title, 32, g.Ellipsis), nameStyle)
 		if v.Status.TaskID != "" {
@@ -288,8 +300,22 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 		}
 		th.TruncateLine(line, body.W).Draw(b, body.X, y)
 
-		// Second row: the numbers that decide where attention goes.
+		// Second row: safety signals lead so narrow 60-col rows never clip
+		// degraded checks or errors behind model/token telemetry.
 		meta := render.Styled("     ", metaStyle)
+		unrun, outcomes := ui.SplitDegraded(beyondPostureDegraded(v.Status.Posture, v.Status.Degraded))
+		if len(unrun) > 0 {
+			meta = meta.Append(g.Degraded+" "+itoa(len(unrun))+" unrun  ",
+				rowStyle(th.Status(StatusDegraded)))
+		}
+		if len(outcomes) > 0 {
+			meta = meta.Append(g.Degraded+" "+itoa(len(outcomes))+" not clean  ",
+				rowStyle(th.Status(StatusDegraded)))
+		}
+		if v.Error() != "" {
+			meta = meta.Append(render.TruncateWidth(oneLineAlert(v.Error()), 40, g.Ellipsis)+"  ",
+				rowStyle(render.Style{Fg: th.Danger, Bg: th.Bg}))
+		}
 		if v.Status.Model != "" {
 			meta = meta.Append(v.Status.Model+"  ", metaStyle)
 		}
@@ -301,15 +327,6 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 			meta = meta.Append(g.Granted+" "+itoa(v.Status.Grants)+" granted  ",
 				rowStyle(render.Style{Fg: th.Fg, Bg: th.Bg, Attrs: render.Bold}))
 		}
-		unrun, outcomes := ui.SplitDegraded(beyondPostureDegraded(v.Status.Posture, v.Status.Degraded))
-		if len(unrun) > 0 {
-			meta = meta.Append(g.Degraded+" "+itoa(len(unrun))+" unrun  ",
-				rowStyle(th.Status(StatusDegraded)))
-		}
-		if len(outcomes) > 0 {
-			meta = meta.Append(g.Degraded+" "+itoa(len(outcomes))+" not clean  ",
-				rowStyle(th.Status(StatusDegraded)))
-		}
 		if !v.Activity().IsZero() {
 			// shortDuration answers "just now" under a second, which is already
 			// a whole phrase: with the suffix it read "just now ago".
@@ -318,10 +335,6 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 				age += " ago"
 			}
 			meta = meta.Append(age, rowStyle(render.Style{Fg: th.FgSubtle, Bg: th.Bg}))
-		}
-		if v.Error() != "" {
-			meta = meta.Append("  "+render.TruncateWidth(v.Error(), 40, g.Ellipsis),
-				rowStyle(render.Style{Fg: th.Danger, Bg: th.Bg}))
 		}
 		th.TruncateLine(meta, body.W).Draw(b, body.X, y+1)
 	}

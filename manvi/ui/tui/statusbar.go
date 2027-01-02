@@ -402,10 +402,12 @@ func DrawStatusBar(b *render.Buffer, r render.Rect, th Theme, st Status, tick in
 	}
 	if label := formatScheduleStatus(st); label != "" {
 		style := render.Style{Fg: th.Info, Bg: bg}
-		if st.DaemonParkedApprovals > 0 || st.ScheduledState == "approval_waiting" || st.DaemonDown {
+		rank := 4
+		if isCriticalDaemonAlert(st) {
 			style = strong
+			rank = 1
 		}
-		put(4, false, render.Styled(label, style))
+		put(rank, false, render.Styled(label, style))
 	}
 
 	// Right-hand cluster: what the session has spent and leaned on.
@@ -662,6 +664,11 @@ func DrawFooter(b *render.Buffer, r render.Rect, th Theme, st Status, ctx Contex
 	// What does not fit is behind F1, as it always was. A notice outranks the
 	// model: it says what just changed, and the model has not.
 	keep := posture
+	if isCriticalDaemonAlert(st) {
+		if label := formatScheduleStatus(st); label != "" {
+			keep += render.StringWidth(label) + 4
+		}
+	}
 	if st.Model != "" {
 		keep += render.StringWidth(st.Model) + 2
 	}
