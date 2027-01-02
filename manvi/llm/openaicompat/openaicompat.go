@@ -832,29 +832,34 @@ func (a *Adapter) buildRequestWithMode(req llm.Request, mode ToolMode) (*wireReq
 
 // hasLoweredToolHistory reports whether messages already contain Stage 2
 // lowered tool history (<tool_call>...</tool_call> in an assistant text block
-// or <tool_response>...</tool_response> in a user text block).
+// or <tool_response>...</tool_response> in a user text block) without any
+// remaining structured tool blocks. Stage 2 lowering (llm.LowerMessageToolBlocks)
+// rewrites every llm.ToolCallBlock and llm.ToolResultBlock into text, so any
+// remaining structured tool block proves the history is not pre-lowered.
 func hasLoweredToolHistory(messages []llm.Message) bool {
+	foundLoweredTag := false
 	for _, msg := range messages {
-		switch msg.Role {
-		case llm.RoleAssistant:
-			for _, block := range msg.Content {
-				if tb, ok := block.(llm.TextBlock); ok &&
-					strings.Contains(tb.Text, "<tool_call>") &&
-					strings.Contains(tb.Text, "</tool_call>") {
-					return true
-				}
-			}
-		case llm.RoleUser:
-			for _, block := range msg.Content {
-				if tb, ok := block.(llm.TextBlock); ok &&
-					strings.Contains(tb.Text, "<tool_response>") &&
-					strings.Contains(tb.Text, "</tool_response>") {
-					return true
+		for _, block := range msg.Content {
+			switch b := block.(type) {
+			case llm.ToolCallBlock, llm.ToolResultBlock:
+				return false
+			case llm.TextBlock:
+				switch msg.Role {
+				case llm.RoleAssistant:
+					if strings.Contains(b.Text, "<tool_call>") &&
+						strings.Contains(b.Text, "</tool_call>") {
+						foundLoweredTag = true
+					}
+				case llm.RoleUser:
+					if strings.Contains(b.Text, "<tool_response>") &&
+						strings.Contains(b.Text, "</tool_response>") {
+						foundLoweredTag = true
+					}
 				}
 			}
 		}
 	}
-	return false
+	return foundLoweredTag
 }
 
 // formatFallbackToolsPrompt renders compact, deterministic tool-calling

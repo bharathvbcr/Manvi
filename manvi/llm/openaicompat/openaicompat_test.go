@@ -1545,6 +1545,368 @@ func TestOpenAICompatGrammarRejectionRetryPreservesStructuredToolHistory(t *test
 	}
 }
 
+func TestHasLoweredToolHistory(t *testing.T) {
+	toolCallBlock := llm.ToolCallBlock{ID: "call_1", Name: "read_file", Arguments: json.RawMessage(`{"path":"a.go"}`)}
+	toolResultBlock := llm.ToolResultBlock{ToolCallID: "call_1", Content: []llm.ContentBlock{llm.TextBlock{Text: "package main"}}}
+	quotedCallText := llm.TextBlock{Text: "Example syntax: <tool_call>{\"name\":\"read_file\",\"arguments\":{}}</tool_call>"}
+	quotedRespText := llm.TextBlock{Text: "I saw <tool_response>{\"ok\":true}</tool_response> in the logs."}
+
+	tests := []struct {
+		name     string
+		messages []llm.Message
+		want     bool
+	}{
+		{
+			name:     "empty history",
+			messages: nil,
+			want:     false,
+		},
+		{
+			name: "plain text without tags",
+			messages: []llm.Message{
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hello"}}},
+				{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}},
+			},
+			want: false,
+		},
+		{
+			name: "pre-lowered assistant tool_call without structured blocks",
+			messages: []llm.Message{
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "read a.go"}}},
+				{Role: llm.RoleAssistant, Content: []llm.ContentBlock{quotedCallText}},
+			},
+			want: true,
+		},
+		{
+			name: "pre-lowered user tool_response without structured blocks",
+			messages: []llm.Message{
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{quotedRespText}},
+			},
+			want: true,
+		},
+		{
+			name: "pre-lowered multi-turn history without structured blocks",
+			messages: []llm.Message{
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "read a.go"}}},
+				{Role: llm.RoleAssistant, Content: []llm.ContentBlock{quotedCallText}},
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{quotedRespText}},
+			},
+			want: true,
+		},
+		{
+			name: "user quoted tool_response before structured tool blocks",
+			messages: []llm.Message{
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{quotedRespText}},
+				{Role: llm.RoleAssistant, Content: []llm.ContentBlock{toolCallBlock}},
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{toolResultBlock}},
+			},
+			want: false,
+		},
+		{
+			name: "assistant quoted tool_call before structured tool blocks",
+			messages: []llm.Message{
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "explain format"}}},
+				{Role: llm.RoleAssistant, Content: []llm.ContentBlock{quotedCallText}},
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "now read a.go"}}},
+				{Role: llm.RoleAssistant, Content: []llm.ContentBlock{toolCallBlock}},
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{toolResultBlock}},
+			},
+			want: false,
+		},
+		{
+			name: "assistant quoted tool_call after structured tool blocks",
+			messages: []llm.Message{
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "read a.go"}}},
+				{Role: llm.RoleAssistant, Content: []llm.ContentBlock{toolCallBlock}},
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{toolResultBlock}},
+				{Role: llm.RoleAssistant, Content: []llm.ContentBlock{quotedCallText}},
+			},
+			want: false,
+		},
+		{
+			name: "user quoted tool_response after structured tool blocks",
+			messages: []llm.Message{
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "read a.go"}}},
+				{Role: llm.RoleAssistant, Content: []llm.ContentBlock{toolCallBlock}},
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{toolResultBlock}},
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{quotedRespText}},
+			},
+			want: false,
+		},
+		{
+			name: "quoted tool_call in same assistant message as structured ToolCallBlock",
+			messages: []llm.Message{
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "read a.go"}}},
+				{Role: llm.RoleAssistant, Content: []llm.ContentBlock{quotedCallText, toolCallBlock}},
+			},
+			want: false,
+		},
+		{
+			name: "quoted tool_response in same user message as structured ToolResultBlock",
+			messages: []llm.Message{
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{quotedRespText, toolResultBlock}},
+			},
+			want: false,
+		},
+		{
+			name: "structured tool blocks without quoted tags",
+			messages: []llm.Message{
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "read a.go"}}},
+				{Role: llm.RoleAssistant, Content: []llm.ContentBlock{toolCallBlock}},
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{toolResultBlock}},
+			},
+			want: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hasLoweredToolHistory(tc.messages); got != tc.want {
+				t.Fatalf("hasLoweredToolHistory() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOpenAICompatGrammarRejectionRetryWithQuotedToolTagsInStructuredHistory(t *testing.T) {
+	rf := &llm.ResponseFormat{
+		Type: "json_schema",
+		JSONSchema: &llm.JSONSchemaSpec{
+			Name:   "reply",
+			Strict: true,
+			Schema: json.RawMessage(`{"type":"object","properties":{"ok":{"type":"boolean"}}}`),
+		},
+	}
+
+	cases := []struct {
+		name     string
+		messages []llm.Message
+	}{
+		{
+			name: "prose_before_structured_blocks",
+			messages: []llm.Message{
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "Why did logs show <tool_response>{\"err\":1}</tool_response>? Please inspect a.go."}}},
+				{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+					llm.TextBlock{Text: "Checking; note that <tool_call>{\"name\":\"read_file\"}</tool_call> is the text format."},
+					llm.ToolCallBlock{ID: "call_1", Name: "read_file", Arguments: json.RawMessage(`{"path":"a.go"}`)},
+				}},
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{
+					llm.ToolResultBlock{ToolCallID: "call_1", Content: []llm.ContentBlock{llm.TextBlock{Text: "package main"}}},
+				}},
+			},
+		},
+		{
+			name: "prose_after_structured_blocks",
+			messages: []llm.Message{
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "read a.go"}}},
+				{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+					llm.ToolCallBlock{ID: "call_1", Name: "read_file", Arguments: json.RawMessage(`{"path":"a.go"}`)},
+				}},
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{
+					llm.ToolResultBlock{ToolCallID: "call_1", Content: []llm.ContentBlock{llm.TextBlock{Text: "package main"}}},
+				}},
+				{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+					llm.TextBlock{Text: "Found <tool_call>{\"name\":\"read_file\"}</tool_call> in comments."},
+				}},
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{
+					llm.TextBlock{Text: "Also check <tool_response>{\"ok\":true}</tool_response> handling."},
+				}},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		for _, status := range []int{http.StatusBadRequest, http.StatusUnprocessableEntity} {
+			t.Run(tc.name+"/"+http.StatusText(status), func(t *testing.T) {
+				var bodies []map[string]any
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+					var body map[string]any
+					_ = json.Unmarshal(raw, &body)
+					bodies = append(bodies, body)
+					if _, hasGrammar := body["grammar"]; hasGrammar {
+						http.Error(w, `{"error":"failed to parse grammar"}`, status)
+						return
+					}
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"ok\\\":true}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+				}))
+				defer srv.Close()
+
+				var rejected atomic.Bool
+				adapter := New(Options{
+					Name:                 "local",
+					BaseURL:              srv.URL,
+					Validate:             func(llm.Request) error { return nil },
+					Header:               func() (http.Header, error) { return http.Header{}, nil },
+					TextToolFallback:     true,
+					SendConstrainedTools: true,
+					ResolveToolMode: func(_ context.Context, req llm.Request) ToolMode {
+						if !rejected.Load() && strings.TrimSpace(req.Grammar) != "" {
+							return ToolModeTextFallback
+						}
+						return ToolModeNative
+					},
+					OnGrammarRejected: func(_ context.Context, _ llm.Request, _ int) {
+						rejected.Store(true)
+					},
+				})
+
+				req := llm.Request{
+					Model:          "qwen-local",
+					System:         "Be concise.",
+					Messages:       tc.messages,
+					Tools:          []llm.ToolSchema{{Name: "read_file", InputSchema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`)}},
+					Grammar:        `root ::= "ok"`,
+					ResponseFormat: rf,
+				}
+
+				st, err := adapter.Stream(context.Background(), req)
+				if err != nil {
+					t.Fatalf("Stream failed: %v", err)
+				}
+				defer func() { _ = st.Close() }()
+				for {
+					_, nextErr := st.Next()
+					if errors.Is(nextErr, io.EOF) {
+						break
+					}
+					if nextErr != nil {
+						t.Fatalf("Next failed: %v", nextErr)
+					}
+				}
+				resp, err := st.Response()
+				if err != nil {
+					t.Fatalf("Response failed: %v", err)
+				}
+				if len(bodies) != 2 {
+					t.Fatalf("sent %d requests, want 2 (initial + retry)", len(bodies))
+				}
+
+				// Attempt 1: ToolModeTextFallback with grammar.
+				if _, ok := bodies[0]["grammar"]; !ok {
+					t.Fatalf("attempt 1 missing grammar")
+				}
+				if _, ok := bodies[0]["tools"]; ok {
+					t.Fatalf("attempt 1 unexpectedly carried wire tools")
+				}
+
+				// Attempt 2 (retry): ToolModeNative with wire tools, response_format, and native tool roles.
+				if _, ok := bodies[1]["grammar"]; ok {
+					t.Fatalf("retry unexpectedly carried grammar")
+				}
+				if _, ok := bodies[1]["tools"]; !ok {
+					t.Fatalf("retry missing native wire tools")
+				}
+				if _, ok := bodies[1]["response_format"]; !ok {
+					t.Fatalf("retry missing response_format")
+				}
+				if resp.Decoding.ResponseFormatOmitted != "" {
+					t.Fatalf("ResponseFormatOmitted = %q, want empty on native retry", resp.Decoding.ResponseFormatOmitted)
+				}
+				msgs, _ := bodies[1]["messages"].([]any)
+				var sawAssistantCall, sawToolRole bool
+				for _, m := range msgs {
+					mm, _ := m.(map[string]any)
+					if mm["role"] == "assistant" && mm["tool_calls"] != nil {
+						sawAssistantCall = true
+					}
+					if mm["role"] == "tool" && mm["tool_call_id"] == "call_1" {
+						sawToolRole = true
+					}
+				}
+				if !sawAssistantCall || !sawToolRole {
+					t.Fatalf("retry did not rebuild native tool history: assistantCall=%v toolRole=%v msgs=%+v", sawAssistantCall, sawToolRole, msgs)
+				}
+			})
+		}
+	}
+}
+
+func TestOpenAICompatGrammarRejectionRetryKeepsPreLoweredHistoryInTextFallback(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusUnprocessableEntity} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var bodies []map[string]any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+				var body map[string]any
+				_ = json.Unmarshal(raw, &body)
+				bodies = append(bodies, body)
+				if _, hasGrammar := body["grammar"]; hasGrammar {
+					http.Error(w, `{"error":"failed to parse grammar"}`, status)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+			}))
+			defer srv.Close()
+
+			var rejected atomic.Bool
+			adapter := New(Options{
+				Name:                 "local",
+				BaseURL:              srv.URL,
+				Validate:             func(llm.Request) error { return nil },
+				Header:               func() (http.Header, error) { return http.Header{}, nil },
+				TextToolFallback:     true,
+				SendConstrainedTools: true,
+				ResolveToolMode: func(_ context.Context, req llm.Request) ToolMode {
+					if !rejected.Load() && strings.TrimSpace(req.Grammar) != "" {
+						return ToolModeTextFallback
+					}
+					return ToolModeNative
+				},
+				OnGrammarRejected: func(_ context.Context, _ llm.Request, _ int) {
+					rejected.Store(true)
+				},
+			})
+
+			req := llm.Request{
+				Model:  "qwen-local",
+				System: "Be concise.",
+				Messages: []llm.Message{
+					{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "read a.go"}}},
+					{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "<tool_call>\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.go\"}}\n</tool_call>"}}},
+					{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "<tool_response>\npackage main\n</tool_response>"}}},
+				},
+				Tools:   []llm.ToolSchema{{Name: "read_file", InputSchema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`)}},
+				Grammar: `root ::= "ok"`,
+			}
+
+			st, err := adapter.Stream(context.Background(), req)
+			if err != nil {
+				t.Fatalf("Stream failed: %v", err)
+			}
+			defer func() { _ = st.Close() }()
+			for {
+				_, nextErr := st.Next()
+				if errors.Is(nextErr, io.EOF) {
+					break
+				}
+				if nextErr != nil {
+					t.Fatalf("Next failed: %v", nextErr)
+				}
+			}
+			if len(bodies) != 2 {
+				t.Fatalf("sent %d requests, want 2 (initial + retry)", len(bodies))
+			}
+			if _, ok := bodies[1]["grammar"]; ok {
+				t.Fatalf("retry unexpectedly carried grammar")
+			}
+			if _, ok := bodies[1]["tools"]; ok {
+				t.Fatalf("retry unexpectedly switched pre-lowered history to native wire tools")
+			}
+			msgs, _ := bodies[1]["messages"].([]any)
+			if len(msgs) == 0 {
+				t.Fatalf("retry had no messages")
+			}
+			sysMsg, _ := msgs[0].(map[string]any)
+			if sysContent, _ := sysMsg["content"].(string); sysMsg["role"] != "system" || !strings.Contains(sysContent, "<tool_call>") {
+				t.Fatalf("retry missing formatFallbackToolsPrompt in system message: %+v", sysMsg)
+			}
+		})
+	}
+}
+
 func TestOpenAICompatNoToolCallsWireRequest(t *testing.T) {
 	frozenTools := []llm.ToolSchema{
 		{
