@@ -759,3 +759,155 @@ func TestWrapWithLandlockExecRefusesProgramThatDoesNotServeTheLauncher(t *testin
 	}
 	defer func() { _ = wc.Close() }()
 }
+
+func TestBuildLandlockPolicyTopLevelSymlinkCarving_V3_01_V3_02(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Landlock is Linux-only and symlink tests target POSIX paths such as /tmp")
+	}
+
+	makeGitWorktree := func(t *testing.T) (base, worktree, tmpDir, homeDir string) {
+		t.Helper()
+		// Place the fixture outside /tmp when possible so an escaping
+		// symlink to /tmp does not accidentally overlap worktree/.git or
+		// homeDir/.ssh solely because t.TempDir() lives under /tmp.
+		if dir, err := os.MkdirTemp("/var/tmp", "manvi-landlock-v3-*"); err == nil {
+			base = dir
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		} else {
+			base = t.TempDir()
+		}
+		worktree = filepath.Join(base, "repo")
+		dotGit := filepath.Join(worktree, ".git")
+		docsDir := filepath.Join(worktree, "docs")
+		srcDir := filepath.Join(worktree, "src", "lib")
+		tmpDir = filepath.Join(base, "private-tmp")
+		homeDir = filepath.Join(base, "home")
+		for _, d := range []string{filepath.Join(dotGit, "hooks"), docsDir, srcDir, tmpDir, homeDir} {
+			if err := os.MkdirAll(d, 0o750); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dotGit, "config"), []byte("[core]\n\trepositoryformatversion = 0\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(docsDir, "README.md"), []byte("# docs\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return base, worktree, tmpDir, homeDir
+	}
+
+	t.Run("V3-01_escape_tmp_symlink_rejected", func(t *testing.T) {
+		_, worktree, tmpDir, homeDir := makeGitWorktree(t)
+		if err := os.Symlink("/tmp", filepath.Join(worktree, "escape-tmp")); err != nil {
+			t.Fatal(err)
+		}
+		pol, err := BuildLandlockPolicy(WorkspaceSpec{
+			WorktreeRoot: worktree,
+			TmpDir:       tmpDir,
+			HomeDir:      homeDir,
+			EgressMode:   EgressDenyAll,
+		})
+		if !errors.Is(err, ErrLandlockSecretOverlap) {
+			t.Fatalf("V3-01 escape-tmp -> /tmp: err = %v (ReadWritePaths=%v), want ErrLandlockSecretOverlap", err, pol.ReadWritePaths)
+		}
+	})
+
+	t.Run("V3-02_escape_outside_file_symlink_rejected", func(t *testing.T) {
+		base, worktree, tmpDir, homeDir := makeGitWorktree(t)
+		outsideDir := filepath.Join(base, "outside")
+		if err := os.MkdirAll(outsideDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		outsideFile := filepath.Join(outsideDir, "host-target.txt")
+		if err := os.WriteFile(outsideFile, []byte("host-secret\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideFile, filepath.Join(worktree, "escape-file")); err != nil {
+			t.Fatal(err)
+		}
+		pol, err := BuildLandlockPolicy(WorkspaceSpec{
+			WorktreeRoot: worktree,
+			TmpDir:       tmpDir,
+			HomeDir:      homeDir,
+			EgressMode:   EgressDenyAll,
+		})
+		if !errors.Is(err, ErrLandlockSecretOverlap) {
+			t.Fatalf("V3-02 escape-file -> %s: err = %v (ReadWritePaths=%v), want ErrLandlockSecretOverlap", outsideFile, err, pol.ReadWritePaths)
+		}
+	})
+
+	t.Run("escape_root_self_dotgit_dangling_and_loop_rejected", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			target func(base, worktree string) string
+		}{
+			{"root", func(_, _ string) string { return "/" }},
+			{"worktree-self", func(_, _ string) string { return "." }},
+			{"dotgit", func(_, _ string) string { return ".git" }},
+			{"dotgit-hooks", func(_, _ string) string { return ".git/hooks" }},
+			{"dangling-outside", func(base, _ string) string { return filepath.Join(base, "outside", "missing.txt") }},
+			{"dangling-relative-outside", func(_, _ string) string { return "../outside/missing.txt" }},
+			{"symlink-loop", func(_, _ string) string { return "bad-link" }},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				base, worktree, tmpDir, homeDir := makeGitWorktree(t)
+				if err := os.Symlink(tc.target(base, worktree), filepath.Join(worktree, "bad-link")); err != nil {
+					t.Fatal(err)
+				}
+				pol, err := BuildLandlockPolicy(WorkspaceSpec{
+					WorktreeRoot: worktree,
+					TmpDir:       tmpDir,
+					HomeDir:      homeDir,
+					EgressMode:   EgressDenyAll,
+				})
+				if !errors.Is(err, ErrLandlockSecretOverlap) {
+					t.Fatalf("%s: err = %v (ReadWritePaths=%v), want ErrLandlockSecretOverlap", tc.name, err, pol.ReadWritePaths)
+				}
+			})
+		}
+	})
+
+	t.Run("internal_in_worktree_symlinks_allowed", func(t *testing.T) {
+		_, worktree, tmpDir, homeDir := makeGitWorktree(t)
+		if err := os.Symlink(filepath.Join("docs", "README.md"), filepath.Join(worktree, "README.md")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join("src", "lib"), filepath.Join(worktree, "lib-link")); err != nil {
+			t.Fatal(err)
+		}
+
+		pol, err := BuildLandlockPolicy(WorkspaceSpec{
+			WorktreeRoot: worktree,
+			TmpDir:       tmpDir,
+			HomeDir:      homeDir,
+			EgressMode:   EgressDenyAll,
+		})
+		if err != nil {
+			t.Fatalf("internal top-level symlinks: BuildLandlockPolicy() error = %v", err)
+		}
+
+		canonWorktree := resolveExistingPrefix(worktree)
+		canonTmp := resolveExistingPrefix(tmpDir)
+		canonReadmeTarget := resolveExistingPrefix(filepath.Join(worktree, "docs", "README.md"))
+		canonLibTarget := resolveExistingPrefix(filepath.Join(worktree, "src", "lib"))
+
+		if !slices.Contains(pol.ReadWritePaths, canonReadmeTarget) {
+			t.Fatalf("expected canonical internal file target %q in ReadWritePaths %v", canonReadmeTarget, pol.ReadWritePaths)
+		}
+		if !slices.Contains(pol.ReadWritePaths, canonLibTarget) {
+			t.Fatalf("expected canonical internal dir target %q in ReadWritePaths %v", canonLibTarget, pol.ReadWritePaths)
+		}
+		for _, rw := range pol.ReadWritePaths {
+			if isSharedHostTmpDir(rw) {
+				t.Fatalf("ReadWritePaths must never include shared host tmpdir %q", rw)
+			}
+			if rw == "/dev/null" || rw == "/dev/tty" || rw == canonTmp {
+				continue
+			}
+			if !pathIsWithin(rw, canonWorktree) || rw == canonWorktree {
+				t.Fatalf("ReadWritePaths entry %q escapes carved worktree %q", rw, canonWorktree)
+			}
+		}
+	})
+}

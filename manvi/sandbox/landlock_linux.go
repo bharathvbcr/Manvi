@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -156,7 +157,7 @@ func ApplyLandlockAndSeccomp(policy LandlockPolicy) error {
 	defer func() { _ = unix.Close(int(rulesetFD)) }()
 
 	addPath := func(path string, access uint64) error {
-		fd, err := unix.Open(path, unix.O_PATH|unix.O_CLOEXEC, 0)
+		fd, err := unix.Open(path, unix.O_PATH|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 		if err != nil {
 			if errors.Is(err, unix.ENOENT) {
 				return nil
@@ -168,6 +169,9 @@ func ApplyLandlockAndSeccomp(policy LandlockPolicy) error {
 		var st unix.Stat_t
 		if err := unix.Fstat(fd, &st); err != nil {
 			return fmt.Errorf("sandbox: fstat %q for landlock failed: %w", path, err)
+		}
+		if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+			return fmt.Errorf("sandbox: refusing symlink %q for landlock: %w", path, unix.ELOOP)
 		}
 		effectiveAccess := access
 		if st.Mode&unix.S_IFMT != unix.S_IFDIR {
@@ -196,7 +200,14 @@ func ApplyLandlockAndSeccomp(policy LandlockPolicy) error {
 	}
 
 	for _, p := range policy.ReadOnlyPaths {
-		if err := addPath(p, readRights); err != nil {
+		canonical, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return fmt.Errorf("sandbox: resolving read-only path %q for landlock failed: %w", p, err)
+		}
+		if err := addPath(canonical, readRights); err != nil {
 			return err
 		}
 	}
