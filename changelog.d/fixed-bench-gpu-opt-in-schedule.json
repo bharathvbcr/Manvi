@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "Scheduled nightly runs of `.github/workflows/bench-gpu.yml` now require the repository variable `BENCH_GPU_SCHEDULE_ENABLED=true` and cancel prior in-progress scheduled runs, preventing unserviced `[self-hosted, linux, gpu]` queues from stacking 24-hour pending runs while keeping `workflow_dispatch` and `workflow_call` available on-demand."
+}

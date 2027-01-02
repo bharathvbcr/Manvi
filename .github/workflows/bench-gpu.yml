@@ -15,6 +15,10 @@
 #   5. All five locally runnable peers (`aider`, `pi`, `opencode`, `openhands`,
 #      `swe-agent`) are capability-probed before episodes run and excluded from
 #      the white-box Manvi regression gate.
+#   6. Scheduled runs are opt-in: nightly cron execution of `gpu-local-matrix`
+#      requires the repository variable `BENCH_GPU_SCHEDULE_ENABLED=true` so
+#      unprovisioned self-hosted GPU queues do not generate 24-hour queued runs,
+#      and scheduled runs cancel any prior in-progress scheduled run.
 name: bench-gpu
 
 on:
@@ -156,7 +160,7 @@ on:
 
 concurrency:
   group: bench-gpu-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'schedule' }}
 
 permissions:
   contents: read
@@ -165,7 +169,7 @@ jobs:
   gpu-local-matrix:
     name: gpu-local (${{ matrix.runtime }})
     if: >-
-      (inputs.called != true && github.event_name == 'schedule' && github.ref == 'refs/heads/main') ||
+      (inputs.called != true && github.event_name == 'schedule' && github.ref == 'refs/heads/main' && vars.BENCH_GPU_SCHEDULE_ENABLED == 'true') ||
       (inputs.called != true && github.event_name == 'workflow_dispatch' && inputs.enable_paid_arms != true) ||
       (inputs.called == true && !startsWith(github.event_name, 'pull_request') && inputs.enable_paid_arms != true)
     runs-on: [self-hosted, linux, gpu]
