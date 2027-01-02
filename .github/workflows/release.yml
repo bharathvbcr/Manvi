@@ -275,22 +275,39 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Compute candidate binary checksum
+      - name: Compute candidate binary checksums (Linux and macOS)
         id: candidate
         env:
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned && 'true' || 'false' }}
         run: |
           set -euo pipefail
-          artifact="manvi-${RELEASE_TAG}-linux-amd64"
-          bin="dist/${artifact}"
-          if [[ ! -s "$bin" ]]; then
-            echo "missing candidate binary $bin" >&2
+          linux_artifact="manvi-${RELEASE_TAG}-linux-amd64"
+          linux_bin="dist/${linux_artifact}"
+          if [[ ! -s "$linux_bin" ]]; then
+            echo "missing candidate Linux binary $linux_bin" >&2
             exit 1
           fi
-          sha="$(sha256sum "$bin" | awk '{print $1}')"
+          linux_sha="$(sha256sum "$linux_bin" | awk '{print $1}')"
+
+          macos_artifact="manvi-${RELEASE_TAG}-darwin-arm64"
+          if [[ ! -s "dist/${macos_artifact}" && "$ALLOW_UNSIGNED" == "true" && -s "dist/${macos_artifact}-UNSIGNED" ]]; then
+            macos_artifact="${macos_artifact}-UNSIGNED"
+          fi
+          macos_bin="dist/${macos_artifact}"
+          if [[ ! -s "$macos_bin" ]]; then
+            echo "missing candidate macOS binary $macos_bin" >&2
+            exit 1
+          fi
+          macos_sha="$(sha256sum "$macos_bin" | awk '{print $1}')"
+
           {
-            printf 'artifact=%s\n' "$artifact"
-            printf 'sha256=%s\n' "$sha"
+            printf 'artifact=%s\n' "$linux_artifact"
+            printf 'sha256=%s\n' "$linux_sha"
+            printf 'linux_artifact=%s\n' "$linux_artifact"
+            printf 'linux_sha256=%s\n' "$linux_sha"
+            printf 'macos_artifact=%s\n' "$macos_artifact"
+            printf 'macos_sha256=%s\n' "$macos_sha"
           } >> "$GITHUB_OUTPUT"
 
       - name: Run Waylode and Vani compatibility checks
@@ -303,6 +320,10 @@ jobs:
           MANVI_RUN_ATTEMPT: ${{ github.run_attempt }}
           MANVI_ARTIFACT_NAME: ${{ steps.candidate.outputs.artifact }}
           MANVI_BINARY_SHA256: ${{ steps.candidate.outputs.sha256 }}
+          MANVI_LINUX_ARTIFACT_NAME: ${{ steps.candidate.outputs.linux_artifact }}
+          MANVI_LINUX_BINARY_SHA256: ${{ steps.candidate.outputs.linux_sha256 }}
+          MANVI_MACOS_ARTIFACT_NAME: ${{ steps.candidate.outputs.macos_artifact }}
+          MANVI_MACOS_BINARY_SHA256: ${{ steps.candidate.outputs.macos_sha256 }}
           CONSUMER_GATE_TIMEOUT_SECONDS: "3900"
         run: bash scripts/release-consumer-gate.sh
 
