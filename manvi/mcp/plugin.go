@@ -145,11 +145,17 @@ func ParsePluginManifest(data []byte) (*PluginManifest, error) {
 		return nil, fmt.Errorf("openplugin: manifest %q declares %d tools, past the %d cap; "+
 			"it was refused rather than truncated", m.Name, len(m.Tools), maxManifestTools)
 	}
+	seen := make(map[string]struct{}, len(m.Tools))
 	for i, tool := range m.Tools {
 		if err := ValidateToolName(tool.Name); err != nil {
 			return nil, fmt.Errorf("openplugin: manifest %q declares an invalid tool at index %d: %w",
 				m.Name, i, err)
 		}
+		if _, dup := seen[tool.Name]; dup {
+			return nil, fmt.Errorf("openplugin: manifest %q declares duplicate tool name %q",
+				m.Name, tool.Name)
+		}
+		seen[tool.Name] = struct{}{}
 		switch {
 		case len(tool.Description) > maxToolDescLen:
 			return nil, fmt.Errorf("openplugin: manifest %q declares a %d-byte description for tool %q, "+

@@ -2149,7 +2149,7 @@ func (c *Client) ListTools(ctx context.Context) ([]Tool, error) {
 		// Checked as the pages arrive, so a server that never stops is refused at
 		// the cap and not after it has been read to the end.
 		if err := c.checkToolListing(all); err != nil {
-			return "", err
+			return page.NextCursor, err
 		}
 		return page.NextCursor, nil
 	})
@@ -2233,6 +2233,9 @@ func (c *Client) setOnToolCacheClear(fn func()) {
 func (c *Client) setToolCache(list []Tool) {
 	next := make(map[string]Tool, len(list))
 	for _, t := range list {
+		if _, exists := next[t.Name]; exists {
+			continue
+		}
 		copied := t
 		if len(t.InputSchema) > 0 {
 			copied.InputSchema = append(json.RawMessage(nil), t.InputSchema...)
@@ -2289,17 +2292,19 @@ func (c *Client) paginate(ctx context.Context, method, what string, take func(js
 			return fmt.Errorf("mcp: server %s returned empty %s page", c.Name(), what)
 		}
 		next, err := take(trimmed)
+		if next != "" {
+			if _, repeated := seen[next]; repeated {
+				return fmt.Errorf("mcp: server %s repeated a %s cursor after %d page(s): %w",
+					c.Name(), what, page, ErrPartialListing)
+			}
+		}
 		if err != nil {
 			return err
 		}
 		if next == "" {
 			return nil
 		}
-		_, repeated := seen[next]
 		switch {
-		case repeated:
-			return fmt.Errorf("mcp: server %s repeated a %s cursor after %d page(s): %w",
-				c.Name(), what, page, ErrPartialListing)
 		case len(next) > maxCursorLen:
 			return fmt.Errorf("mcp: server %s sent a %s cursor of %d bytes, past the %d cap, after %d page(s): %w",
 				c.Name(), what, len(next), maxCursorLen, page, ErrPartialListing)
@@ -2318,10 +2323,15 @@ func (c *Client) checkToolListing(list []Tool) error {
 		return fmt.Errorf("mcp: server %s advertised %d tools, past the %d cap; "+
 			"the listing was refused rather than truncated", c.Name(), len(list), maxToolsPerServer)
 	}
+	seen := make(map[string]struct{}, len(list))
 	for i, tool := range list {
 		if err := ValidateToolName(tool.Name); err != nil {
 			return fmt.Errorf("mcp: server %s advertised an invalid tool at index %d: %w", c.Name(), i, err)
 		}
+		if _, dup := seen[tool.Name]; dup {
+			return fmt.Errorf("mcp: server %s advertised duplicate tool name %q", c.Name(), tool.Name)
+		}
+		seen[tool.Name] = struct{}{}
 		switch {
 		case len(tool.Description) > maxToolDescLen:
 			return fmt.Errorf("mcp: server %s advertised a %d-byte description for tool %q, past the %d cap",
