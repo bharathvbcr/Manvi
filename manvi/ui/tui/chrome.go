@@ -208,6 +208,10 @@ func (a *App) chromeStateFor(target *AgentView) ChromeState {
 			area, _ = area.SplitBottom(1)
 		}
 
+		if target.Prompt != nil && len(target.Prompt.InspectImages()) > 0 && area.H > 3 {
+			area, _ = area.SplitBottom(1)
+		}
+
 		if len(target.queued) > 0 && area.H > 4 {
 			qh := min(len(target.queued), 3) + 1
 			var queue render.Rect

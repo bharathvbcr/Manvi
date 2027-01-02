@@ -3,6 +3,8 @@ package tui
 import (
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
 
 func TestBackspaceOverAMultiByteCharacter(t *testing.T) {
@@ -224,5 +226,26 @@ func TestWrappedDraftCaretAndHistory(t *testing.T) {
 	_, row, col = p.layout(width)
 	if row != 1 || col != 0 {
 		t.Errorf("full line obscures final character at %d,%d", row, col)
+	}
+}
+
+func TestPromptDrawEmptyUnfocusedSuppressesCaret(t *testing.T) {
+	p := NewPrompt()
+	buf := render.NewBuffer(40, 3)
+	rect := render.Rect{X: 2, Y: 1, W: 30, H: 1}
+	th := Dark()
+
+	unfocusedCaret := p.Draw(buf, rect, th, false)
+	if !unfocusedCaret.Empty() {
+		t.Fatalf("empty unfocused Prompt.Draw returned non-empty caret %+v, want empty", unfocusedCaret)
+	}
+	if !strings.Contains(bufferString(buf), p.Placeholder) {
+		t.Fatalf("empty unfocused Prompt.Draw omitted placeholder %q", p.Placeholder)
+	}
+
+	focusedCaret := p.Draw(buf, rect, th, true)
+	wantFocused := render.Rect{X: rect.X, Y: rect.Y, W: 1, H: 1}
+	if focusedCaret != wantFocused {
+		t.Fatalf("empty focused Prompt.Draw returned caret %+v, want %+v", focusedCaret, wantFocused)
 	}
 }

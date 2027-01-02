@@ -239,3 +239,143 @@ func TestTranscriptMultimodalAndLocalMarkdownImages(t *testing.T) {
 		t.Fatalf("remote markdown image did not remain a non-fetched link label")
 	}
 }
+
+func TestCompactImageChipLabelAndSingleMetadataStrip(t *testing.T) {
+	pngBytes := makeMultimodalTestPNG(t, 20, 10)
+	a, _ := newTestApp()
+	v := currentView(t, a)
+	v.Status.Posture = "strict"
+
+	label, err := v.Prompt.InsertImage(ui.ImageAttachment{
+		MediaType: "image/png",
+		Source:    "shot.png",
+		Data:      pngBytes,
+	})
+	if err != nil {
+		t.Fatalf("InsertImage: %v", err)
+	}
+	wantLabel := "[image: shot.png #1]"
+	if label != wantLabel {
+		t.Fatalf("InsertImage label = %q, want %q", label, wantLabel)
+	}
+	if strings.Contains(label, "20x10") || strings.Contains(label, ui.FormatByteSize(len(pngBytes))) {
+		t.Fatalf("inline chip repeated metadata: %q", label)
+	}
+	v.Prompt.InsertString("check layout")
+
+	frame := bufferString(drawAt(a, 100, 24))
+	if !strings.Contains(frame, wantLabel) {
+		t.Fatalf("expected compact chip %q in rendered frame:\n%s", wantLabel, frame)
+	}
+	if !strings.Contains(frame, "1/4 attached:") {
+		t.Fatalf("expected preview strip header in rendered frame:\n%s", frame)
+	}
+	if count := strings.Count(frame, "20x10"); count != 1 {
+		t.Fatalf("expected image dimensions '20x10' exactly once (in strip), got %d:\n%s", count, frame)
+	}
+	sizeStr := ui.FormatByteSize(len(pngBytes))
+	if count := strings.Count(frame, sizeStr); count != 1 {
+		t.Fatalf("expected image byte size %q exactly once (in strip), got %d:\n%s", sizeStr, count, frame)
+	}
+}
+
+func TestPromptHistoryPreservesDraftImagesAndPastesAndClearWipesDraft(t *testing.T) {
+	pngBytes := makeMultimodalTestPNG(t, 16, 12)
+	p := NewPrompt()
+	p.SetValue("first prompt")
+	p.Submit()
+	p.SetValue("second prompt")
+	p.Submit()
+
+	label, err := p.InsertImage(ui.ImageAttachment{
+		MediaType: "image/png",
+		Source:    "screen.png",
+		Data:      pngBytes,
+	})
+	if err != nil {
+		t.Fatalf("InsertImage: %v", err)
+	}
+	bigPaste := strings.Repeat("p", 250)
+	p.InsertPaste(bigPaste)
+	p.InsertString(" analyze this")
+
+	// Browse back through history: older entries must not inherit draft images.
+	if !p.HistoryPrev() {
+		t.Fatal("HistoryPrev #1 returned false")
+	}
+	if p.Value() != "second prompt" {
+		t.Fatalf("after HistoryPrev #1: Value() = %q, want %q", p.Value(), "second prompt")
+	}
+	if got := len(p.InspectImages()); got != 0 {
+		t.Fatalf("older history entry inherited %d images, want 0", got)
+	}
+
+	if !p.HistoryPrev() {
+		t.Fatal("HistoryPrev #2 returned false")
+	}
+	if p.Value() != "first prompt" {
+		t.Fatalf("after HistoryPrev #2: Value() = %q, want %q", p.Value(), "first prompt")
+	}
+	if got := len(p.InspectImages()); got != 0 {
+		t.Fatalf("oldest history entry inherited %d images, want 0", got)
+	}
+
+	// Walk forward back to the draft.
+	if !p.HistoryNext() {
+		t.Fatal("HistoryNext #1 returned false")
+	}
+	if p.Value() != "second prompt" {
+		t.Fatalf("after HistoryNext #1: Value() = %q, want %q", p.Value(), "second prompt")
+	}
+	if !p.HistoryNext() {
+		t.Fatal("HistoryNext #2 returned false")
+	}
+	if !strings.Contains(p.RawValue(), label) {
+		t.Fatalf("restored draft missing image chip %q: %q", label, p.RawValue())
+	}
+	imgs := p.InspectImages()
+	if len(imgs) != 1 || imgs[0].Label != label || !bytes.Equal(imgs[0].Data, pngBytes) {
+		t.Fatalf("restored InspectImages() = %+v, want 1 chip matching original image", imgs)
+	}
+	if len(p.InspectPastes()) != 1 {
+		t.Fatalf("restored InspectPastes() = %d, want 1", len(p.InspectPastes()))
+	}
+
+	// Clear while browsing history must wipe saved draft attachments so they cannot return.
+	if !p.HistoryPrev() {
+		t.Fatal("HistoryPrev before Clear returned false")
+	}
+	p.Clear()
+	if len(p.InspectImages()) != 0 {
+		t.Fatalf("Clear left %d active images", len(p.InspectImages()))
+	}
+	if p.HistoryNext() {
+		t.Fatal("HistoryNext returned true after Clear")
+	}
+	// Typing the old chip label after Clear must not resurrect the cleared image.
+	p.InsertString(label)
+	if len(p.InspectImages()) != 0 {
+		t.Fatalf("cleared image resurrected when label was retyped: %+v", p.InspectImages())
+	}
+	p.Clear()
+
+	// Re-attach, browse history, return, and verify SubmitContent delivers original bytes.
+	if _, err := p.InsertImage(ui.ImageAttachment{
+		MediaType: "image/png",
+		Source:    "screen2.png",
+		Data:      pngBytes,
+	}); err != nil {
+		t.Fatalf("InsertImage #2: %v", err)
+	}
+	p.InsertString("ship it")
+	if !p.HistoryPrev() || !p.HistoryNext() {
+		t.Fatal("expected HistoryPrev + HistoryNext round-trip to succeed")
+	}
+	text, submitted := p.SubmitContent()
+	if text != "ship it" {
+		t.Fatalf("SubmitContent text = %q, want %q", text, "ship it")
+	}
+	if len(submitted) != 1 || submitted[0].MediaType != "image/png" || !bytes.Equal(submitted[0].Data, pngBytes) {
+		t.Fatalf("SubmitContent images = %+v, want original PNG bytes", submitted)
+	}
+}
