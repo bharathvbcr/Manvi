@@ -763,7 +763,7 @@ func TestPRGateV2ChecksConsumption(t *testing.T) {
 }
 
 func TestPRReviewAffectedTestsRustWorkspaceDependents(t *testing.T) {
-	t.Setenv("MANVI_EXP_AFFECTED_TESTS_GATE", "")
+	setAffectedTestsGateForTest(t, false)
 	root := t.TempDir()
 
 	writeVerifyFixture(t, root, "Cargo.toml", `[workspace]
@@ -917,9 +917,8 @@ func TestAffectedTestInACrateOutsideTheWorkspaceIsNotDropped(t *testing.T) {
 }
 
 func TestRunPRReviewCollectsChangedPathsForDefaultVerification(t *testing.T) {
-	t.Setenv(affectedTestsGateEnv, "")
 	if affectedTestsGateOn() {
-		t.Fatal("affectedTestsGateOn() must be false when env var is unset")
+		t.Fatal("affectedTestsGateOn() must be false by default")
 	}
 
 	initRepo := func(t *testing.T, baseFiles, headFiles map[string]string) (root, baseSHA, headSHA string) {

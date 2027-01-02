@@ -43,10 +43,17 @@ func ProcessStart(pid int) (int64, error) {
 }
 
 // GroupAlive reports whether the process group led by pid still has a member.
-// It fails closed on platforms that support process group probing (only ESRCH
-// proves the group empty).
+// It fails closed on platforms that support process group probing: only ESRCH
+// proves the group empty, and a group this process may not signal is alive. It
+// is false on platforms without process groups, where there is none to have a
+// member.
 func GroupAlive(pid int) bool {
-	return groupAlive(pid)
+	switch groupAlive(pid) {
+	case groupProbeGone, groupProbeUnsupported:
+		return false
+	default:
+		return true
+	}
 }
 
 // CheckProcessAlive verifies whether the process identified by pid and its
@@ -65,7 +72,7 @@ func CheckProcessAlive(pid int, expectedStart string) (bool, error) {
 	actualStart, err := ProcessStart(pid)
 	if err != nil {
 		if errors.Is(err, ErrNoProcess) {
-			if groupAlive(pid) {
+			if GroupAlive(pid) {
 				return true, nil
 			}
 			return false, nil
@@ -82,7 +89,7 @@ func CheckProcessAlive(pid int, expectedStart string) (bool, error) {
 	zombie, zerr := ProcessZombie(pid)
 	if zerr != nil {
 		if errors.Is(zerr, ErrNoProcess) {
-			if groupAlive(pid) {
+			if GroupAlive(pid) {
 				return true, nil
 			}
 			return false, nil
@@ -91,7 +98,7 @@ func CheckProcessAlive(pid int, expectedStart string) (bool, error) {
 	}
 	if zombie {
 		// Leader is a zombie; only alive if other members remain in its group.
-		return groupAlive(pid), nil
+		return GroupAlive(pid), nil
 	}
 	return true, nil
 }

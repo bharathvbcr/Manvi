@@ -665,7 +665,7 @@ func (r *ManagedRunner) driveAdopted(job *managedJob, st ShimStatus) {
 				if err = r.decisions(ctx, job); err != nil {
 					break
 				}
-				if err = callbackExpiry(job); err != nil {
+				if err = r.callbackExpiry(job); err != nil {
 					break
 				}
 				continue

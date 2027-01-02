@@ -339,7 +339,6 @@ func TestParsePluginManifestEscapesToolInputSchema(t *testing.T) {
 	}
 }
 
-
 func TestParsePluginManifestRejectsDuplicateToolName(t *testing.T) {
 	raw := `{
 		"schema_version": "1.0",

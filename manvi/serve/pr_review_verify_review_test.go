@@ -59,7 +59,7 @@ func TestAffectedTestsThatRanNothingAreNotRun(t *testing.T) {
 		if sandbox.ProbeHostContainment(t.Context()).Backend != sandbox.ContainmentBackendBwrap {
 			t.Skip("needs bubblewrap")
 		}
-		t.Setenv(affectedTestsGateEnv, "1")
+		setAffectedTestsGateForTest(t, true)
 		run(t)
 	})
 	t.Run("in place", func(t *testing.T) {
