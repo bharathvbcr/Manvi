@@ -1,0 +1,5 @@
+{
+  "kind": "added",
+  "consumers": ["serve", "waylode", "jarvis"],
+  "summary": "Added standalone black-box host-plane fault harness (`scripts/host_plane_fault_harness.py`) covering stdio and all seven Unix socket fault classes (SIGKILL recovery, disconnect handover/takeover, clean restart, slow client, dual socket/SQLite writers, RLIMIT_FSIZE full disk, and SIGSTOP/SIGCONT sleep-wake) with per-OS budgets, PR gating in `verify.yml`, and nightly soak comparison against the current release in `nightly-verify.yml`."
+}

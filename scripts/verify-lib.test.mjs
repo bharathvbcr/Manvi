@@ -535,7 +535,7 @@ test("every job that runs verify.sh runs the log guards, and the long jobs are b
   assert.doesNotMatch(WORKFLOW, /^\s*schedule:/m, "schedule trigger belongs in nightly-verify.yml, not verify.yml");
 
   const nightlyJobs = splitJobs(NIGHTLY_WORKFLOW);
-  assert.deepEqual(nightlyJobs.map((j) => j.split(":")[0]).sort(), ["consumer-compat", "fuzz", "race"]);
+  assert.deepEqual(nightlyJobs.map((j) => j.split(":")[0]).sort(), ["consumer-compat", "fault-soak", "fuzz", "race"]);
   assert.match(NIGHTLY_WORKFLOW, /^\s*schedule:/m, "nightly-verify.yml must have a schedule trigger");
   assert.match(NIGHTLY_WORKFLOW, /^\s*workflow_dispatch:/m, "nightly-verify.yml must allow workflow_dispatch");
   assert.match(NIGHTLY_WORKFLOW, /^permissions:\n  contents: read$/m, "nightly-verify.yml must preserve workflow-level permissions: contents: read");
@@ -716,6 +716,35 @@ test("the guard script fails a deep-mode log with an unlisted NOT COVERED line",
   writeFileSync(log, "    - golangci-lint is not installed — the enforced lint set did not run\n");
   const missing = spawnSync(path.join(HERE, "check-verify-log.sh"), [log, "ubuntu-latest", "race"], { encoding: "utf8" });
   assert.equal(missing.status, 1);
+});
+
+test("check-verify-log.sh requires the host-plane fault harness to run on supported go-test legs", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "gate-fault-log-"));
+  const log = path.join(dir, "verify.log");
+
+  // A go-test log that passed without running the fault harness fails closed on ubuntu-latest and macos-latest.
+  writeFileSync(log, "leg: go-test (1 step(s) ran)\nPASS\n");
+  for (const os of ["ubuntu-latest", "macos-latest"]) {
+    const missing = spawnSync(path.join(HERE, "check-verify-log.sh"), [log, os, "default", "go-test"], { encoding: "utf8" });
+    assert.equal(missing.status, 1, `${os}: ${missing.stdout}${missing.stderr}`);
+    assert.match(missing.stderr, /Host-plane black-box fault harness did not report coverage/);
+  }
+
+  // Once the fault harness reports coverage, the same go-test log passes.
+  writeFileSync(
+    log,
+    [
+      "==> Go — host-plane black-box fault harness",
+      "    covered: host-plane black-box fault harness (stdio + 7 Unix socket fault classes + sustained load)",
+      "leg: go-test (2 step(s) ran)",
+      "PASS",
+      "",
+    ].join("\n"),
+  );
+  for (const os of ["ubuntu-latest", "macos-latest"]) {
+    const ok = spawnSync(path.join(HERE, "check-verify-log.sh"), [log, os, "default", "go-test"], { encoding: "utf8" });
+    assert.equal(ok.status, 0, `${os}: ${ok.stdout}${ok.stderr}`);
+  }
 });
 
 // ---------------------------------------------------------------- release pins
