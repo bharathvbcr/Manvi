@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "Route session and daemon safety alerts (session errors, parked daemon approvals, scheduled approval-waiting state, daemon-down notices, unrun checks, not-clean outcomes, and non-strict posture) through a shared priority-ordered SafetyAlert aggregator and dedicated one-row safety banner rail across AgentView and Dashboard, add an approval_waiting chip to Dashboard rows, and promote critical daemon alerts to rank 1 in DrawStatusBar/DrawFooter so narrow 60-column and short 3-to-4 row panes never clip active safety signals while adding zero extra rows when clean and strict."
+}
