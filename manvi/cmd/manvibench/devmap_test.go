@@ -670,6 +670,48 @@ func TestCountDevMapInvocations(t *testing.T) {
 	if got := CountDevMapInvocations(log); got != wantTotal {
 		t.Fatalf("total devmap invocations = %d, want %d", got, wantTotal)
 	}
+
+	// Batched calls inside devcouncil_batch must be unpacked and attributed.
+	appendCall("devcouncil_batch", map[string]any{
+		"calls": []map[string]any{
+			{"tool": "devcouncil_code", "args": map[string]any{"kind": "explore", "query": "Foo"}},
+			{"tool": "devcouncil_code_extended", "args": map[string]any{"kind": "callers", "symbol": "Bar"}},
+			{"tool": "devcouncil_graph_query", "args": map[string]any{"query": "Baz"}},
+			{"tool": "devcouncil_graph_context", "args": map[string]any{"symbol": "Qux"}},
+			{"tool": "devcouncil_code_dead", "args": map[string]any{}},
+			{"tool": "devcouncil_impact", "args": map[string]any{"symbol": "Main"}},
+			{"tool": "mcp_devmap_refs", "args": map[string]any{"symbol": "Init"}},
+			{"tool": "devcouncil_exec_command", "args": map[string]any{"command": "devmap context Foo"}},
+			// Non-DevMap batched calls must not be counted.
+			{"tool": "devcouncil_read_file", "args": map[string]any{"path": "main.go"}},
+			{"tool": "devcouncil_grep", "args": map[string]any{"pattern": "TODO"}},
+			{"tool": "devcouncil_exec_command", "args": map[string]any{"command": "go test ./..."}},
+		},
+	})
+	wantTotal += 8
+	if got := CountDevMapInvocations(log); got != wantTotal {
+		t.Fatalf("after devcouncil_batch devmap invocations = %d, want %d", got, wantTotal)
+	}
+
+	// Malformed devcouncil_batch payloads must be skipped safely without panicking.
+	for idx, raw := range [][]byte{
+		[]byte(`"not-an-object"`),
+		[]byte(`null`),
+		[]byte(`{"calls":"not-a-list"}`),
+		[]byte(`{"calls":[123]}`),
+		[]byte(`{"calls":[{"tool":"devcouncil_exec_command","args":"not-an-object"}]}`),
+	} {
+		if _, err := log.Append(session.ToolCall, session.ToolCallData{
+			ID:        llm.CallID(fmt.Sprintf("c-bad-batch-%d", idx)),
+			Name:      "devcouncil_batch",
+			Arguments: raw,
+		}); err != nil {
+			t.Fatalf("append malformed batch %d: %v", idx, err)
+		}
+	}
+	if got := CountDevMapInvocations(log); got != wantTotal {
+		t.Fatalf("malformed devcouncil_batch changed count = %d, want %d", got, wantTotal)
+	}
 }
 
 func TestRunEpisodeDevMapFailClosed(t *testing.T) {

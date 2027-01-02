@@ -1355,10 +1355,13 @@ def evaluate_devmap_lift(cells, n_boot=10000):
         ex_on = sum(1 for r in on_rows if int(r.get("devmap_invocations") or 0) > 0)
         inv_off = sum(int(r.get("devmap_invocations") or 0) for r in off_rows)
 
+        continuous_degenerate = {
+            k for k in degenerate_metrics if k in ("wall_s_ratio", "tokens_ratio")
+        }
         gate_reasons = []
         if n_rep < 2:
             gate_reasons.append("insufficient_repeats")
-        if degenerate_metrics:
+        if continuous_degenerate:
             gate_reasons.append("identical_repeats_zero_variance")
         if inv_off > 0:
             gate_reasons.append("control_arm_contaminated")

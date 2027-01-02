@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "Unpack `devcouncil_batch` payloads in `CountDevMapInvocations` and `bench/mh/ergonomics.py` so batched DevMap and grep calls are counted consistently, decouple discrete `pass_rate_delta` degeneracy from continuous-metric noise-floor gate failures in `bench/compare.py`, and add approval-gated `allow_network_clone` preflight validation and `--allow-network-clone` wiring for Study 2 manifests in `bench/cloud_study.py`."
+}

@@ -221,6 +221,12 @@ def validate_approval(data: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(max_steps, int) or isinstance(max_steps, bool) or max_steps < 1:
         raise PreflightError(f"approval 'max_steps' must be an integer >= 1, got {max_steps!r}")
 
+    allow_network_clone = data.get("allow_network_clone", False)
+    if not isinstance(allow_network_clone, bool):
+        raise PreflightError(
+            f"approval 'allow_network_clone' must be a boolean, got {allow_network_clone!r}"
+        )
+
     normalized = {
         "schema_version": 1,
         "study": study,
@@ -232,6 +238,7 @@ def validate_approval(data: dict[str, Any]) -> dict[str, Any]:
         "per_run_cap_usd": per_run_cap_usd,
         "estimated_episode_usd": est_ep_usd,
         "max_steps": max_steps,
+        "allow_network_clone": allow_network_clone,
         "approved_by": approved_by.strip(),
         "approved_at": approved_at,
     }
@@ -346,6 +353,29 @@ def count_study_tasks(study: str, tasks_dir: Path, manifest_path: Path | None) -
     if not isinstance(tasks, list) or not tasks:
         raise PreflightError("manifest JSON must contain a non-empty 'tasks' list")
     return len(tasks)
+
+
+def manifest_repo_clone_tasks(manifest_path: Path) -> list[str]:
+    """Return names of manifest tasks that declare a non-empty repo.url."""
+    if not manifest_path.is_file():
+        raise PreflightError("Study 2 requires an existing --manifest file")
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise PreflightError(f"failed to read manifest JSON: {exc}") from exc
+    tasks = data.get("tasks") if isinstance(data, dict) else None
+    if not isinstance(tasks, list) or not tasks:
+        raise PreflightError("manifest JSON must contain a non-empty 'tasks' list")
+    clone_tasks: list[str] = []
+    for idx, task in enumerate(tasks):
+        if not isinstance(task, dict):
+            continue
+        repo = task.get("repo")
+        if isinstance(repo, dict):
+            url = repo.get("url")
+            if isinstance(url, str) and url.strip():
+                clone_tasks.append(str(task.get("name") or f"task[{idx}]"))
+    return clone_tasks
 
 
 def episode_cost_usd(row: dict[str, Any], provider: str) -> tuple[float, str]:
@@ -587,6 +617,8 @@ def build_cell_cmd(
     else:
         assert manifest_path is not None
         cmd.extend(["--manifest", str(manifest_path)])
+        if approval.get("allow_network_clone") is True:
+            cmd.append("--allow-network-clone")
         if cell_config == "devmap-off":
             cmd.extend(["--devmap-mode", "off"])
         else:
@@ -640,6 +672,7 @@ def emit_template_approval(
     }
     if study == "devmap-lift":
         template["manifest"] = manifest or "bench/manifests/<pinned-third-party-manifest>.json"
+        template["allow_network_clone"] = False
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(template, indent=2) + "\n", encoding="utf-8")
 
@@ -684,6 +717,13 @@ def run_study(args: argparse.Namespace) -> int:
         manifest_path = Path(raw_manifest)
         if not manifest_path.is_absolute():
             manifest_path = (REPO_ROOT / manifest_path).resolve()
+        clone_tasks = manifest_repo_clone_tasks(manifest_path)
+        if clone_tasks and approval.get("allow_network_clone") is not True:
+            raise PreflightError(
+                f"manifest {manifest_path.name} has {len(clone_tasks)} task(s) declaring repo.url "
+                f"(e.g. {clone_tasks[0]}); set \"allow_network_clone\": true in the signed owner "
+                "approval to authorize network clones"
+            )
         devmap_sha256 = (args.devmap_sha256 or "").strip()
         devmap_bin = verify_devmap_binary(args.devmap_bin or "", devmap_sha256)
         cell_configs = ("devmap-off", "devmap-on")
