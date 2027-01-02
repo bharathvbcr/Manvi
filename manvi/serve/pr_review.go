@@ -2166,6 +2166,9 @@ func buildPRDiffScopeSince(ctx context.Context, root, baseSHA, headSHA string, s
 	}
 	if incrementalFrom != "" && impactView.report.Status == PRDevMapImpactUsed {
 		for _, f := range impactView.callerFiles {
+			if policy.SecretPathSpelling(f) {
+				continue
+			}
 			if !targetSet[f] && slices.Contains(allFiles, f) {
 				targetSet[f] = true
 				impactView.report.WidenedFiles = append(impactView.report.WidenedFiles, f)

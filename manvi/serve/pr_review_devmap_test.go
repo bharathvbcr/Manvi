@@ -658,3 +658,64 @@ func TestPRReviewDevMapBenignNonSymbolKindCompleteness(t *testing.T) {
 		})
 	}
 }
+
+func TestPRReviewDevMapBlastFiltersSecretPathsEndToEnd(t *testing.T) {
+	repo, base, head1, _ := makeTestGitRepo(t)
+	raw, err := json.Marshal(map[string]any{
+		"change":        base + ".." + head1,
+		"complete":      true,
+		"changed_files": []any{map[string]any{"path": "a.go", "status": map[string]any{"kind": "modified"}}},
+		"repository":    map[string]any{"root": repo},
+		"seeds": []map[string]any{
+			{"file_path": "a.go", "qualified_name": "a.go::A", "distance": 0},
+			{"file_path": ".env", "qualified_name": ".env::SECRET_SEED", "distance": 0},
+		},
+		"impacted": []map[string]any{
+			{"file_path": "c.go", "qualified_name": "c.go::UsesA", "distance": 1, "confidence": 0.95},
+			{"file_path": "deploy/id_rsa", "qualified_name": "deploy/id_rsa::SecretCaller", "distance": 1, "confidence": 0.95},
+		},
+		"files": []map[string]any{
+			{"path": "c.go", "nearest_distance": 1},
+			{"path": ".env", "nearest_distance": 1},
+		},
+		"tests": []map[string]any{
+			{"path": "a_test.go", "distance": 1},
+			{"path": "certs/secret.pem", "distance": 1},
+		},
+		"unattributed": []any{},
+		"unavailable":  []any{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dm := &fakeBlastDevmap{data: string(raw)}
+	mod, calls := reviewModuleWith(t, func(context.Context, string) DevmapClient { return dm })
+
+	res := runReview(t, mod, PRReviewParams{CheckoutPath: repo, BaseSHA: base, HeadSHA: head1})
+	imp := res.DevMapImpact
+	if imp == nil || imp.Status != PRDevMapImpactUsed {
+		t.Fatalf("devmap_impact = %+v, want status used", imp)
+	}
+	if imp.Complete {
+		t.Errorf("devmap_impact.Complete = true, want false when secret blast entries are withheld")
+	}
+	if imp.CompletenessEnvelope == nil || !slices.Contains(imp.CompletenessEnvelope.DegradedReasons, "blast_secret_path_skipped") {
+		t.Errorf("CompletenessEnvelope = %+v, want blast_secret_path_skipped", imp.CompletenessEnvelope)
+	}
+	if imp.ChangedSymbols != (PRImpactCount{Shown: 1, Total: 1}) ||
+		imp.DirectCallers != (PRImpactCount{Shown: 1, Total: 1}) ||
+		imp.AffectedTests != (PRImpactCount{Shown: 1, Total: 1}) {
+		t.Errorf("devmap_impact counts = %+v, want 1/1 for changed, callers, and tests", imp)
+	}
+	prompt := promptOf(t, calls)
+	for _, leak := range []string{"SECRET_SEED", "SecretCaller", "deploy/id_rsa", "certs/secret.pem", ".env"} {
+		if strings.Contains(prompt, leak) {
+			t.Errorf("reviewer prompt leaked secret blast entry %q:\n%s", leak, prompt)
+		}
+	}
+	for _, want := range []string{"a.go::A", "c.go::UsesA", "a_test.go", "INCOMPLETE"} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("reviewer prompt missing %q:\n%s", want, prompt)
+		}
+	}
+}
