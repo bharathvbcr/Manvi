@@ -28,6 +28,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
+	"github.com/bharathvbcr/Manvi/manvi/internal/secretpath"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
@@ -2166,7 +2167,7 @@ func buildPRDiffScopeSince(ctx context.Context, root, baseSHA, headSHA string, s
 	}
 	if incrementalFrom != "" && impactView.report.Status == PRDevMapImpactUsed {
 		for _, f := range impactView.callerFiles {
-			if policy.SecretPathSpelling(f) {
+			if secretpath.IsSecret(f) {
 				continue
 			}
 			if !targetSet[f] && slices.Contains(allFiles, f) {

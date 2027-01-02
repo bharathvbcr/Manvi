@@ -465,9 +465,13 @@ func (r *ScheduleRunner) StopAll(ctx context.Context, wait time.Duration) (stopp
 		close(p.done)
 	}
 	cancelCtx := context.WithoutCancel(ctx)
-	for _, run := range runs {
+	for i, run := range runs {
 		if _, _, err := r.store.CancelSchedule(cancelCtx, run.sched.ID); err != nil && !errors.Is(err, sessstore.ErrScheduleNotFound) {
 			r.logf("cancel schedule %s during stop_all: %v", run.sched.ID, err)
+			if i < len(queued) {
+				// A queued run has no goroutine that records how it ended.
+				r.enqueuePendingStatus(run.sched.ID, sessstore.ScheduleCancelled, "")
+			}
 		}
 	}
 
@@ -1177,7 +1181,8 @@ func (r *ScheduleRunner) executeRun(run *activeScheduleRun) {
 		r.recordTerminalStatus(statusCtx, run.sched.ID, sessstore.ScheduleFailed, "no scheduled turn executor configured")
 		return
 	}
-	err := r.exec(run.ctx, run.sched, daemonApprover{runner: r, sched: run.sched})
+	execCtx := context.WithValue(run.ctx, turnSlotKey{}, &TurnSlot{runner: r, run: run})
+	err := r.exec(execCtx, run.sched, daemonApprover{runner: r, sched: run.sched})
 	if err != nil {
 		// Preserve cancelled status if explicitly cancelled.
 		cur, getErr := r.store.GetSchedule(statusCtx, run.sched.ID)
@@ -1188,6 +1193,46 @@ func (r *ScheduleRunner) executeRun(run *activeScheduleRun) {
 		return
 	}
 	r.recordTerminalStatus(statusCtx, run.sched.ID, sessstore.ScheduleCompleted, "")
+}
+
+type turnSlotKey struct{}
+
+// TurnSlot is the worker slot a scheduled turn runs in. An executor that has to
+// wait for something other than its own work, such as a terminal that holds the
+// session, gives the slot up so schedules of other sessions still run.
+type TurnSlot struct {
+	runner *ScheduleRunner
+	run    *activeScheduleRun
+	// yielded is set by Yield and cleared by Resume.
+	yielded atomic.Bool
+}
+
+// TurnSlotFrom is the slot of the scheduled turn ctx belongs to, or nil outside
+// a ScheduleRunner. Yield and Resume do nothing on nil.
+func TurnSlotFrom(ctx context.Context) *TurnSlot {
+	slot, _ := ctx.Value(turnSlotKey{}).(*TurnSlot)
+	return slot
+}
+
+// Yield gives the slot up until Resume.
+func (s *TurnSlot) Yield() {
+	if s != nil && s.run.holdingSlot.CompareAndSwap(true, false) {
+		s.yielded.Store(true)
+		s.runner.releaseSlot()
+	}
+}
+
+// Resume waits for a free slot if Yield gave this one up.
+func (s *TurnSlot) Resume(ctx context.Context) error {
+	if s == nil || !s.yielded.Load() {
+		return nil
+	}
+	if err := s.runner.acquireSlot(ctx); err != nil {
+		return err
+	}
+	s.yielded.Store(false)
+	s.run.holdingSlot.Store(true)
+	return nil
 }
 
 func (r *ScheduleRunner) removeQueuedLocked(target *activeScheduleRun) bool {

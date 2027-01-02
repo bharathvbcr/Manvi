@@ -1,0 +1,5 @@
+{
+  "kind": "fixed",
+  "consumers": ["waylode", "cli", "serve"],
+  "summary": "A scheduled turn that waits for a terminal to finish with its session no longer takes a scheduler worker, so wake-ups of other sessions still run; `serve.stop_all` retries the cancellation of a queued wake-up that the store refused; a supervised run is no longer ended when its supervisor answers late while a permission request is open; and PR review withholds DevMap symbols of secret paths spelled with Windows aliases, as it does their diffs."
+}

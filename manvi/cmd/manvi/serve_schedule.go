@@ -47,11 +47,17 @@ func executeScheduledSessionTurn(
 	if err != nil {
 		return err
 	}
-	unlock, err := lockSessionTurn(ctx, store.Dir(), sched.SessionID, nil)
+	// A terminal can hold the session for as long as its turn or an unanswered
+	// approval lasts. Wait for it without a worker slot.
+	slot := serve.TurnSlotFrom(ctx)
+	unlock, err := lockSessionTurn(ctx, store.Dir(), sched.SessionID, slot.Yield)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	if err := slot.Resume(ctx); err != nil {
+		return err
+	}
 
 	// A store of this turn's own: a Store remembers the generation it last saw
 	// per session, so one shared between turns cannot detect that another wrote.

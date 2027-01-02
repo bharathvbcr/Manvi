@@ -11,6 +11,7 @@ import (
 
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/Manvi/manvi/internal/secretpath"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -260,7 +261,7 @@ func (d prReviewToolDeps) writeReviewSymbol(ctx context.Context, b *strings.Buil
 	byFile := map[string][]string{}
 	shown, hiddenSecret := 0, 0
 	for _, e := range callers.Items {
-		if policy.SecretPathSpelling(e.SourceFile) || policy.SecretPathSpelling(extractPathFromSliceRef(e.SourceSymbol)) {
+		if secretpath.IsSecret(e.SourceFile) || secretpath.IsSecret(extractPathFromSliceRef(e.SourceSymbol)) {
 			hiddenSecret++
 			continue
 		}
@@ -306,7 +307,7 @@ func (d prReviewToolDeps) writeReviewSymbol(ctx context.Context, b *strings.Buil
 	}
 	var uses []string
 	for _, e := range def.Callees.Items {
-		if policy.SecretPathSpelling(e.TargetFile) || policy.SecretPathSpelling(extractPathFromSliceRef(e.TargetSymbol)) {
+		if secretpath.IsSecret(e.TargetFile) || secretpath.IsSecret(extractPathFromSliceRef(e.TargetSymbol)) {
 			hiddenSecret++
 			continue
 		}

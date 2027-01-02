@@ -14,6 +14,7 @@ import (
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
+	"github.com/bharathvbcr/Manvi/manvi/internal/secretpath"
 )
 
 // DevMap impact statuses reported in PRReviewResult.DevMapImpact. Every review
@@ -575,14 +576,14 @@ func refreshPRWorktreeIndexWithTimeout(ctx context.Context, r prReviewIndexRefre
 // isSecretBlastPath reports whether a DevMap blast file path or qualified
 // symbol name refers to a secret-bearing path under policy.SecretPathSpelling.
 func isSecretBlastPath(filePath, qualifiedName string) bool {
-	if filePath != "" && (policy.SecretPathSpelling(filePath) || policy.SecretPathSpelling(extractPathFromSliceRef(filePath))) {
+	if filePath != "" && (secretpath.IsSecret(filePath) || secretpath.IsSecret(extractPathFromSliceRef(filePath))) {
 		return true
 	}
 	if qualifiedName != "" {
-		if p := extractPathFromSliceRef(qualifiedName); p != "" && policy.SecretPathSpelling(p) {
+		if p := extractPathFromSliceRef(qualifiedName); p != "" && secretpath.IsSecret(p) {
 			return true
 		}
-		if prefix, _, ok := strings.Cut(qualifiedName, "::"); ok && prefix != "" && policy.SecretPathSpelling(prefix) {
+		if prefix, _, ok := strings.Cut(qualifiedName, "::"); ok && prefix != "" && secretpath.IsSecret(prefix) {
 			return true
 		}
 	}

@@ -971,6 +971,23 @@ func (c *ShimClient) Next(ctx context.Context) (codingagent.Event, error) {
 	}
 }
 
+// shimReplySlack is how long past the caller's deadline a reply may still come.
+// The shim answers at the deadline, so this only has to notice a dead one.
+const shimReplySlack = 2 * time.Second
+
+// nextDeadline is ctx's deadline error when err is the socket timeout that
+// pollNext set from it. A caller that polls in slices must read that as "no
+// event yet" and not as a broken shim; lastSeq has not moved, so nothing is lost.
+func nextDeadline(ctx context.Context, err error) error {
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		return err
+	}
+	if dl, ok := ctx.Deadline(); ok && !time.Now().Before(dl) {
+		return context.DeadlineExceeded
+	}
+	return err
+}
+
 func (c *ShimClient) pollNext(ctx context.Context) (*shimBufferedEvent, bool, error) {
 	c.nextMu.Lock()
 	defer c.nextMu.Unlock()
@@ -993,7 +1010,7 @@ func (c *ShimClient) pollNext(ctx context.Context) (*shimBufferedEvent, bool, er
 		if rem < waitMS {
 			waitMS = rem
 		}
-		_ = c.nextConn.SetDeadline(dl.Add(50 * time.Millisecond))
+		_ = c.nextConn.SetDeadline(dl.Add(shimReplySlack))
 		defer func() {
 			if c.nextConn != nil {
 				_ = c.nextConn.SetDeadline(time.Time{})
@@ -1008,12 +1025,12 @@ func (c *ShimClient) pollNext(ctx context.Context) (*shimBufferedEvent, bool, er
 	}
 	if err := c.nextEnc.Encode(req); err != nil {
 		c.resetNextLocked()
-		return nil, false, err
+		return nil, false, nextDeadline(ctx, err)
 	}
 	line, err := readBoundedLine(c.nextRd, shimMaxLineBytes)
 	if err != nil {
 		c.resetNextLocked()
-		return nil, false, err
+		return nil, false, nextDeadline(ctx, err)
 	}
 	var resp shimResponse
 	if err := json.Unmarshal(line, &resp); err != nil {
