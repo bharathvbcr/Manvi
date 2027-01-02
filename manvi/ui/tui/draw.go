@@ -21,6 +21,8 @@ func (a *App) Draw(b *render.Buffer) render.Rect {
 		}
 	}
 
+	modalOpen := (a.overlay != nil && a.overlay.Kind != OverlayComplete) || a.inspectorModalOpen()
+
 	var caret render.Rect
 	switch {
 	case a.mode == ModeDashboard:
@@ -31,6 +33,7 @@ func (a *App) Draw(b *render.Buffer) render.Rect {
 			active = v.ID
 		}
 		a.dashboard.now = a.clock
+		a.dashboard.modalOpen = modalOpen
 		a.dashboard.Draw(b, full, a.Theme, a.views, active, a.tick, a.fxOn())
 	case a.Current() != nil:
 		area := full
@@ -47,7 +50,7 @@ func (a *App) Draw(b *render.Buffer) render.Rect {
 			a.tabRow = render.Rect{}
 		}
 		v.Status.TabBarVisible = len(a.tabs) > 0
-		v.modalOpen = a.overlay != nil && a.overlay.Kind != OverlayComplete
+		v.modalOpen = modalOpen
 		caret = v.Draw(b, area, a.Theme, a.tick, a.series.Values(), a.fxOn())
 	default:
 		a.tabs = nil
