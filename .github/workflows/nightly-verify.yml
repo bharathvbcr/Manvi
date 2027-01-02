@@ -415,3 +415,97 @@ jobs:
           MANVI_RUN_ATTEMPT: ${{ github.run_attempt }}
           CONSUMER_GATE_TIMEOUT_SECONDS: "3900"
         run: bash scripts/release-consumer-gate.sh
+
+  # Nightly host-plane black-box fault soak & current-release comparison on
+  # Linux and macOS. Compares recovery latency, orphan counts, and long-run
+  # RSS/FD growth of HEAD against the current release binary.
+  fault-soak:
+    name: host-plane fault soak (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      MANVI_REQUIRE_MODULE_PINS: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Module replacements
+        run: bash scripts/fetch-modules.sh
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: manvi/go.mod
+          cache: false
+
+      - name: Build candidate and baseline release binaries
+        id: build-bins
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cand_bin="${{ runner.temp }}/manvi-candidate"
+          base_bin="${{ runner.temp }}/manvi-baseline"
+          (cd manvi && CGO_ENABLED=0 go build -ldflags "-X main.stampedVersion=nightly-head" -o "$cand_bin" ./cmd/manvi)
+          test -x "$cand_bin"
+
+          goos="$(go env GOOS)"
+          goarch="$(go env GOARCH)"
+          latest_tag="$(git tag --list 'v*.*.*' --sort=-v:refname | head -n 1)"
+          if [[ -n "$latest_tag" ]]; then
+            asset="manvi-${latest_tag}-${goos}-${goarch}"
+            if gh release download "$latest_tag" --repo "${{ github.repository }}" --pattern "$asset" --output "$base_bin" 2>/dev/null; then
+              chmod +x "$base_bin"
+              echo "Downloaded baseline release binary: $asset"
+            else
+              echo "Release asset $asset not available; building baseline from tag $latest_tag"
+              base_src="${{ runner.temp }}/manvi-baseline-src"
+              rm -rf "$base_src"
+              git worktree add --detach "$base_src" "$latest_tag"
+              (cd "$base_src/manvi" && CGO_ENABLED=0 go build -ldflags "-X main.stampedVersion=${latest_tag}" -o "$base_bin" ./cmd/manvi)
+              git worktree remove --force "$base_src"
+            fi
+          else
+            echo "No v*.*.* release tag found; comparing candidate against itself"
+            cp "$cand_bin" "$base_bin"
+          fi
+          test -x "$base_bin"
+          {
+            echo "candidate=$cand_bin"
+            echo "baseline=$base_bin"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Run host-plane fault soak and baseline comparison
+        run: |
+          python3 scripts/host_plane_fault_harness.py "${{ steps.build-bins.outputs.candidate }}" \
+            --baseline-binary "${{ steps.build-bins.outputs.baseline }}" \
+            --mode soak \
+            --soak-seconds 120 \
+            --budgets scripts/fault-harness-budgets.env \
+            --json-out "${{ runner.temp }}/fault-soak-report.json" \
+            --summary-out "${{ runner.temp }}/fault-soak-summary.md"
+
+      - name: Publish fault soak summary
+        if: always()
+        run: |
+          if [ -s "$RUNNER_TEMP/fault-soak-summary.md" ]; then
+            cat "$RUNNER_TEMP/fault-soak-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Host-plane fault soak produced no summary." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload fault soak report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fault-soak-report-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/fault-soak-report.json
+            ${{ runner.temp }}/fault-soak-summary.md
+          if-no-files-found: ignore
+          retention-days: 14

@@ -37,3 +37,18 @@ if grep -n 'is not installed' "$log"; then
 fi
 echo "No analysis tool was missing."
 node "$here/check-verify-gaps.mjs" "$log" "$os" "$mode" "$leg"
+
+# On supported Unix runners, the go-test leg must execute the black-box
+# host-plane fault harness rather than silently skipping or degrading it.
+if [[ "$mode" == "default" && "$leg" == "go-test" ]]; then
+  case "$os" in
+    ubuntu-latest|macos-latest)
+      if ! grep -qF 'covered: host-plane black-box fault harness' "$log"; then
+        echo >&2
+        echo "Host-plane black-box fault harness did not report coverage on $os ($leg)." >&2
+        echo "Ensure the fault suite ran on this supported leg without silently skipping or degrading to NOT COVERED." >&2
+        exit 1
+      fi
+      ;;
+  esac
+fi
