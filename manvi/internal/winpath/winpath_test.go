@@ -421,3 +421,31 @@ func TestIsUNCOrDevicePath(t *testing.T) {
 		}
 	}
 }
+
+func TestStripPathADSAndTrailing(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"id_rsa.", "id_rsa"},
+		{"server.pem.", "server.pem"},
+		{"secrets./token", "secrets/token"},
+		{".aws /credentials", ".aws/credentials"},
+		{"id_rsa.::$DATA", "id_rsa"},
+		{`secrets.\token.`, "secrets/token"},
+		{`.aws \credentials `, ".aws/credentials"},
+		{"a/id_rsa.::$DATA", "a/id_rsa"},
+		{"b/.aws /credentials", "b/.aws/credentials"},
+		{"./.env.", "./.env"},
+		{"../id_rsa.", "../id_rsa"},
+		{`C:\Users\alice\.ssh.\id_rsa.`, "C:/Users/alice/.ssh/id_rsa"},
+		{"pkg/foo.go", "pkg/foo.go"},
+		{".github/workflows/verify.yml", ".github/workflows/verify.yml"},
+	}
+	for _, tc := range tests {
+		if got := StripPathADSAndTrailing(tc.in); got != tc.want {
+			t.Errorf("StripPathADSAndTrailing(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

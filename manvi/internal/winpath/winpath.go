@@ -165,6 +165,28 @@ func segmentNeedsTrim(seg string) bool {
 	return last == '.' || last == ' '
 }
 
+// StripPathADSAndTrailing normalizes backslashes to forward slashes and strips
+// any NTFS Alternate Data Stream suffix and trailing dots or ASCII spaces from
+// each slash-separated path segment using StripADSAndTrailing. Empty segments,
+// ".", "..", and a leading Windows drive prefix (e.g. "C:") are preserved.
+func StripPathADSAndTrailing(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	normalized := strings.ReplaceAll(raw, `\`, "/")
+	parts := strings.Split(normalized, "/")
+	for i, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			continue
+		}
+		if i == 0 && len(parts) > 1 && IsDrivePrefix(part) {
+			continue
+		}
+		parts[i] = StripADSAndTrailing(part)
+	}
+	return strings.Join(parts, "/")
+}
+
 // ValidateComponent reports an error if a single non-empty path component
 // uses Windows path-aliasing forms: trailing dots, trailing spaces/whitespace,
 // colons (NTFS Alternate Data Streams), or Windows reserved device names.

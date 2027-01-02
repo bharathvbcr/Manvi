@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/Manvi/manvi/internal/secretpath"
 )
 
 // Why a changed file was not shown to the reviewers, or not in full.
@@ -153,8 +154,11 @@ func headerPathName(header string) string {
 // the contents of credential files that hold nothing it would recognise.
 func prWithholdSecretSections(files []prDiffFile) ([]prDiffFile, []PRFileOmission) {
 	refuse := func(name string) string {
-		if policy.SecretPathSpelling(name) {
+		switch secretpath.Classify(name) {
+		case secretpath.Secret:
 			return policy.WithheldSecretPath
+		case secretpath.UnsafeWindowsPath:
+			return PROmitUnsafePath
 		}
 		return ""
 	}
