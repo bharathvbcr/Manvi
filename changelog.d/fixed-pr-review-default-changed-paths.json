@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Pull request review: default verification now collects changed file paths whenever affected tests are enabled, so Rust pull requests run changed-crate tests, Cargo workspace dependents, and excluded-crate checks without requiring the experimental affected-tests gate."
+}
