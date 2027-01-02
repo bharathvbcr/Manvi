@@ -738,9 +738,20 @@ func parseBindMountSpec(mount string) (src, dst string, readonly bool) {
 	}
 	dst = parts[idx]
 	if idx+1 < len(parts) {
+		if len(parts) > idx+2 {
+			// Unexpected extra colon-delimited segments after the options field
+			// (e.g. <host>:/workspace:ro:rw): fail closed as writable so
+			// ValidateContainerMounts never skips git boundary checks or trusts
+			// the mount as a read-only overlay.
+			return src, dst, false
+		}
 		opts := strings.Split(parts[idx+1], ",")
 		for _, o := range opts {
-			if strings.EqualFold(strings.TrimSpace(o), "ro") || strings.EqualFold(strings.TrimSpace(o), "readonly") {
+			opt := strings.TrimSpace(o)
+			if strings.EqualFold(opt, "rw") || strings.EqualFold(opt, "readwrite") {
+				return src, dst, false
+			}
+			if strings.EqualFold(opt, "ro") || strings.EqualFold(opt, "readonly") {
 				readonly = true
 			}
 		}
@@ -886,6 +897,51 @@ func hasUnsafeMountSeparator(p string) bool {
 	return false
 }
 
+// validateContainerWorkspaceFolder validates an explicit container workspace
+// folder path against control characters, OCI mount option separators (',' and
+// ':'), parent-directory traversal ('..'), non-absolute paths, root '/', and
+// reserved container runtime paths.
+func validateContainerWorkspaceFolder(raw string) (string, error) {
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("sandbox: container workspaceFolder %q contains invalid control characters", raw)
+		}
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("sandbox: container workspaceFolder %q must not be empty", raw)
+	}
+	if strings.ContainsAny(trimmed, ",:") {
+		return "", fmt.Errorf("sandbox: container workspaceFolder %q contains invalid mount separator", raw)
+	}
+	if !strings.HasPrefix(trimmed, "/") {
+		return "", fmt.Errorf("sandbox: container workspaceFolder %q must be an absolute POSIX path", raw)
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("sandbox: container workspaceFolder %q must not contain '..' path segments", raw)
+		}
+	}
+	cleaned := path.Clean(trimmed)
+	if !strings.HasPrefix(cleaned, "/") || cleaned == "/" {
+		return "", fmt.Errorf("sandbox: container workspaceFolder %q must not be root '/'", raw)
+	}
+	reservedPaths := []string{
+		"/run/manvi-proxy",
+		"/proc",
+		"/sys",
+		"/dev",
+		"/etc",
+		"/run",
+	}
+	for _, reserved := range reservedPaths {
+		if isPOSIXPathWithin(cleaned, reserved) || isPOSIXPathWithin(reserved, cleaned) {
+			return "", fmt.Errorf("sandbox: container workspaceFolder %q overlaps reserved container path %q", raw, reserved)
+		}
+	}
+	return cleaned, nil
+}
+
 // planContainerMounts canonicalizes spec.WorktreeRoot and spec.WritableRoots,
 // collapses worktree subdirectories (and symlink aliases) into the worktree
 // root, deduplicates nested extra writable roots, and rejects parent-directory
@@ -898,11 +954,14 @@ func planContainerMounts(spec ContainerSpec) (*containerMountPlan, error) {
 	cleanWorktree := filepath.Clean(rawWorktree)
 	canonWorktree := resolveExistingPrefix(cleanWorktree)
 
-	workspaceFolder := strings.TrimSpace(spec.WorkspaceFolder)
-	if workspaceFolder == "" {
-		workspaceFolder = "/workspace"
+	workspaceFolder := "/workspace"
+	if spec.WorkspaceFolder != "" {
+		validated, err := validateContainerWorkspaceFolder(spec.WorkspaceFolder)
+		if err != nil {
+			return nil, err
+		}
+		workspaceFolder = validated
 	}
-	workspaceFolder = path.Clean(workspaceFolder)
 
 	stagingActive := strings.TrimSpace(spec.stagedWorktreeRoot) != ""
 	wsMountSource := cleanWorktree
