@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "waylode",
+    "serve"
+  ],
+  "summary": "Hardened the source-parity CI gate to check out WayLode, compare packages/shared-contracts/serve.ops.schema.json fail-closed under --require-waylode, verify Manvi's schema-versions/v1.json and devmap.mcp.schema.json mirrors against DevCouncil, and run unit contract tests."
+}
