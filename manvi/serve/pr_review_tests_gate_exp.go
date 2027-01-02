@@ -27,23 +27,13 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
-// affectedTestsGateEnv turns on the prototype of
-// docs/research/affected-tests-gate.md. Off by default. With it on:
-//
-//   - a changed Rust or Go file selects its whole crate or package and every one
-//     that depends on it, read from the manifests and imports, beside whatever
-//     the DevMap blast reached;
-//   - an empty Python or TypeScript selection, or one over the path cap, runs the
-//     project's whole suite instead of nothing;
-//   - the sandboxed command gets a private in-memory copy of the checkout, at the
-//     checkout's own path, and build caches in the sandbox's private /tmp. An
-//     auto-fix's files are shown at the path of the reviewed checkout, where the
-//     dependencies are installed. Nothing it writes reaches the host. Only
-//     bubblewrap can do this; elsewhere the tests are reported as not run;
-//   - an auto-fix is verified only when a test command ran and passed.
-const affectedTestsGateEnv = "MANVI_EXP_AFFECTED_TESTS_GATE"
+// affectedTestsGateTestOverride is only set by unit tests and the gatereplay
+// benchmark harness. The affected-tests-gate study closed as "drop" in
+// docs/research/2027-01-01-affected-tests-gate-round2-results.md, so the
+// experimental gate is permanently off in production.
+var affectedTestsGateTestOverride bool
 
-func affectedTestsGateOn() bool { return os.Getenv(affectedTestsGateEnv) == "1" }
+func affectedTestsGateOn() bool { return affectedTestsGateTestOverride }
 
 // affectedTestsGateScratch is inside the sandbox's own /tmp, never the host's.
 const affectedTestsGateScratch = "/tmp/manvi-affected-tests"

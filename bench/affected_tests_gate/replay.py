@@ -47,10 +47,16 @@ LIMIT_S = 300
 CARGO = ("cargo", "test")
 
 _corpus, _sh = oracle.corpus, oracle.sh
+CORPUS_PATH = HERE / "corpus.json"
+
+
+def set_corpus(path):
+    global CORPUS_PATH
+    CORPUS_PATH = pathlib.Path(path).resolve()
 
 
 def corpus():
-    return {**_corpus(), **{r["name"]: r for r in json.loads((HERE / "corpus.json").read_text())["repositories"]}}
+    return {**_corpus(), **{r["name"]: r for r in json.loads(CORPUS_PATH.read_text())["repositories"]}}
 
 
 def sh(argv, cwd, *a, **k):
@@ -82,12 +88,47 @@ def finish_go(root, repo, first, clean_tests, limit=180):
         oracle.run_go = run_go
 
 
+def run_rust(root, repo, only):
+    """Support both legacy target/*/deps/<bin> and Cargo's target/*/build/.../out/<bin> paths."""
+    kinds = ["--workspace", "--lib", "--bins", "--tests"]
+    rc, out, late = sh(["cargo", "test", *kinds, "--no-run", "--message-format=json"], root, timeout=240)
+    if late:
+        return oracle.Result("timeout")
+    if rc:
+        r = oracle.Result("build_error" if '"level":"error"' in out else "crash")
+        r.note = out[-300:]
+        return r
+    source = {}
+    for line in out.splitlines():
+        if line.startswith("{"):
+            m = json.loads(line)
+            if m.get("executable") and m.get("profile", {}).get("test"):
+                source[os.path.basename(m["executable"])] = os.path.relpath(m["target"]["src_path"], root)
+    rc, out, late = sh(["cargo", "test", *kinds, "--no-fail-fast"], root, memory=1)
+    if late:
+        return oracle.Result("timeout")
+    r, target = oracle.Result("ok"), None
+    for line in out.splitlines():
+        m = re.match(r"\s+Running (?:unittests )?\S+ \(\S*/(?:deps|out)/([^)]+)\)", line)
+        if m:
+            target = source.get(m.group(1))
+            continue
+        m = re.match(r"test (\S+)(?: - should panic)? \.\.\. (ok|FAILED)", line)
+        if m and target:
+            r.add(oracle.rust_file(root, target, m.group(1)), m.group(1), m.group(2) == "ok")
+    if not r.files:
+        r.status, r.note = "crash", out[-400:]
+    return r
+
+
 _finish_go = oracle.finish_go
 oracle.corpus, oracle.sh, oracle.finish_go = corpus, sh, finish_go
+oracle.run_rust = run_rust
+oracle.RUN["rust"] = run_rust
 
 
 def split_of(repo):
-    return "held_out" if repo["name"] in {r["name"] for r in json.loads((HERE / "corpus.json").read_text())["repositories"]} else "tuning"
+    return "held_out" if repo["name"] in {r["name"] for r in json.loads(CORPUS_PATH.read_text())["repositories"]} else "tuning"
 
 
 def git(root, *args, **k):
@@ -105,7 +146,7 @@ def setup():
                     subprocess.run(["cp", "-a", str(EARLIER / sub), str(WORK / sub)], check=True)
                 else:
                     (WORK / sub).symlink_to(EARLIER / sub)
-        if split_of(repo) == "tuning" and not (WORK / "data" / name).exists():
+        if split_of(repo) == "tuning" and (EARLIER / "data" / name).exists() and not (WORK / "data" / name).exists():
             (WORK / "data" / name).mkdir()
             for f in (EARLIER / "data" / name).iterdir():
                 if f.name in ("clean.json", "faults.json") or f.name.startswith("truth-"):
@@ -197,7 +238,8 @@ def run_env(repo, root):
     for k in ("ATG_JOB", "ATG_ANSWER"):
         e.pop(k, None)
     if repo["language"] == "python":
-        e["PATH"] = f"{WORK}/venv-{repo['name']}/bin:{e['PATH']}"
+        venv = (WORK / f"venv-{repo['name']}").resolve()
+        e["PATH"] = f"{venv}/bin:{e['PATH']}"
         e["PYTHONPATH"] = f"{root}/src"
     return e
 
@@ -561,6 +603,7 @@ def gates(repo, limit=None, only=None):
     todo = [c for c in changes(repo) if c["id"] not in done and (only is None or c["id"] in only)][:limit]
     if package and any(c["execute"] for c in todo):      # warm the build, so the first change is not charged for it
         execute(package.argv([p for c in todo for p in edit(c, root)]), root, env)
+        git(root, "reset", "-q", "--hard", pin)
     sandbox = Sandbox(repo, root, scratch, env) if any(c["execute"] for c in todo) else None
     for c in todo:
         t = time.time()
@@ -664,11 +707,13 @@ def command_key(run, root):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["setup", "prepare", "truth", "harmless", "gates", "clean", "prototype"])
+    ap.add_argument("--corpus", default=str(HERE / "corpus.json"))
     ap.add_argument("--repo")
     ap.add_argument("--shard", default="0/1")
     ap.add_argument("--limit", type=int)
     ap.add_argument("--only")
     a = ap.parse_args()
+    set_corpus(a.corpus)
     if a.cmd == "setup":
         return setup()
     repo = corpus()[a.repo]

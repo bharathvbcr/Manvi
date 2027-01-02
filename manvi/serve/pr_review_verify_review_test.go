@@ -30,7 +30,7 @@ func TestAffectedTestsThatRanNothingAreNotRun(t *testing.T) {
 	if _, err := exec.LookPath("cargo"); err != nil {
 		t.Skip("cargo not on PATH")
 	}
-	t.Setenv(affectedTestsGateEnv, "")
+	setAffectedTestsGateForTest(t, false)
 	root := t.TempDir()
 	writeVerifyFixture(t, root, "Cargo.toml", "[workspace]\nmembers = [\"core\"]\nresolver = \"2\"\n")
 	writeVerifyFixture(t, root, "core/Cargo.toml", "[package]\nname = \"core1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
@@ -103,7 +103,7 @@ func TestRequiredChecksSeeIgnoredBuildOutputs(t *testing.T) {
 	if sandbox.ProbeHostContainment(t.Context()).Backend != sandbox.ContainmentBackendBwrap {
 		t.Skip("needs bubblewrap")
 	}
-	t.Setenv(affectedTestsGateEnv, "")
+	setAffectedTestsGateForTest(t, false)
 	root := builtCheckout(t)
 	check := func(name, script string) PRVerificationCheck {
 		t.Helper()
@@ -158,7 +158,7 @@ func TestRequiredCargoCheckBuildsBesideAReadOnlyTarget(t *testing.T) {
 	if sandbox.ProbeHostContainment(t.Context()).Backend != sandbox.ContainmentBackendBwrap {
 		t.Skip("needs bubblewrap")
 	}
-	t.Setenv(affectedTestsGateEnv, "")
+	setAffectedTestsGateForTest(t, false)
 	root := builtCheckout(t)
 	writeVerifyFixture(t, root, "target/dep/.git/HEAD", "x") // so it is mounted, not copied
 	res := requiredCheckRunnerForRoot(root)(t.Context(), root, []string{"sh", "-c", `! touch target/x 2>/dev/null && mkdir -p "$CARGO_TARGET_DIR" && touch "$CARGO_TARGET_DIR/x"`}, time.Minute)

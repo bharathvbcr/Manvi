@@ -879,7 +879,7 @@ core-alias = { package = "core", path = "crates/core" }
 // DevMap names a test in a crate the changed crate's workspace does not hold. It
 // is run by itself, or reported; it is never left out without a word.
 func TestAffectedTestInACrateOutsideTheWorkspaceIsNotDropped(t *testing.T) {
-	t.Setenv(affectedTestsGateEnv, "")
+	setAffectedTestsGateForTest(t, false)
 	root := t.TempDir()
 	writeVerifyFixture(t, root, "Cargo.toml", "[workspace]\nmembers = [\"core\"]\nexclude = [\"ext\"]\n")
 	writeVerifyFixture(t, root, "core/Cargo.toml", crateManifest("core1", ""))

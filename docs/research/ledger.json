@@ -41,10 +41,11 @@
       "repository": "Manvi",
       "flag_name": "MANVI_EXP_AFFECTED_TESTS_GATE",
       "flag_kind": "env",
-      "status": "iterate",
+      "status": "drop",
       "hypothesis_summary": "On held-out external repositories, dctestselect, Manvi's affected-tests check and Manvi's auto-fix verification each pass at most 5% of changes known to break the suite and fail at most 2% of harmless ones, and the changed package plus its dependents, chosen without DevMap, does not match them on both misses and tests run.",
       "owning_loop": "manvi-verify",
-      "study_path": "docs/research/affected-tests-gate.md"
+      "study_path": "docs/research/affected-tests-gate.md",
+      "migration_notes": "Round-2 fail-closed replay on 5 unseen repositories (anstyle, zoxide, cobra, zerolog, structlog; bench/affected_tests_gate/corpus-round2.json) refuted H2 (26.0% tests_prototype and 22.0% fix_prototype harmless false-alarm rates vs <=2% threshold; >=12% in every leave-one-out subset). Closed as drop in docs/research/2027-01-01-affected-tests-gate-round2-results.md and retired MANVI_EXP_AFFECTED_TESTS_GATE from production code; frozen round-1 record docs/research/affected-tests-gate.md and bench/affected_tests_gate/corpus.json remain untouched."
     },
     {
       "study_id": "review-dependent-code",
