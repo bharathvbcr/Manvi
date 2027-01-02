@@ -1,0 +1,5 @@
+{
+  "kind": "fixed",
+  "consumers": ["serve"],
+  "summary": "Bumped the pinned `DevCouncil/backend/go_orchestrator` module so signed single-use Ed25519 `api_mutation` approval tickets authorize strictly scoped `gh api --method POST repos/{owner}/{repo}/pulls/{number}/reviews --input -` PR review calls alongside plain `gh pr` verbs while keeping all other `gh api` endpoints and ticketless writes hard-blocked."
+}
