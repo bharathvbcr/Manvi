@@ -793,6 +793,9 @@ func (r *subAgentRunner) prepareWithEffort(ctx context.Context, cfg *subAgentCon
 	// request is built from — the parent would find the child's tool results
 	// answering calls it never made.
 	log := newSessionLog()
+	if cfg.guard != nil {
+		log = newGuardedSessionLog()
+	}
 	if cfg.sink != nil {
 		log.Observe(forwardChildEvents(cfg.sink, req.Label))
 	}
