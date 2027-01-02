@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -913,4 +914,256 @@ func TestAffectedTestInACrateOutsideTheWorkspaceIsNotDropped(t *testing.T) {
 	if c := got["affected_tests:unsupported"]; c.Status != PRCheckNotRun || !slices.Equal(c.Targets, []string{"stray/tests/t.rs"}) {
 		t.Errorf("a crate that is neither member nor excluded: %+v", c)
 	}
+}
+
+func TestRunPRReviewCollectsChangedPathsForDefaultVerification(t *testing.T) {
+	t.Setenv(affectedTestsGateEnv, "")
+	if affectedTestsGateOn() {
+		t.Fatal("affectedTestsGateOn() must be false when env var is unset")
+	}
+
+	initRepo := func(t *testing.T, baseFiles, headFiles map[string]string) (root, baseSHA, headSHA string) {
+		t.Helper()
+		var err error
+		root, err = filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		gitOut := func(args ...string) string {
+			t.Helper()
+			out, err := exec.CommandContext(t.Context(), "git", append([]string{"-C", root, "-c", "user.name=t", "-c", "user.email=t@t"}, args...)...).CombinedOutput() //nolint:gosec // G204: literal git; test arguments
+			if err != nil {
+				t.Fatalf("git %v: %v %s", args, err, out)
+			}
+			return strings.TrimSpace(string(out))
+		}
+		commit := func(msg string, files map[string]string) string {
+			for rel, content := range files {
+				writeVerifyFixture(t, root, rel, content)
+			}
+			gitOut("add", "-A")
+			gitOut("commit", "-qm", msg)
+			return gitOut("rev-parse", "HEAD")
+		}
+		gitOut("init", "-q")
+		baseSHA = commit("base", baseFiles)
+		headSHA = commit("head", headFiles)
+		return root, baseSHA, headSHA
+	}
+
+	runReview := func(
+		t *testing.T,
+		root, baseSHA, headSHA string,
+		blastTests []string,
+		runAffected *bool,
+		runner PRVerifyCmdRunner,
+	) PRReviewResult {
+		t.Helper()
+		dm := &countingPRDevmapClient{
+			blastJSON: blastFixture{
+				root:     root,
+				since:    baseSHA,
+				head:     headSHA,
+				complete: true,
+				tests:    blastTests,
+			}.json(t),
+		}
+		mod, calls := newFakeBedrockModule(t, `{"summary":"ok","findings":[]}`, nil)
+		mod.Deps.Devmap = func(context.Context, string) DevmapClient { return dm }
+		mod.Deps.AllowVerificationExec = true
+		mod.Deps.RunVerificationCmd = runner
+		res, rpcErr := mod.RunPRReview(t.Context(), PRReviewParams{
+			CheckoutPath:      root,
+			BaseSHA:           baseSHA,
+			HeadSHA:           headSHA,
+			DisableDevCouncil: false,
+			RunAffectedTests:  runAffected,
+			LappiMode:         PRTriageModeLocalOnly,
+			BudgetEnvelope:    PRReviewBudgetEnvelope{MaxSpendNanoUSD: 1},
+		})
+		if rpcErr != nil {
+			t.Fatalf("RunPRReview failed: %+v", rpcErr)
+		}
+		if len(*calls) != 0 {
+			t.Fatalf("local-only review unexpectedly invoked model %d time(s)", len(*calls))
+		}
+		return res
+	}
+
+	on := true
+	off := false
+
+	t.Run("rust_workspace_zero_devmap_paths_runs_changed_crate_and_dependents", func(t *testing.T) {
+		root, baseSHA, headSHA := initRepo(t, map[string]string{
+			"Cargo.toml":                        "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"examples/demo_trycmd\"]\n",
+			"Cargo.lock":                        "# lockfile\n",
+			"crates/core/Cargo.toml":            "[package]\nname = \"core\"\nversion = \"0.1.0\"\n",
+			"crates/core/src/lib.rs":            "pub fn core() -> i32 { 1 }\n",
+			"crates/mid/Cargo.toml":             "[package]\nname = \"mid\"\nversion = \"0.1.0\"\n[dependencies]\ncore = { path = \"../core\" }\n",
+			"crates/mid/src/lib.rs":             "pub fn mid() -> i32 { core::core() }\n",
+			"crates/cli/Cargo.toml":             "[package]\nname = \"cli\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+			"crates/cli/src/main.rs":            "fn main() { let _ = mid::mid(); }\n",
+			"crates/other/Cargo.toml":           "[package]\nname = \"other\"\nversion = \"0.1.0\"\n",
+			"crates/other/src/lib.rs":           "pub fn other() {}\n",
+			"examples/demo_trycmd/Cargo.toml":   "[package]\nname = \"demo_trycmd\"\nversion = \"0.1.0\"\n[dependencies]\ncore = { path = \"../../crates/core\" }\n",
+			"examples/demo_trycmd/tests/cli.rs": "#[test] fn demo() {}\n",
+		}, map[string]string{
+			"crates/core/src/lib.rs": "pub fn core() -> i32 { 2 }\n",
+		})
+
+		var ran [][]string
+		res := runReview(t, root, baseSHA, headSHA, nil, &on, func(_ context.Context, _ string, argv []string, _ time.Duration) PRVerifyCmdResult {
+			ran = append(ran, append([]string(nil), argv...))
+			return PRVerifyCmdResult{ExitCode: 0, Output: "ok"}
+		})
+
+		if len(ran) != 1 {
+			t.Fatalf("expected 1 cargo test command, got %v (checks=%+v)", ran, res.Verification.Checks)
+		}
+		want := []string{"cargo", "test", "--locked", "-p", "cli", "-p", "core", "-p", "mid"}
+		if !slices.Equal(ran[0], want) {
+			t.Fatalf("cargo argv = %v, want %v", ran[0], want)
+		}
+		var sawPassed bool
+		for _, c := range res.Verification.Checks {
+			if c.Name == "affected_tests:rust" && c.Status == PRCheckPassed {
+				sawPassed = true
+			}
+			if c.Name == "affected_tests" && c.Status == PRCheckNotRun {
+				t.Fatalf("unexpected affected_tests not_run check: %+v", c)
+			}
+		}
+		if !sawPassed {
+			t.Fatalf("expected affected_tests:rust passed check, got %+v", res.Verification.Checks)
+		}
+	})
+
+	t.Run("rust_workspace_excluded_and_stray_crates", func(t *testing.T) {
+		root, baseSHA, headSHA := initRepo(t, map[string]string{
+			"Cargo.toml":       "[workspace]\nmembers = [\"core\"]\nexclude = [\"ext\"]\n",
+			"core/Cargo.toml":  crateManifest("core1", ""),
+			"core/src/lib.rs":  "pub fn v() -> i32 { 1 }\n",
+			"ext/Cargo.toml":   crateManifest("ext", "[dependencies]\ncore1 = { path = \"../core\" }\n"),
+			"ext/tests/t.rs":   "#[test] fn t() {}\n",
+			"stray/Cargo.toml": crateManifest("stray", "[dependencies]\ncore1 = { path = \"../core\" }\n"),
+			"stray/tests/t.rs": "#[test] fn t() {}\n",
+		}, map[string]string{
+			"core/src/lib.rs": "pub fn v() -> i32 { 2 }\n",
+		})
+
+		var ran []string
+		res := runReview(t, root, baseSHA, headSHA, []string{"ext/tests/t.rs", "stray/tests/t.rs"}, &on, func(_ context.Context, dir string, argv []string, _ time.Duration) PRVerifyCmdResult {
+			rel, err := filepath.Rel(root, dir)
+			if err != nil {
+				t.Error(err)
+			}
+			ran = append(ran, filepath.ToSlash(rel)+"> "+strings.Join(argv, " "))
+			if rel == "ext" {
+				return PRVerifyCmdResult{ExitCode: 101, Err: errors.New("exit status 101")}
+			}
+			return PRVerifyCmdResult{ExitCode: 0, Output: "ok"}
+		})
+
+		if want := []string{".> cargo test -p core1", "ext> cargo test"}; !slices.Equal(ran, want) {
+			t.Fatalf("ran %q, want %q (checks=%+v)", ran, want, res.Verification.Checks)
+		}
+		got := map[string]PRVerificationCheck{}
+		for _, c := range res.Verification.Checks {
+			got[c.Name] = c
+		}
+		if got["affected_tests:rust"].Status != PRCheckPassed || got["affected_tests:rust:ext"].Status != PRCheckFailed {
+			t.Fatalf("checks = %+v, want affected_tests:rust passed and affected_tests:rust:ext failed", res.Verification.Checks)
+		}
+		if c := got["affected_tests:unsupported"]; c.Status != PRCheckNotRun || !slices.Equal(c.Targets, []string{"stray/tests/t.rs"}) {
+			t.Fatalf("affected_tests:unsupported = %+v, want not_run with stray/tests/t.rs", c)
+		}
+	})
+
+	t.Run("non_rust_zero_devmap_paths_reports_not_run", func(t *testing.T) {
+		root, baseSHA, headSHA := initRepo(t, map[string]string{
+			"go.mod":     "module example.com/app\n\ngo 1.24\n",
+			"pkg/app.go": "package pkg\n\nfunc V() int { return 1 }\n",
+		}, map[string]string{
+			"pkg/app.go": "package pkg\n\nfunc V() int { return 2 }\n",
+		})
+
+		res := runReview(t, root, baseSHA, headSHA, nil, &on, func(_ context.Context, _ string, _ []string, _ time.Duration) PRVerifyCmdResult {
+			t.Fatal("non-Rust zero-path review should not execute verification commands")
+			return PRVerifyCmdResult{}
+		})
+
+		var found *PRVerificationCheck
+		for i := range res.Verification.Checks {
+			if res.Verification.Checks[i].Name == "affected_tests" {
+				found = &res.Verification.Checks[i]
+				break
+			}
+		}
+		if found == nil || found.Status != PRCheckNotRun {
+			t.Fatalf("expected affected_tests not_run check, got %+v", res.Verification.Checks)
+		}
+		if !strings.Contains(found.Reason, "zero affected test paths discovered") {
+			t.Fatalf("reason = %q, want zero affected test paths discovered", found.Reason)
+		}
+	})
+
+	t.Run("run_affected_tests_disabled_skips_pr_changed_paths", func(t *testing.T) {
+		root, baseSHA, headSHA := initRepo(t, map[string]string{
+			"Cargo.toml":      "[workspace]\nmembers = [\"core\"]\n",
+			"core/Cargo.toml": crateManifest("core1", ""),
+			"core/src/lib.rs": "pub fn v() -> i32 { 1 }\n",
+		}, map[string]string{
+			"core/src/lib.rs": "pub fn v() -> i32 { 2 }\n",
+		})
+
+		var logFile string
+		if runtime.GOOS != "windows" {
+			realGit, err := exec.LookPath("git")
+			if err != nil {
+				t.Fatal(err)
+			}
+			binDir := t.TempDir()
+			logFile = filepath.Join(binDir, "git.log")
+			wrapper := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + logFile + "\nexec " + realGit + " \"$@\"\n"
+			if err := os.WriteFile(filepath.Join(binDir, "git"), []byte(wrapper), 0o700); err != nil { //nolint:gosec // G306: executable test shim in t.TempDir
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		}
+
+		for _, tc := range []struct {
+			name string
+			flag *bool
+		}{
+			{name: "nil", flag: nil},
+			{name: "false", flag: &off},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if logFile != "" {
+					_ = os.Remove(logFile)
+				}
+				res := runReview(t, root, baseSHA, headSHA, nil, tc.flag, func(_ context.Context, _ string, _ []string, _ time.Duration) PRVerifyCmdResult {
+					t.Fatal("verification command should not run when RunAffectedTests is disabled")
+					return PRVerifyCmdResult{}
+				})
+				for _, c := range res.Verification.Checks {
+					if c.Kind == PRCheckKindAffectedTests {
+						t.Fatalf("unexpected affected_tests check when disabled: %+v", c)
+					}
+				}
+				if logFile != "" {
+					data, err := os.ReadFile(logFile) //nolint:gosec // G304: file under this test's own t.TempDir
+					if err != nil {
+						t.Fatalf("read git invocation log: %v", err)
+					}
+					if len(data) == 0 {
+						t.Fatal("expected git wrapper to record git invocations during RunPRReview")
+					}
+					if strings.Contains(string(data), "diff --name-only --no-renames -z --no-ext-diff") {
+						t.Fatalf("expected prChangedPaths to be skipped when RunAffectedTests is %s, git log:\n%s", tc.name, string(data))
+					}
+				}
+			})
+		}
+	})
 }
