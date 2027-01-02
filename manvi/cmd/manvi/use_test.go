@@ -538,3 +538,81 @@ func TestUseSurfaceFormatting(t *testing.T) {
 		}
 	}
 }
+
+func TestUseInterleavedFlagsAndExplicitBoolJSON(t *testing.T) {
+	t.Run("flags before and after mode", func(t *testing.T) {
+		h := newUseHarness(t)
+		out, err := h.run(t, "--json", "cloud", "--model", "claude-sonnet-5-5")
+		if err != nil {
+			t.Fatalf("manvi use --json cloud --model claude-sonnet-5-5: %v", err)
+		}
+		var status useStatus
+		if err := json.Unmarshal([]byte(out), &status); err != nil {
+			t.Fatalf("expected JSON output, got %q: %v", out, err)
+		}
+		if status.Mode != modeCloud || status.Model != "claude-sonnet-5-5" {
+			t.Fatalf("status = %+v, want mode=cloud model=claude-sonnet-5-5", status)
+		}
+	})
+
+	t.Run("model before mode and json after mode", func(t *testing.T) {
+		h := newUseHarness(t)
+		out, err := h.run(t, "--model", "qwen3:8b", "local", "--json")
+		if err != nil {
+			t.Fatalf("manvi use --model qwen3:8b local --json: %v", err)
+		}
+		var status useStatus
+		if err := json.Unmarshal([]byte(out), &status); err != nil {
+			t.Fatalf("expected JSON output, got %q: %v", out, err)
+		}
+		if status.Mode != modeLocal || status.Model != "qwen3:8b" {
+			t.Fatalf("status = %+v, want mode=local model=qwen3:8b", status)
+		}
+	})
+
+	t.Run("explicit --json=true and --json=false", func(t *testing.T) {
+		h := newUseHarness(t)
+		outTrue, err := h.run(t, "--json=true", "local", "--model", "m1")
+		if err != nil {
+			t.Fatalf("manvi use --json=true local --model m1: %v", err)
+		}
+		var status useStatus
+		if err := json.Unmarshal([]byte(outTrue), &status); err != nil {
+			t.Fatalf("--json=true did not emit JSON: %q (%v)", outTrue, err)
+		}
+		if status.Mode != modeLocal || status.Model != "m1" {
+			t.Fatalf("status = %+v, want mode=local model=m1", status)
+		}
+
+		outFalse, err := h.run(t, "--json=false", "local", "--model", "m2")
+		if err != nil {
+			t.Fatalf("manvi use --json=false local --model m2: %v", err)
+		}
+		if strings.HasPrefix(strings.TrimSpace(outFalse), "{") {
+			t.Fatalf("--json=false emitted JSON instead of human output: %q", outFalse)
+		}
+		if !strings.Contains(outFalse, "manvi runs on local") {
+			t.Fatalf("--json=false missing human status: %q", outFalse)
+		}
+	})
+
+	t.Run("invalid boolean for --json is rejected without writing", func(t *testing.T) {
+		h := newUseHarness(t)
+		if _, err := h.run(t, "--json=maybe", "local"); err == nil {
+			t.Fatal("expected error for --json=maybe")
+		}
+		if h.read(t) != "" {
+			t.Fatal("invalid --json value wrote user config")
+		}
+	})
+
+	t.Run("unknown flag after mode returns unknown flag error", func(t *testing.T) {
+		h := newUseHarness(t)
+		if _, err := h.run(t, "cloud", "--bogus"); err == nil || !strings.Contains(err.Error(), "unknown flag") {
+			t.Fatalf("manvi use cloud --bogus err = %v, want unknown flag error", err)
+		}
+		if h.read(t) != "" {
+			t.Fatal("unknown flag wrote user config")
+		}
+	})
+}

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"io/fs"
@@ -13,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -40,8 +40,8 @@ import (
 const tuiUsage = `manvi tui — full-screen interactive terminal interface
 
 Usage:
-  manvi [flags]
-  manvi tui [flags]
+  manvi [flags] [--] [PROMPT...]
+  manvi tui [flags] [--] [PROMPT...]
 
 Flags:
   --prompt TEXT              Initial prompt to submit once the TUI opens
@@ -50,6 +50,7 @@ Flags:
   --resume ID                Resume a saved session by id or unique prefix
   --permission-mode MODE     Starting permission mode (plan, ask, auto, full-access)
   --mode MODE                Alias for --permission-mode
+  --                         End flag parsing; treat remaining tokens as literal prompt text
   -h, --help                 Show this help
 `
 
@@ -65,34 +66,34 @@ func parseTUIArgs(args []string) (tuiOptions, error) {
 	if len(args) == 0 {
 		return tuiOptions{}, nil
 	}
-	fs := flag.NewFlagSet("tui", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	prompt := fs.String("prompt", "", "initial prompt to submit once the TUI opens")
-	promptShort := fs.String("p", "", "short alias for --prompt")
-	cont := fs.Bool("continue", false, "resume the most recent saved session")
-	contShort := fs.Bool("c", false, "short alias for --continue")
-	resume := fs.String("resume", "", "resume a saved session by id or unique prefix")
-	permMode := fs.String("permission-mode", "", "permission mode hint (plan, ask, auto, full-access)")
-	mode := fs.String("mode", "", "alias for --permission-mode")
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return tuiOptions{showHelp: true}, nil
-		}
+	if helpRequested(args) {
+		return tuiOptions{showHelp: true}, nil
+	}
+	values, positional, err := parseInterleavedFlags(args, clidocs.TUIFlags)
+	if err != nil {
 		return tuiOptions{}, fmt.Errorf("manvi tui: %w", err)
 	}
-	p := strings.TrimSpace(*prompt)
-	if p == "" {
-		p = strings.TrimSpace(*promptShort)
+	rawPrompt, hasPrompt := values[clidocs.TUIFlagPrompt.Name]
+	if hasPrompt && len(positional) > 0 {
+		return tuiOptions{}, fmt.Errorf("manvi tui: unexpected argument(s) %q when --prompt/-p is set", strings.Join(positional, " "))
 	}
-	if p == "" && fs.NArg() > 0 {
-		p = strings.TrimSpace(strings.Join(fs.Args(), " "))
+	p := strings.TrimSpace(rawPrompt)
+	if !hasPrompt && len(positional) > 0 {
+		p = strings.TrimSpace(strings.Join(positional, " "))
 	}
-	continueLast := *cont || *contShort
-	resumeID := strings.TrimSpace(*resume)
+	var continueLast bool
+	if rawCont, ok := values[clidocs.TUIFlagContinue.Name]; ok {
+		b, parseErr := strconv.ParseBool(rawCont)
+		if parseErr != nil {
+			return tuiOptions{}, fmt.Errorf("manvi tui: invalid boolean value %q for --%s", rawCont, clidocs.TUIFlagContinue.Name)
+		}
+		continueLast = b
+	}
+	resumeID := strings.TrimSpace(values[clidocs.TUIFlagResume.Name])
 	if continueLast && resumeID != "" {
 		return tuiOptions{}, errors.New("manvi tui: -c/--continue and --resume cannot be used together")
 	}
-	pm, err := resolvePermissionModeFlags(*permMode, *mode)
+	pm, err := resolvePermissionModeFlags(values[clidocs.TUIFlagPermissionMode.Name], values[clidocs.TUIFlagMode.Name])
 	if err != nil {
 		return tuiOptions{}, fmt.Errorf("manvi tui: %w", err)
 	}
