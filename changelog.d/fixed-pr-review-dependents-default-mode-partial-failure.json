@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "serve"
+  ],
+  "summary": "PR review dependent-caller analysis in default mode now tracks resolved callers separately from `Items.Shown`, classifying partial DevMap outline failures as coverage gaps on `used` status while keeping `failed` for total failures."
+}
