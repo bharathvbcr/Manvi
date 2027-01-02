@@ -67,7 +67,11 @@ type Options struct {
 	// or reaps (active=false) a child command process group (such as
 	// devcouncil_exec_command) so the host can register/unregister that PGID
 	// with memguard alongside the worker's own PGID.
-	OnChildPGID func(pgid int, active bool)
+	OnChildPGID func(pgid int, active bool) `json:"-"`
+	// BindParentDeath, when true on Linux, binds the spawned provider process to
+	// parent exit via PR_SET_PDEATHSIG (SIGKILL) on a locked OS thread so an
+	// unexpected crash of the per-run supervisor shim never orphans the provider.
+	BindParentDeath bool
 }
 
 // McpEnvVar is a single environment variable passed to an explicit ACP MCP server.
@@ -509,7 +513,7 @@ func startCodex(ctx context.Context, options Options, args []string) (*Codex, er
 	if _, _, _, err := policy(options); err != nil {
 		return nil, beforeStart(err)
 	}
-	wire, err := startConnectionWithExtraEnvAndHooks(ctx, program, args, cwd, codexExtraEnv(options), options.GitHooksPath, validateCodexFrame)
+	wire, err := startConnectionWithExtraEnvHooksAndContainment(ctx, program, args, cwd, codexExtraEnv(options), options.GitHooksPath, options.BindParentDeath, validateCodexFrame)
 	if err != nil {
 		return nil, err
 	}

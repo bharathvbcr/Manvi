@@ -414,6 +414,12 @@ func run(out, notes io.Writer, args []string) error {
 	if len(args) > 0 && args[0] == localWorkerCommand {
 		return runLocalWorker(context.Background(), os.Stdin, out) // CLI entry point originates the root context
 	}
+	// Internal per-run supervisor shim subprocess for socket-served managed runs.
+	// Handled before flag loading and repository scaffolding so it never touches
+	// the working tree and stays out of user-facing help/clidocs.
+	if len(args) > 0 && args[0] == runShimCommand {
+		return runSupervisorShim(context.Background(), args[1:], os.Stdin, out)
+	}
 	// Internal Linux Landlock + seccomp-bpf pre-exec launcher. Handled before
 	// flag loading and repository scaffolding so it never touches the working
 	// tree and stays out of user-facing help/clidocs.

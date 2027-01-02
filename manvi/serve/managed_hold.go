@@ -140,6 +140,10 @@ func (r *ManagedRunner) blockedReason(info os.FileInfo) string {
 func (r *ManagedRunner) holdCheckout(job *managedJob, session ManagedSession, m *harnessMaterialisation) bool {
 	job.mu.Lock()
 	info, root, revisable := job.checkoutInfo, job.checkout, job.revisableHold
+	pid, procStart, owner := job.processID, job.processStart, job.owner
+	if pid <= 0 && session != nil {
+		pid = session.PID()
+	}
 	job.mu.Unlock()
 	if info == nil {
 		return false
@@ -147,6 +151,17 @@ func (r *ManagedRunner) holdCheckout(job *managedJob, session ManagedSession, m 
 	b := &blockedCheckout{info: info, session: session, job: job, revisable: revisable, block: m != nil, runID: job.id, since: time.Now(), root: root, interval: reapInterval, attempts: maxReapAttempts}
 	if m != nil {
 		b.file, b.nonce = m.File, m.pending.Nonce
+	}
+	if pid > 0 {
+		_ = writeCheckoutHold(root, persistedCheckoutHold{
+			RunID:        job.id,
+			OwnerID:      owner,
+			ProcessID:    pid,
+			ProcessStart: procStart,
+			HarnessFile:  b.file,
+			HarnessNonce: b.nonce,
+			Since:        b.since.Unix(),
+		})
 	}
 	r.mu.Lock()
 	r.dropBlocked(info)
@@ -230,6 +245,7 @@ func (r *ManagedRunner) releaseHold(b *blockedCheckout) bool {
 	}
 	// Restore first and only then stop holding, so no attempt is admitted between.
 	// A plain run left no block, so there is nothing to take out of the file.
+	_ = removeCheckoutHold(b.root)
 	var err error
 	if b.block {
 		err = restoreHeldBlock(b.root, b.nonce)
@@ -237,6 +253,7 @@ func (r *ManagedRunner) releaseHold(b *blockedCheckout) bool {
 	r.mu.Lock()
 	r.blocked = slices.DeleteFunc(r.blocked, func(e *blockedCheckout) bool { return e == b })
 	r.mu.Unlock()
+	r.deleteManifest(b.runID)
 	if err != nil {
 		err = fmt.Errorf("run %s, whose agent process has since exited: %w", b.runID, err)
 	}

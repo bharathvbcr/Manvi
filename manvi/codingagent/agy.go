@@ -127,7 +127,7 @@ func startAgy(ctx context.Context, options Options, argv func(mode string) []str
 		return nil, beforeStart(err)
 	}
 	options.McpServers = mcpServers
-	wire, err := startConnectionWithExtraEnvAndHooks(ctx, program, argv(options.Mode), cwd, options.ExtraEnv, options.GitHooksPath, validateAgyFrame)
+	wire, err := startConnectionWithExtraEnvHooksAndContainment(ctx, program, argv(options.Mode), cwd, options.ExtraEnv, options.GitHooksPath, options.BindParentDeath, validateAgyFrame)
 	if err != nil {
 		return nil, err
 	}
