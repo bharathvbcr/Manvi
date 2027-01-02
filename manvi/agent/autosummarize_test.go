@@ -16,6 +16,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm/adaptertest"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
+	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -508,5 +509,254 @@ func TestSignedReasoningSurvivesAnAutoSummaryMidRound(t *testing.T) {
 	}
 	if eventCount(log, session.ProvenanceDropped) != 0 {
 		t.Error("signed reasoning was stripped around the summary")
+	}
+}
+
+// strictWindowProvider enforces prompt_tokens + effective_max_tokens <= window,
+// expanding req.MaxTokens <= 0 to maxOut just as local.Adapter.Stream does.
+type strictWindowProvider struct {
+	*replay.Provider
+	window                int
+	maxOut                int
+	summaryTokenScale     float64
+	alwaysOverflowSummary bool
+	answer                func(req llm.Request, n int) replay.Turn
+
+	mu        sync.Mutex
+	reqs      []llm.Request
+	overflows int
+}
+
+func (p *strictWindowProvider) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
+	p.mu.Lock()
+	p.reqs = append(p.reqs, req)
+	n := len(p.reqs)
+	p.mu.Unlock()
+
+	promptTokens := countRequestTokensFor(req.System, req.Tools, req.Messages,
+		CompactionTarget{Provider: p, Model: req.Model}, nil)
+	if asksForSummary(req) && p.summaryTokenScale > 0 && p.summaryTokenScale != 1 {
+		promptTokens = int(float64(promptTokens) * p.summaryTokenScale)
+	}
+	effectiveMax := req.MaxTokens
+	if effectiveMax <= 0 {
+		effectiveMax = p.maxOut
+	}
+	if (p.alwaysOverflowSummary && asksForSummary(req)) || promptTokens+effectiveMax > p.window {
+		p.mu.Lock()
+		p.overflows++
+		p.mu.Unlock()
+		return nil, &transport.Error{
+			Status: http.StatusBadRequest,
+			Body: fmt.Sprintf(
+				"This model's maximum context length is %d tokens. However, you requested %d tokens (%d in the messages, %d in the completion).",
+				p.window, promptTokens+effectiveMax, promptTokens, effectiveMax,
+			),
+		}
+	}
+	turn := p.answer(req, n)
+	if turn.Usage.InputTokens == 0 {
+		turn.Usage.InputTokens = promptTokens
+	}
+	return replay.New(replay.Fixture{Turns: []replay.Turn{turn}}).Stream(ctx, req)
+}
+
+func (p *strictWindowProvider) summaryRequests() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for _, req := range p.reqs {
+		if asksForSummary(req) {
+			n++
+		}
+	}
+	return n
+}
+
+func strictAutoLoop(t *testing.T, p *strictWindowProvider, edit func(*Config)) (*Loop, *session.Log) {
+	t.Helper()
+	p.Provider = replay.New(replay.Fixture{
+		Capabilities: []llm.Capability{{
+			Provider:          "replay",
+			Model:             "m",
+			ContextWindow:     p.window,
+			MaxOutputTokens:   p.maxOut,
+			SupportsTools:     true,
+			SupportsStreaming: true,
+		}},
+	})
+	b := bus.New()
+	reg := tools.NewRegistry(b)
+	if err := reg.Register(tools.Tool{
+		Schema: llm.ToolSchema{Name: "read", Description: "read a file", InputSchema: []byte(`{"type":"object","properties":{"file":{"type":"integer"}}}`)},
+		Handler: func(_ context.Context, c tools.Call) tools.Result {
+			return tools.Result{Text: string(c.Arguments) + "\n" + strings.Repeat("some line of a source file\n", 180)}
+		},
+		ReadOnly: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	log := session.NewLog()
+	cfg := Config{Provider: p, Model: "m", SystemPrompt: crampedPrompt, MaxSteps: 60, MaxTokens: 0, AssertInvariant: true, AutoSummarize: true}
+	if edit != nil {
+		edit(&cfg)
+	}
+	loop, err := NewLoop(cfg, b, log, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return loop, log
+}
+
+func TestCrampedWindowAutoSummaryRespectsStrictContextLimit(t *testing.T) {
+	// For MaxTokens: 0 (with MaxOutputTokens: 8192), a ~4.5K system prompt fits
+	// turn 0 (4.5K + 8192 < 16384) while a large reply pushes the summary
+	// request past 8192 prompt tokens so MaxTokens=0 expanding to 8192 overflows
+	// 16384.
+	// For MaxTokens: 4096, crampedPrompt (~8.3K tokens) plus a ~3.9K reply sits
+	// below the 12288 summary ceiling so l.summarizing does not evict, and
+	// appending summaryInstruction (~230 tokens) pushes prompt_tokens past 12288
+	// so flooring summaryMaxTokens at 4096 overflows 16384.
+	cases := map[string]struct {
+		prompt    string
+		maxOut    int
+		maxTokens int
+		replyRep  int
+	}{
+		"MaxTokens 0": {
+			prompt:    strings.Repeat("a rule to follow. ", 900),
+			maxOut:    8192,
+			maxTokens: 0,
+			replyRep:  540,
+		},
+		"MaxTokens 4096": {
+			prompt:    crampedPrompt,
+			maxOut:    4096,
+			maxTokens: 4096,
+			replyRep:  540,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := &strictWindowProvider{
+				window: 16384,
+				maxOut: tc.maxOut,
+				answer: func(req llm.Request, n int) replay.Turn {
+					if asksForSummary(req) {
+						return say("SUMMARY")
+					}
+					return say(fmt.Sprintf("answer %d ", n) + strings.Repeat("and the reasoning behind it. ", tc.replyRep))
+				},
+			}
+			loop, log := strictAutoLoop(t, p, func(c *Config) {
+				c.SystemPrompt = tc.prompt
+				c.MaxTokens = tc.maxTokens
+			})
+			total := 0
+			for i := range 6 {
+				out, err := loop.Run(t.Context(), textMessage(llm.RoleUser, fmt.Sprintf("question %d", i)))
+				if err != nil {
+					t.Fatalf("turn %d: %v", i, err)
+				}
+				if out.AutoSummaryFailed != "" {
+					t.Fatalf("turn %d: AutoSummaryFailed = %q", i, out.AutoSummaryFailed)
+				}
+				total += out.AutoSummaries
+			}
+			if total == 0 {
+				t.Fatal("AutoSummaries = 0, want > 0")
+			}
+			if p.overflows != 0 {
+				t.Errorf("overflows = %d, want 0", p.overflows)
+			}
+			for _, e := range log.Events() {
+				if e.Type == session.ContextOverflow || (e.Type == session.HistoryEvicted && !strings.Contains(string(e.Data), `"summary":true`)) {
+					t.Errorf("unexpected eviction or overflow: %s %.120s", e.Type, e.Data)
+				}
+			}
+			for _, req := range p.reqs {
+				if asksForSummary(req) && req.MaxTokens <= 0 {
+					t.Errorf("summary request sent MaxTokens = %d, want > 0", req.MaxTokens)
+				}
+			}
+		})
+	}
+}
+
+func TestAutoSummaryRetriesTokenizerUnderestimationOverflow(t *testing.T) {
+	// With a ~6.3K system prompt, MaxTokens: 4096, and ~1.3K replies across
+	// turns, the first summary request hits ~11.8K estimated prompt tokens and
+	// ~2.5K clamped MaxTokens. A 1.25x server tokenizer underestimation pushes
+	// prompt_tokens to ~14.8K so the first summary attempt hits HTTP 400, while
+	// retrying with a shrunk MaxTokens fits without evicting history.
+	p := &strictWindowProvider{
+		window:            16384,
+		maxOut:            4096,
+		summaryTokenScale: 1.25,
+		answer: func(req llm.Request, n int) replay.Turn {
+			if asksForSummary(req) {
+				return say("SUMMARY")
+			}
+			return say(fmt.Sprintf("answer %d ", n) + strings.Repeat("and the reasoning behind it. ", 180))
+		},
+	}
+	loop, log := strictAutoLoop(t, p, func(c *Config) {
+		c.SystemPrompt = strings.Repeat("a rule to follow. ", 1250)
+		c.MaxTokens = 4096
+	})
+	total := 0
+	for i := range 12 {
+		out, err := loop.Run(t.Context(), textMessage(llm.RoleUser, fmt.Sprintf("question %d", i)))
+		if err != nil {
+			t.Fatalf("turn %d: %v", i, err)
+		}
+		if out.AutoSummaryFailed != "" {
+			t.Fatalf("turn %d: AutoSummaryFailed = %q", i, out.AutoSummaryFailed)
+		}
+		total += out.AutoSummaries
+	}
+	if total == 0 {
+		t.Fatal("AutoSummaries = 0, want > 0")
+	}
+	if p.overflows == 0 {
+		t.Fatal("overflows = 0, expected simulated tokenizer underestimation to trigger at least one HTTP 400 retry")
+	}
+	for _, e := range log.Events() {
+		if e.Type == session.ContextOverflow || (e.Type == session.HistoryEvicted && !strings.Contains(string(e.Data), `"summary":true`)) {
+			t.Errorf("unexpected non-summary eviction or overflow: %s %.120s", e.Type, e.Data)
+		}
+	}
+}
+
+func TestAutoSummaryOverflowRetriesAreBounded(t *testing.T) {
+	reads := 0
+	p := &strictWindowProvider{
+		window:                16384,
+		maxOut:                4096,
+		alwaysOverflowSummary: true,
+		answer: func(req llm.Request, n int) replay.Turn {
+			if reads == 25 {
+				return say("all done")
+			}
+			reads++
+			return read(n, reads)
+		},
+	}
+	loop, log := strictAutoLoop(t, p, func(c *Config) {
+		c.SystemPrompt = "sys"
+		c.MaxTokens = 1024
+	})
+	out, err := loop.Run(t.Context(), textMessage(llm.RoleUser, "go"))
+	if err != nil {
+		t.Fatalf("turn failed on repeated summary overflow: %v", err)
+	}
+	if out.Final.Text() != "all done" || out.AutoSummaries != 0 || out.AutoSummaryFailed == "" {
+		t.Fatalf("final = %q, summaries = %d, failure = %q", out.Final.Text(), out.AutoSummaries, out.AutoSummaryFailed)
+	}
+	if got, want := p.summaryRequests(), 1+maxOverflowRetries; got != want {
+		t.Errorf("summary requests = %d, want %d (1 initial + %d retries)", got, want, maxOverflowRetries)
+	}
+	if a, b := eventCount(log, session.StepStart), eventCount(log, session.StepEnd); a != b {
+		t.Errorf("step/start=%d step/end=%d", a, b)
 	}
 }

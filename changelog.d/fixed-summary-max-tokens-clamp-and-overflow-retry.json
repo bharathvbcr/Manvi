@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Clamp summary output token bounds (`summaryMaxTokens`) to remaining context window room for all `MaxTokens` settings (including unset `0` and bounds larger than remaining room), and retry context-length overflows in `summaryStep` up to twice with tightened calibration and a smaller output bound before disabling automatic summarization for the turn."
+}
