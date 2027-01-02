@@ -16,6 +16,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/internal/winpath"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -254,4 +255,72 @@ func TestNoDirectPolicyNormalizeRepoPathOutsideCentralWrapper(t *testing.T) {
 	if len(violations) > 0 {
 		t.Fatalf("direct policy.NormalizeRepoPath calls outside central wrapper:\n  %s", strings.Join(violations, "\n  "))
 	}
+}
+
+func TestWithholdDiffAndHistoryDiffWithholdWindowsAliasedSecrets(t *testing.T) {
+	probePaths := []string{
+		"id_rsa.",
+		"server.pem.",
+		"secrets./token",
+		".aws /credentials",
+		"id_rsa.::$DATA",
+	}
+
+	buildSection := func(p, body string) string {
+		return fmt.Sprintf(
+			"diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n@@ -0,0 +1 @@\n+%s\n",
+			p, p, p, p, body,
+		)
+	}
+
+	var sb strings.Builder
+	sb.WriteString(buildSection("pkg/safe.go", "package pkg"))
+	for i, p := range probePaths {
+		sb.WriteString(buildSection(p, fmt.Sprintf("SECRET_MARKER_%d", i)))
+	}
+	sb.WriteString(buildSection("notes.txt.", "UNSAFE_NON_SECRET_MARKER"))
+	diff := sb.String()
+
+	check := func(t *testing.T, label, kept string, withheld []withheldRead) {
+		t.Helper()
+		if !strings.Contains(kept, "package pkg") {
+			t.Errorf("%s: safe section was unexpectedly removed; kept=\n%s", label, kept)
+		}
+		for i, p := range probePaths {
+			marker := fmt.Sprintf("SECRET_MARKER_%d", i)
+			if strings.Contains(kept, marker) {
+				t.Errorf("%s: leaked secret body %q for aliased path %q", label, marker, p)
+			}
+		}
+		if strings.Contains(kept, "UNSAFE_NON_SECRET_MARKER") {
+			t.Errorf("%s: leaked non-secret unsafe Windows path body", label)
+		}
+
+		rules := make(map[string]string, len(withheld))
+		for _, w := range withheld {
+			rules[w.Path] = w.Rule
+		}
+		for _, p := range probePaths {
+			rule, ok := rules[p]
+			if !ok {
+				t.Errorf("%s: probe path %q not recorded in withheld=%+v", label, p, withheld)
+				continue
+			}
+			if rule != string(policy.RuleSecretRead) {
+				t.Errorf("%s: probe path %q withheld with rule %q, want %q", label, p, rule, string(policy.RuleSecretRead))
+			}
+		}
+		if rule, ok := rules["notes.txt."]; !ok {
+			t.Errorf("%s: non-secret unsafe path %q not recorded in withheld=%+v", label, "notes.txt.", withheld)
+		} else if rule != ruleOutsideRoot {
+			t.Errorf("%s: non-secret unsafe path %q withheld with rule %q, want %q", label, "notes.txt.", rule, ruleOutsideRoot)
+		}
+	}
+
+	reg := &Registry{deps: Deps{Root: t.TempDir()}}
+	keptWork, withheldWork := reg.withholdDiff(diff)
+	check(t, "withholdDiff", keptWork, withheldWork)
+
+	keptHist, withheldHist := withholdHistoryDiff(diff)
+	check(t, "withholdHistoryDiff", keptHist, withheldHist)
 }

@@ -14,9 +14,9 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcgrep"
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/internal/execfile"
+	"github.com/bharathvbcr/Manvi/manvi/internal/secretpath"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/redact"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -154,14 +154,14 @@ func filterSecretPathsValue(v any) (any, bool, int) {
 	switch x := v.(type) {
 	case map[string]any:
 		for _, k := range []string{"path", "file", "file_path", "Path", "File", "FilePath"} {
-			if rawPath, ok := x[k].(string); ok && policy.SecretPathSpelling(rawPath) {
+			if rawPath, ok := x[k].(string); ok && secretpath.IsSecretOrUnsafe(rawPath) {
 				return nil, false, 1
 			}
 		}
 		out := make(map[string]any, len(x))
 		withheld := 0
 		for k, val := range x {
-			if policy.SecretPathSpelling(k) {
+			if secretpath.IsSecret(k) {
 				withheld++
 				continue
 			}
@@ -176,7 +176,7 @@ func filterSecretPathsValue(v any) (any, bool, int) {
 		out := make([]any, 0, len(x))
 		withheld := 0
 		for _, item := range x {
-			if s, ok := item.(string); ok && policy.SecretPathSpelling(s) {
+			if s, ok := item.(string); ok && secretpath.IsSecret(s) {
 				withheld++
 				continue
 			}
@@ -188,7 +188,7 @@ func filterSecretPathsValue(v any) (any, bool, int) {
 		}
 		return out, true, withheld
 	case string:
-		if policy.SecretPathSpelling(x) {
+		if secretpath.IsSecret(x) {
 			return "[WITHHELD_SECRET_PATH]", true, 1
 		}
 		return x, true, 0
@@ -466,7 +466,7 @@ func buildPRReviewToolRegistry(b *bus.Bus, d prReviewToolDeps) (*tools.Registry,
 					if err := checkPRReviewRepoPath(args.Path); err != nil {
 						return tools.Result{Text: fmt.Sprintf("invalid path %q: %v", args.Path, err), IsError: true}
 					}
-					if policy.SecretPathSpelling(args.Path) {
+					if secretpath.IsSecretOrUnsafe(args.Path) {
 						return tools.Result{Text: fmt.Sprintf("refused: path %q matches secret-path policy", args.Path), IsError: true}
 					}
 				}
@@ -498,7 +498,7 @@ func buildPRReviewToolRegistry(b *bus.Bus, d prReviewToolDeps) (*tools.Registry,
 				byteTruncated := false
 				var body strings.Builder
 				for _, m := range res.Matches {
-					if policy.SecretPathSpelling(m.Path) {
+					if secretpath.IsSecretOrUnsafe(m.Path) {
 						withheld++
 						continue
 					}
@@ -554,7 +554,7 @@ func buildPRReviewToolRegistry(b *bus.Bus, d prReviewToolDeps) (*tools.Registry,
 				if err := checkPRReviewRepoPath(args.Path); err != nil {
 					return tools.Result{Text: fmt.Sprintf("invalid path %q: %v", args.Path, err), IsError: true}
 				}
-				if policy.SecretPathSpelling(args.Path) {
+				if secretpath.IsSecretOrUnsafe(args.Path) {
 					return tools.Result{Text: fmt.Sprintf("refused: path %q matches secret-path policy", args.Path), IsError: true}
 				}
 				adv, err := devmapClient.Advanced(ctx, mapclient.AdvancedQuery{
