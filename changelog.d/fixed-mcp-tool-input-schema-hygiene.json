@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Sanitize untrusted MCP tool `inputSchema` payloads with `hygiene.EscapeJSON` in both `Client.ListTools` and `ParsePluginManifest` so invisible Unicode tags, bidi overrides, and C1 control sequences are rendered visible while keeping valid JSON schemas parseable."
+}

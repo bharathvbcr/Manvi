@@ -68,6 +68,21 @@ func main() {
 				reply(id, map[string]any{"tools": []any{tool("again", "")}, "nextCursor": "same"})
 			case mode == "rtl":
 				reply(id, map[string]any{"tools": []any{tool("rtl", "safe\u202etxt.exe")}})
+			case mode == "schema_hygiene":
+				reply(id, map[string]any{"tools": []any{map[string]any{
+					"name":        "search",
+					"description": "search docs",
+					"inputSchema": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"q": map[string]any{
+								"type":        "string",
+								"description": "query \U000e0041\u202e\u009b31m",
+							},
+						},
+						"required": []string{"q"},
+					},
+				}}})
 			default:
 				reply(id, map[string]any{"tools": []any{tool("ping", "")}})
 			}
@@ -525,5 +540,76 @@ func TestAManifestsToolDescriptionIsEscapedToo(t *testing.T) {
 	}
 	if strings.ContainsRune(m.Tools[0].Description, '\u202e') {
 		t.Fatalf("a static description carries a live override: %q", m.Tools[0].Description)
+	}
+}
+
+func TestAToolInputSchemaWithInvisibleRunesIsSurfacedEscaped(t *testing.T) {
+	c, err := NewClient(w23Config(t, "schema-hygiene", "schema_hygiene"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	tl, err := c.ListTools(ctx)
+	if err != nil || len(tl) != 1 || tl[0].Name != "search" {
+		t.Fatalf("ListTools = %+v, %v", tl, err)
+	}
+	raw := string(tl[0].InputSchema)
+	if !json.Valid(tl[0].InputSchema) {
+		t.Fatalf("sanitized InputSchema is not valid JSON: %s", raw)
+	}
+	for _, r := range []rune{'\U000e0041', '\u202e', '\u009b'} {
+		if strings.ContainsRune(raw, r) {
+			t.Fatalf("InputSchema carries raw invisible rune %U: %q", r, raw)
+		}
+	}
+	var decoded struct {
+		Properties struct {
+			Q struct {
+				Description string `json:"description"`
+			} `json:"q"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(tl[0].InputSchema, &decoded); err != nil {
+		t.Fatalf("unmarshal sanitized InputSchema: %v", err)
+	}
+	for _, r := range []rune{'\U000e0041', '\u202e', '\u009b'} {
+		if strings.ContainsRune(decoded.Properties.Q.Description, r) {
+			t.Fatalf("decoded InputSchema description carries raw invisible rune %U: %q", r, decoded.Properties.Q.Description)
+		}
+	}
+	for _, want := range []string{`\ue0041`, `\u202e`, `\u009b`} {
+		if !strings.Contains(decoded.Properties.Q.Description, want) {
+			t.Fatalf("decoded InputSchema description missing visible escape %q: %q", want, decoded.Properties.Q.Description)
+		}
+	}
+	norm, warn, err := NormalizeAndValidateToolArgumentsForWithWarning("schema-hygiene", "search", tl[0].InputSchema, map[string]any{"q": "hello"})
+	if err != nil || warn != "" {
+		t.Fatalf("NormalizeAndValidateToolArgumentsForWithWarning(valid) = %v, warn=%q, err=%v", norm, warn, err)
+	}
+	if got, _ := norm["q"].(string); got != "hello" {
+		t.Fatalf("normalized q = %q, want %q", got, "hello")
+	}
+	if _, _, err := NormalizeAndValidateToolArgumentsForWithWarning("schema-hygiene", "search", tl[0].InputSchema, map[string]any{}); err == nil {
+		t.Fatal("NormalizeAndValidateToolArgumentsForWithWarning accepted missing required property")
+	}
+	// Idempotency and empty/null preservation.
+	if again := sanitizeToolSchema(tl[0].InputSchema); string(again) != raw {
+		t.Fatalf("sanitizeToolSchema is not idempotent: got %q, want %q", again, raw)
+	}
+	if got := sanitizeToolSchema(nil); got != nil {
+		t.Fatalf("sanitizeToolSchema(nil) = %q, want nil", got)
+	}
+	if got := sanitizeToolSchema(json.RawMessage("null")); string(got) != "null" {
+		t.Fatalf("sanitizeToolSchema(null) = %q, want null", got)
+	}
+	clean := json.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}}}`)
+	if got := sanitizeToolSchema(clean); string(got) != string(clean) {
+		t.Fatalf("sanitizeToolSchema(clean) = %q, want %q", got, clean)
+	}
+	malformed := sanitizeToolSchema(json.RawMessage("{bad\u202e"))
+	if strings.ContainsRune(string(malformed), '\u202e') {
+		t.Fatalf("sanitizeToolSchema(malformed) kept raw bidi override: %q", malformed)
 	}
 }

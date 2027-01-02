@@ -2159,9 +2159,27 @@ func (c *Client) ListTools(ctx context.Context) ([]Tool, error) {
 	for i := range all {
 		// Third-party text that is shown to a model and a terminal; see hygiene.
 		all[i].Description = hygiene.Escape(all[i].Description)
+		all[i].InputSchema = sanitizeToolSchema(all[i].InputSchema)
 	}
 	c.setToolCache(all)
 	return all, nil
+}
+
+// sanitizeToolSchema escapes invisible Unicode and control payloads inside an
+// untrusted MCP tool InputSchema while preserving valid JSON syntax and leaving
+// empty or clean schemas unchanged.
+func sanitizeToolSchema(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	if json.Valid(raw) {
+		escaped := hygiene.EscapeJSON(string(raw))
+		if escaped == string(raw) {
+			return raw
+		}
+		return json.RawMessage(escaped)
+	}
+	return json.RawMessage(hygiene.EscapeResult(string(raw)))
 }
 
 // ToolLookupState describes the result of checking a cached MCP server tool
