@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "OpenAI-compatible grammar-rejection retries now veto lowered-history detection whenever any structured `ToolCallBlock` or `ToolResultBlock` remains in message history, preventing prose that quotes `<tool_call>` or `<tool_response>` tags from forcing `ToolModeTextFallback` and failing with a `PrepareHistoryFor` error."
+}
