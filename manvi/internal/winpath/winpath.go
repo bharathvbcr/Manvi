@@ -111,6 +111,60 @@ func StripADSAndTrailing(component string) string {
 	return strings.TrimRight(s, ". ")
 }
 
+// NormalizeSecretMatchPath splits p on '/' and '\', applies
+// StripADSAndTrailing to each non-navigation segment (leaving "", ".", and
+// ".." intact), and joins the resulting segments with '/'. Clean slash paths
+// containing no '\', ':', or trailing '.'/' ' on any non-navigation segment
+// are returned unchanged without allocating.
+func NormalizeSecretMatchPath(p string) string {
+	if !needsSecretPathNormalization(p) {
+		return p
+	}
+	var b strings.Builder
+	b.Grow(len(p))
+	segStart := 0
+	for i := 0; i <= len(p); i++ {
+		if i < len(p) && p[i] != '/' && p[i] != '\\' {
+			continue
+		}
+		if segStart > 0 {
+			b.WriteByte('/')
+		}
+		seg := p[segStart:i]
+		if seg != "" && seg != "." && seg != ".." {
+			seg = StripADSAndTrailing(seg)
+		}
+		b.WriteString(seg)
+		segStart = i + 1
+	}
+	return b.String()
+}
+
+func needsSecretPathNormalization(p string) bool {
+	segStart := 0
+	for i := range len(p) {
+		c := p[i]
+		if c == '\\' || c == ':' {
+			return true
+		}
+		if c == '/' {
+			if segmentNeedsTrim(p[segStart:i]) {
+				return true
+			}
+			segStart = i + 1
+		}
+	}
+	return segmentNeedsTrim(p[segStart:])
+}
+
+func segmentNeedsTrim(seg string) bool {
+	if len(seg) == 0 || seg == "." || seg == ".." {
+		return false
+	}
+	last := seg[len(seg)-1]
+	return last == '.' || last == ' '
+}
+
 // ValidateComponent reports an error if a single non-empty path component
 // uses Windows path-aliasing forms: trailing dots, trailing spaces/whitespace,
 // colons (NTFS Alternate Data Streams), or Windows reserved device names.

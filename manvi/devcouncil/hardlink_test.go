@@ -159,6 +159,42 @@ func TestSecretPathsFoldCase(t *testing.T) {
 	}
 }
 
+func TestSecretPathsWinpathNormalization(t *testing.T) {
+	aliased := []string{
+		".env::$DATA",
+		"id_rsa:stream",
+		"server.pem.",
+		"secrets./token",
+		`secrets.\token`,
+		".env ",
+		"sub/id_rsa::$DATA",
+	}
+	leaked, err := secretPaths(nil, aliased)
+	if err != nil {
+		t.Fatalf("secretPaths returned unexpected error: %v", err)
+	}
+	if len(leaked) != len(aliased) {
+		t.Fatalf("secretPaths(%v) = %v (len %d), want all %d aliased paths reported", aliased, leaked, len(leaked), len(aliased))
+	}
+	for i, want := range aliased {
+		if leaked[i] != want {
+			t.Errorf("leaked[%d] = %q, want original path %q", i, leaked[i], want)
+		}
+	}
+
+	benign := []string{
+		"notes/meeting:2026.txt",
+		"logs/2026:01:01.txt",
+		"src/env.go",
+		"README.md",
+	}
+	if got, err := secretPaths(nil, benign); err != nil {
+		t.Fatalf("secretPaths(%v) returned unexpected error: %v", benign, err)
+	} else if len(got) != 0 {
+		t.Errorf("secretPaths(%v) over-reported benign paths: %v", benign, got)
+	}
+}
+
 func gitStagedNames(t *testing.T, root string) string {
 	t.Helper()
 	out, err := exec.CommandContext(t.Context(), "git", "-C", root, "diff", "--cached", "--name-only").Output()
