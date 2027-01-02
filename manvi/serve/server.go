@@ -389,21 +389,25 @@ func (s *Server) attach(ctx context.Context, r io.Reader, w io.Writer, onAbort f
 	s.openHostCalls()
 	if s.hostRPC != nil {
 		s.hostRPC.Bind(s)
-		defer s.hostRPC.Unbind(s)
 	}
 	if s.ownedSteward && s.resourceSteward != nil {
 		s.resourceSteward.Start(attachCtx)
 		defer s.resourceSteward.Stop()
 	}
-	defer s.closePendingHostCalls()
 
 	pool := newLanes(s)
 	s.mu.Lock()
 	s.activeLanes = pool
 	s.mu.Unlock()
-	// Every way out of the loop waits for the lanes: their requests were
-	// accepted, so each is owed its one response.
+	// Once the read loop exits, no further host RPC responses can arrive.
+	// Unbind hostRPC and close pending host calls before draining lanes so
+	// in-flight reverse RPC callers fail fast with ErrHostUnavailable while
+	// non-RPC lanes still finish and flush their owed responses.
 	defer func() {
+		if s.hostRPC != nil {
+			s.hostRPC.Unbind(s)
+		}
+		s.closePendingHostCalls()
 		pool.drain()
 		s.mu.Lock()
 		if s.activeLanes == pool {
