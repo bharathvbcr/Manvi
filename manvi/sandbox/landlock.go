@@ -189,6 +189,31 @@ func BuildLandlockPolicy(spec WorkspaceSpec) (LandlockPolicy, error) {
 					addUnique(roSet, entryPath)
 					continue
 				}
+				info, lstatErr := os.Lstat(entryPath)
+				if lstatErr != nil {
+					return LandlockPolicy{}, fmt.Errorf("sandbox: inspecting worktree entry %q for landlock carving: %w", entryPath, lstatErr)
+				}
+				if info.Mode()&os.ModeSymlink != 0 {
+					target, symErr := resolveSymlinkTarget(entryPath)
+					if symErr != nil {
+						return LandlockPolicy{}, fmt.Errorf(
+							"%w: top-level symlink %q could not be resolved safely under landlock (%w); use bwrap or a Tier 2 container",
+							ErrLandlockSecretOverlap, entryPath, symErr,
+						)
+					}
+					if target == "/" ||
+						target == worktree ||
+						!pathIsWithin(target, worktree) ||
+						pathIsWithin(target, dotGitPath) ||
+						isSharedHostTmpDir(target) {
+						return LandlockPolicy{}, fmt.Errorf(
+							"%w: top-level symlink %q resolves to %q which cannot be safely carved under landlock; use bwrap or a Tier 2 container",
+							ErrLandlockSecretOverlap, entryPath, target,
+						)
+					}
+					addUnique(rwSet, target)
+					continue
+				}
 				addUnique(rwSet, entryPath)
 			}
 		} else {
@@ -342,6 +367,51 @@ func BuildLandlockPolicy(spec WorkspaceSpec) (LandlockPolicy, error) {
 		DenyAllSockets: egressMode == EgressDenyAll,
 		MinABI:         1,
 	}, nil
+}
+
+// resolveSymlinkTarget resolves a symlink to its canonical target path.
+// Existing targets are resolved via filepath.EvalSymlinks; dangling targets are
+// followed across symlink hops (bounded to prevent loops) and canonicalized via
+// resolveExistingPrefix so containment checks see the true destination rather
+// than the link's own parent directory.
+func resolveSymlinkTarget(path string) (string, error) {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return filepath.Clean(resolved), nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+
+	const maxSymlinkHops = 40
+	cur := filepath.Clean(path)
+	for range maxSymlinkHops {
+		info, err := os.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				resolved := filepath.Clean(resolveExistingPrefix(cur))
+				if abs, aErr := filepath.Abs(resolved); aErr == nil {
+					resolved = filepath.Clean(abs)
+				}
+				return resolved, nil
+			}
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			resolved, err := filepath.EvalSymlinks(cur)
+			if err != nil {
+				return "", err
+			}
+			return filepath.Clean(resolved), nil
+		}
+		rawTarget, err := os.Readlink(cur)
+		if err != nil {
+			return "", err
+		}
+		if !filepath.IsAbs(rawTarget) {
+			rawTarget = filepath.Join(filepath.Dir(cur), rawTarget)
+		}
+		cur = filepath.Clean(rawTarget)
+	}
+	return "", fmt.Errorf("too many symbolic links resolving %q", path)
 }
 
 // setEnvVar returns a copy of env with key set to value, replacing any existing
