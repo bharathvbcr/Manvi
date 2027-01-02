@@ -294,6 +294,92 @@ var (
 		Name:        "allow-verification-exec",
 		Description: "opt in to executing sandboxed affected tests and required repository checks during work.review.pr (default off)",
 	}
+	ServeFlagHostResourceStateFile = CLIFlagSpec{
+		Name:        "host-resource-state-file",
+		Value:       "PATH",
+		Description: "absolute path to the host resource state file (env: MANVI_HOST_RESOURCE_STATE_FILE)",
+	}
+	ServeFlagHostResourceDiskPath = CLIFlagSpec{
+		Name:        "host-resource-disk-path",
+		Value:       "PATH",
+		Description: "filesystem path monitored for free disk space (env: MANVI_HOST_RESOURCE_DISK_PATH)",
+	}
+	ServeFlagHostResourcePollInterval = CLIFlagSpec{
+		Name:        "host-resource-poll-interval",
+		Value:       "DURATION",
+		Description: "positive Go duration between host resource polls (env: MANVI_HOST_RESOURCE_POLL_INTERVAL)",
+	}
+	ServeFlagHostResourceStateMaxAge = CLIFlagSpec{
+		Name:        "host-resource-state-max-age",
+		Value:       "DURATION",
+		Description: "positive Go duration before host resource state is considered stale (env: MANVI_HOST_RESOURCE_STATE_MAX_AGE)",
+	}
+	ServeFlagHostResourceEnterSamples = CLIFlagSpec{
+		Name:        "host-resource-enter-samples",
+		Value:       "N",
+		Description: "consecutive samples (>= 3) required to enter an elevated/severe resource tier (env: MANVI_HOST_RESOURCE_ENTER_SAMPLES)",
+	}
+	ServeFlagHostResourceExitSamples = CLIFlagSpec{
+		Name:        "host-resource-exit-samples",
+		Value:       "N",
+		Description: "consecutive samples (>= 5) required to exit an elevated/severe resource tier (env: MANVI_HOST_RESOURCE_EXIT_SAMPLES)",
+	}
+	ServeFlagHostResourcePressureElevated = CLIFlagSpec{
+		Name:        "host-resource-pressure-elevated",
+		Value:       "N",
+		Description: "memory pressure level (>= 1) for elevated tier (env: MANVI_HOST_RESOURCE_PRESSURE_ELEVATED)",
+	}
+	ServeFlagHostResourcePressureSevere = CLIFlagSpec{
+		Name:        "host-resource-pressure-severe",
+		Value:       "N",
+		Description: "memory pressure level (>= 1) for severe tier (env: MANVI_HOST_RESOURCE_PRESSURE_SEVERE)",
+	}
+	ServeFlagHostResourceLoad1PerCPUElevated = CLIFlagSpec{
+		Name:        "host-resource-load1-per-cpu-elevated",
+		Value:       "FLOAT",
+		Description: "1-minute load per CPU threshold (> 0) for elevated tier (env: MANVI_HOST_RESOURCE_LOAD1_PER_CPU_ELEVATED)",
+	}
+	ServeFlagHostResourceMemAvailElevatedMiB = CLIFlagSpec{
+		Name:        "host-resource-mem-avail-elevated-mib",
+		Value:       "MIB",
+		Description: "available memory threshold in MiB (> 0) for elevated tier (env: MANVI_HOST_RESOURCE_MEM_AVAIL_ELEVATED_MIB)",
+	}
+	ServeFlagHostResourceMemAvailSevereMiB = CLIFlagSpec{
+		Name:        "host-resource-mem-avail-severe-mib",
+		Value:       "MIB",
+		Description: "available memory threshold in MiB (> 0) for severe tier (env: MANVI_HOST_RESOURCE_MEM_AVAIL_SEVERE_MIB)",
+	}
+	ServeFlagHostResourceSwapUsedElevatedMiB = CLIFlagSpec{
+		Name:        "host-resource-swap-used-elevated-mib",
+		Value:       "MIB",
+		Description: "swap used threshold in MiB (> 0) for elevated tier (env: MANVI_HOST_RESOURCE_SWAP_USED_ELEVATED_MIB)",
+	}
+	ServeFlagHostResourceDiskFreeElevatedGiB = CLIFlagSpec{
+		Name:        "host-resource-disk-free-elevated-gib",
+		Value:       "GIB",
+		Description: "free disk space threshold in GiB (> 0) for elevated tier (env: MANVI_HOST_RESOURCE_DISK_FREE_ELEVATED_GIB)",
+	}
+	ServeFlagHostResourceDiskFreeSevereGiB = CLIFlagSpec{
+		Name:        "host-resource-disk-free-severe-gib",
+		Value:       "GIB",
+		Description: "free disk space threshold in GiB (> 0) for severe tier (env: MANVI_HOST_RESOURCE_DISK_FREE_SEVERE_GIB)",
+	}
+	ServeHostResourceFlags = []CLIFlagSpec{
+		ServeFlagHostResourceStateFile,
+		ServeFlagHostResourceDiskPath,
+		ServeFlagHostResourcePollInterval,
+		ServeFlagHostResourceStateMaxAge,
+		ServeFlagHostResourceEnterSamples,
+		ServeFlagHostResourceExitSamples,
+		ServeFlagHostResourcePressureElevated,
+		ServeFlagHostResourcePressureSevere,
+		ServeFlagHostResourceLoad1PerCPUElevated,
+		ServeFlagHostResourceMemAvailElevatedMiB,
+		ServeFlagHostResourceMemAvailSevereMiB,
+		ServeFlagHostResourceSwapUsedElevatedMiB,
+		ServeFlagHostResourceDiskFreeElevatedGiB,
+		ServeFlagHostResourceDiskFreeSevereGiB,
+	}
 	ServeFlags = []CLIFlagSpec{
 		ServeFlagPosture,
 		ServeFlagWorkbenchDB,
@@ -307,6 +393,20 @@ var (
 		ServeFlagApprovalPublicKey,
 		ServeFlagApprovalNonceLedger,
 		ServeFlagAllowVerificationExec,
+		ServeFlagHostResourceStateFile,
+		ServeFlagHostResourceDiskPath,
+		ServeFlagHostResourcePollInterval,
+		ServeFlagHostResourceStateMaxAge,
+		ServeFlagHostResourceEnterSamples,
+		ServeFlagHostResourceExitSamples,
+		ServeFlagHostResourcePressureElevated,
+		ServeFlagHostResourcePressureSevere,
+		ServeFlagHostResourceLoad1PerCPUElevated,
+		ServeFlagHostResourceMemAvailElevatedMiB,
+		ServeFlagHostResourceMemAvailSevereMiB,
+		ServeFlagHostResourceSwapUsedElevatedMiB,
+		ServeFlagHostResourceDiskFreeElevatedGiB,
+		ServeFlagHostResourceDiskFreeSevereGiB,
 	}
 
 	ACPFlagStdio = CLIFlagSpec{

@@ -446,7 +446,7 @@ func TestStateKeepingCommandsLeaveCleanTreeOnInvalidArgs(t *testing.T) {
 		},
 		"reflect": {
 			{"reflect"},
-			{"reflect", "--session=abc"},
+			{"reflect", "--session="},
 			{"reflect", "--bad"},
 		},
 		"watch": {

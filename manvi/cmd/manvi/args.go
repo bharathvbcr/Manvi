@@ -61,6 +61,7 @@ type parsedArgs struct {
 	bools       map[string]bool
 	values      map[string]string
 	multiValues map[string][]string
+	counts      map[string]int
 	positional  []string
 }
 
@@ -75,6 +76,7 @@ func parseStrictSpecArgs(cmd string, args []string, specs []strictFlagSpec) (par
 		bools:       make(map[string]bool),
 		values:      make(map[string]string),
 		multiValues: make(map[string][]string),
+		counts:      make(map[string]int),
 	}
 	rest := args
 	for len(rest) > 0 {
@@ -87,6 +89,7 @@ func parseStrictSpecArgs(cmd string, args []string, specs []strictFlagSpec) (par
 		if spec, ok := byFlag[arg]; ok {
 			if !spec.takesValue {
 				res.bools[spec.name] = true
+				res.counts[spec.name]++
 				continue
 			}
 			if len(rest) == 0 || rest[0] == "" || rest[0] == "--" {
@@ -95,6 +98,7 @@ func parseStrictSpecArgs(cmd string, args []string, specs []strictFlagSpec) (par
 			val := rest[0]
 			rest = rest[1:]
 			res.values[spec.name] = val
+			res.counts[spec.name]++
 			if spec.repeatable {
 				res.multiValues[spec.name] = append(res.multiValues[spec.name], val)
 			}
@@ -106,6 +110,7 @@ func parseStrictSpecArgs(cmd string, args []string, specs []strictFlagSpec) (par
 					return parsedArgs{}, fmt.Errorf("option %q requires a value (see: manvi %s --help)", name, cmd)
 				}
 				res.values[spec.name] = val
+				res.counts[spec.name]++
 				if spec.repeatable {
 					res.multiValues[spec.name] = append(res.multiValues[spec.name], val)
 				}
