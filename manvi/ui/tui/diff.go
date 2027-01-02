@@ -433,16 +433,7 @@ func diffMutedStyle(th Theme, bg render.Color) render.Style {
 }
 
 func diffLineStyle(kind byte, th Theme, bg render.Color) render.Style {
-	switch kind {
-	case '+':
-		return render.Style{Fg: th.Success, Bg: bg}
-	case '-':
-		return render.Style{Fg: th.Danger, Bg: bg}
-	case '@':
-		return render.Style{Fg: th.Info, Bg: bg, Attrs: render.Bold}
-	default:
-		return diffMutedStyle(th, bg)
-	}
+	return th.DiffLineStyle(kind, bg)
 }
 
 func diffUnifiedLineStyle(dl string, th Theme, bg render.Color) render.Style {

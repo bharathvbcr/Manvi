@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "Centralized diff-line, search-match, selection, and status styling behind `Theme` semantic helpers (`DiffLineStyle`, `SearchMatchStyle`, `SelectionStyle`, `Status`) with monochrome attribute fallbacks, tuned `AccentDark` and `FgSubtle` to meet WCAG AA 4.5:1 contrast, and added automated contrast, monochrome, and static selection-bypass regression tests."
+}

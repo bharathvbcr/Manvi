@@ -195,12 +195,9 @@ func diffTokenStyle(tk tokenKind, diffKind byte, th Theme) render.Style {
 	if diffKind == ' ' {
 		return codeTokenStyle(tk, th)
 	}
-	lineFg := th.Success
-	if diffKind == '-' {
-		lineFg = th.Danger
-	}
+	base := th.DiffLineStyle(diffKind, th.Bg)
 	if th.monochrome() {
-		return codeTokenStyle(tk, th)
+		return base
 	}
 	switch tk {
 	case tokKeyword:
@@ -214,7 +211,7 @@ func diffTokenStyle(tk tokenKind, diffKind byte, th Theme) render.Style {
 	case tokComment:
 		return render.Style{Fg: th.FgSubtle, Bg: th.Bg, Attrs: render.Italic}
 	default:
-		return render.Style{Fg: lineFg, Bg: th.Bg}
+		return base
 	}
 }
 

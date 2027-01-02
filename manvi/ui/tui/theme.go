@@ -125,7 +125,7 @@ func Dark() Theme {
 
 		Fg:       render.Hex("#e6edf3"),
 		FgMuted:  render.Hex("#9198a1"),
-		FgSubtle: render.Hex("#6e7681"),
+		FgSubtle: render.Hex("#848d97"),
 		FgOn:     render.Hex("#0d1117"),
 
 		Accent:    render.Hex(brand.AccentDark),
@@ -155,7 +155,7 @@ func Light() Theme {
 
 		Fg:       render.Hex("#1f2328"),
 		FgMuted:  render.Hex("#59636e"),
-		FgSubtle: render.Hex("#818b98"),
+		FgSubtle: render.Hex("#5f6873"),
 		FgOn:     render.Hex("#ffffff"),
 
 		Accent:    render.Hex(brand.AccentLight),
@@ -377,6 +377,57 @@ func (t Theme) SelectionStyle(base render.Style) render.Style {
 		base.Attrs |= render.Reverse
 	}
 	return base
+}
+
+// DiffLineStyle returns the semantic style for a unified diff line on bg.
+// Under colour profiles it uses Success, Danger, Info, and FgMuted; under
+// monochrome/NO_COLOR it adds Bold for additions, Italic for deletions,
+// Underline for hunk headers, and Dim (via Muted) for context lines so diff
+// polarity stays unmistakable across wrapped continuation rows.
+func (t Theme) DiffLineStyle(kind byte, bg render.Color) render.Style {
+	switch kind {
+	case '+':
+		s := render.Style{Fg: t.Success, Bg: bg}
+		if t.monochrome() {
+			s.Attrs |= render.Bold
+		}
+		return s
+	case '-':
+		s := render.Style{Fg: t.Danger, Bg: bg}
+		if t.monochrome() {
+			s.Attrs |= render.Italic
+		}
+		return s
+	case '@':
+		s := render.Style{Fg: t.Info, Bg: bg, Attrs: render.Bold}
+		if t.monochrome() {
+			s.Attrs |= render.Underline
+		}
+		return s
+	default:
+		s := t.Muted()
+		s.Bg = bg
+		return s
+	}
+}
+
+// SearchMatchStyle returns the highlight style for an inline search match.
+// Under colour profiles non-active matches use Selection and active matches
+// invert Warn foreground; under monochrome/NO_COLOR non-active matches use
+// Underline|Bold and active matches use Reverse|Bold.
+func (t Theme) SearchMatchStyle(active bool) render.Style {
+	if active {
+		s := render.Style{Fg: t.Bg, Bg: t.Status(StatusWarn).Fg, Attrs: render.Bold}
+		if t.monochrome() {
+			s.Attrs |= render.Reverse
+		}
+		return s
+	}
+	s := render.Style{Fg: t.Fg, Bg: t.Selection, Attrs: render.Bold}
+	if t.monochrome() {
+		s.Attrs |= render.Underline
+	}
+	return s
 }
 
 // HoverStyle adapts a base style for a pointer-hovered row. Under colour

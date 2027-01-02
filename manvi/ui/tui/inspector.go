@@ -1167,34 +1167,38 @@ func (ins *Inspector) drawStepsTab(b *render.Buffer, r render.Rect, th Theme, en
 				}
 			}
 			sel := idx == ins.agentIdx
-			bg := th.Bg
+			rowStyle := func(s render.Style) render.Style {
+				if sel {
+					return th.SelectionStyle(s)
+				}
+				return s
+			}
 			caret := "  "
 			if sel {
-				bg = th.Selection
 				caret = g.Caret + " "
 			}
-			infoSt := th.Status(StatusInfo).Background(bg)
+			infoSt := rowStyle(th.Status(StatusInfo).Background(th.Bg))
 			if sel {
 				infoSt = infoSt.With(render.Bold)
 			}
 			hdr := render.Styled(caret+chev+" ["+ag+"] ", infoSt).
-				Append(fmt.Sprintf("%d events", len(list)), th.Subtle().Background(bg))
+				Append(fmt.Sprintf("%d events", len(list)), rowStyle(th.Subtle().Background(th.Bg)))
 			if blocks > 0 {
-				hdr = hdr.Append(fmt.Sprintf(" %s %d failed", g.Dot, blocks), th.Status(StatusBlock).Background(bg))
+				hdr = hdr.Append(fmt.Sprintf(" %s %d failed", g.Dot, blocks), rowStyle(th.Status(StatusBlock).Background(th.Bg)))
 			}
 			if grants > 0 {
-				hdr = hdr.Append(fmt.Sprintf(" %s %d granted", g.Dot, grants), th.Status(StatusGranted).Background(bg))
+				hdr = hdr.Append(fmt.Sprintf(" %s %d granted", g.Dot, grants), rowStyle(th.Status(StatusGranted).Background(th.Bg)))
 			}
 			if degraded > 0 {
-				hdr = hdr.Append(fmt.Sprintf(" %s %d unrun", g.Dot, degraded), th.Status(StatusDegraded).Background(bg))
+				hdr = hdr.Append(fmt.Sprintf(" %s %d unrun", g.Dot, degraded), rowStyle(th.Status(StatusDegraded).Background(th.Bg)))
 			}
 			if warns > 0 {
-				hdr = hdr.Append(fmt.Sprintf(" %s %d warn", g.Dot, warns), th.Status(StatusWarn).Background(bg))
+				hdr = hdr.Append(fmt.Sprintf(" %s %d warn", g.Dot, warns), rowStyle(th.Status(StatusWarn).Background(th.Bg)))
 			}
 			hdr = hdr.Truncate(r.W)
 			if sel {
 				if pad := r.W - hdr.Width(); pad > 0 {
-					hdr = hdr.Append(strings.Repeat(" ", pad), render.Style{Bg: bg})
+					hdr = hdr.Append(strings.Repeat(" ", pad), th.SelectionStyle(render.Style{Bg: th.Bg}))
 				}
 			}
 			agentLines[len(lines)] = agentRow{idx: idx, agent: ag}
@@ -1319,10 +1323,14 @@ func (ins *Inspector) drawDiffsTab(b *render.Buffer, r render.Rect, th Theme, ed
 		ie := edits[k]
 		ed := ie.edit
 		sel := k == idx
-		bg := th.Bg
+		rowStyle := func(s render.Style) render.Style {
+			if sel {
+				return th.SelectionStyle(s)
+			}
+			return s
+		}
 		if sel {
-			bg = th.Selection
-			b.Fill(render.Rect{X: r.X, Y: y, W: r.W, H: 1}, ' ', render.Style{Bg: bg})
+			b.Fill(render.Rect{X: r.X, Y: y, W: r.W, H: 1}, ' ', th.SelectionStyle(render.Style{Bg: th.Bg}))
 		}
 		caret := "  "
 		if sel {
@@ -1331,16 +1339,16 @@ func (ins *Inspector) drawDiffsTab(b *render.Buffer, r render.Rect, th Theme, ed
 		var line render.Line
 		cleanPath := sanitizeHeaderPath(ed.Path)
 		linkURL := fileLinkURL(ed.Path, workspaceRoot)
-		pathStyle := render.Style{Fg: th.Info, Bg: bg}
+		pathStyle := rowStyle(render.Style{Fg: th.Info, Bg: th.Bg})
 		badge := "M"
-		badgeStyle := render.Style{Fg: th.Accent, Bg: bg}
+		badgeStyle := rowStyle(render.Style{Fg: th.Accent, Bg: th.Bg})
 		if ed.Tool == "delete_file" {
 			badge = "D"
-			badgeStyle = render.Style{Fg: th.Danger, Bg: bg}
+			badgeStyle = rowStyle(render.Style{Fg: th.Danger, Bg: th.Bg})
 		}
 		switch {
 		case ie.pending:
-			warnSt := th.Status(StatusWarn).With(render.Bold).Background(bg)
+			warnSt := rowStyle(th.Status(StatusWarn).With(render.Bold).Background(th.Bg))
 			lead := caret + g.Tool + " "
 			if ed.Tool == "delete_file" {
 				lead = caret + g.Tool + " D "
@@ -1349,8 +1357,7 @@ func (ins *Inspector) drawDiffsTab(b *render.Buffer, r render.Rect, th Theme, ed
 				AppendLink(cleanPath, linkURL, pathStyle).
 				Append(" (pending)", warnSt)
 		case ie.status == StatusGranted || ie.status == StatusDegraded || ie.status == StatusWarn:
-			st := th.Status(ie.status)
-			st.Bg = bg
+			st := rowStyle(th.Status(ie.status).Background(th.Bg))
 			glyph := g.Granted
 			tag := " [granted]"
 			switch ie.status {
@@ -1369,13 +1376,13 @@ func (ins *Inspector) drawDiffsTab(b *render.Buffer, r render.Rect, th Theme, ed
 				AppendLink(cleanPath, linkURL, pathStyle)
 		}
 		if ed.Added > 0 {
-			line = line.Append(" +"+groupDigits(ed.Added), render.Style{Fg: th.Success, Bg: bg})
+			line = line.Append(" +"+groupDigits(ed.Added), rowStyle(th.DiffLineStyle('+', th.Bg)))
 		}
 		if ed.Removed > 0 {
-			line = line.Append(" -"+groupDigits(ed.Removed), render.Style{Fg: th.Danger, Bg: bg})
+			line = line.Append(" -"+groupDigits(ed.Removed), rowStyle(th.DiffLineStyle('-', th.Bg)))
 		}
 		if ed.AllowMultiple && (ed.Added > 0 || ed.Removed > 0) {
-			line = line.Append(" /match", render.Style{Fg: th.Subtle().Fg, Bg: bg})
+			line = line.Append(" /match", rowStyle(th.Subtle().Background(th.Bg)))
 		}
 		if sel {
 			modeLbl := ""
@@ -1389,9 +1396,7 @@ func (ins *Inspector) drawDiffsTab(b *render.Buffer, r render.Rect, th Theme, ed
 				modeLbl = "file deleted"
 			}
 			if modeLbl != "" {
-				modeSt := th.Subtle()
-				modeSt.Bg = bg
-				line = line.Append("  "+g.Dot+" "+modeLbl, modeSt)
+				line = line.Append("  "+g.Dot+" "+modeLbl, rowStyle(th.Subtle().Background(th.Bg)))
 			}
 		}
 		line.Truncate(r.W).Draw(b, r.X, y)
