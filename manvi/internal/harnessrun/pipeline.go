@@ -16,6 +16,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcgrep"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
+	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
@@ -24,6 +25,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	_ "github.com/bharathvbcr/Manvi/manvi/internal/scriptenv" // the scripts' MANVI_* variables; see the package doc
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock/awsprofile"
+	"github.com/bharathvbcr/Manvi/manvi/llm/redact"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
@@ -249,8 +251,9 @@ func BuildPipeline(ctx context.Context, cfg PipelineConfig) (*Pipeline, error) {
 			cv.SetBufferCaps(tools.DefaultMaxProbesPerTurn, tools.DefaultMaxReceiptsPerTurn)
 		}
 	}
+	dcScrubber := &dcredact.Scrubber{}
 	pipeline.SetScrubber(func(text string) string {
-		return scrubber.Clean(text)
+		return redact.ScrubToolOutput(context.Background(), text, scrubber, dcScrubber)
 	})
 	if err := native.Register(pipeline); err != nil {
 		native.Close()

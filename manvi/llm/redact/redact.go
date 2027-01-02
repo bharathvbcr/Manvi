@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -329,6 +330,88 @@ func (p *Provider) ScrubText(ctx context.Context, text string) (string, error) {
 	return p.scrubText(ctx, dcScrubber, text)
 }
 
+// ScrubToolOutput scrubs a tool result string through creds (operator
+// credentials) first and then through dcScrubber plus Manvi's supplemental
+// secret-assignment patterns so repository secrets are redacted before reaching
+// session logs or model context. It fails closed to credentials.Withheld if
+// creds is unarmed or dcScrubber returns an error, never echoing raw secret
+// values.
+func ScrubToolOutput(ctx context.Context, text string, creds CredentialCleaner, dcScrubber *dcredact.Scrubber) string {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if dcScrubber == nil {
+		dcScrubber = &dcredact.Scrubber{}
+	}
+	p := &Provider{
+		DCRedact:    dcScrubber,
+		Credentials: creds,
+	}
+	cleaned, err := p.scrubText(ctx, dcScrubber, text)
+	if err != nil {
+		return credentials.Withheld
+	}
+	return cleaned
+}
+
+var (
+	// Supplemental contextual secret-assignment patterns for common *_secret
+	// environment variables (such as API_SECRET=... in .env files) that
+	// DevCouncil's pure-Go fallback list omits when the dcredact binary is
+	// absent.
+	supplementalSecretQuotedRe   = regexp.MustCompile(`(?i)((?:^|[^A-Za-z0-9_])["']?(?:[A-Za-z0-9_.-]*[_-])?(?:api_secret|app_secret|auth_secret|webhook_secret|signing_secret|session_secret|jwt_secret|token_secret|shared_secret|cookie_secret|db_secret)["']?\s*[:=]\s*["'])([^"'\r\n\\]+)(["'])`)
+	supplementalSecretUnquotedRe = regexp.MustCompile(`(?i)((?:^|[^A-Za-z0-9_])(?:[A-Za-z0-9_.-]*[_-])?(?:api_secret|app_secret|auth_secret|webhook_secret|signing_secret|session_secret|jwt_secret|token_secret|shared_secret|cookie_secret|db_secret)\s*[:=]\s*)([^\s"'` + "`" + `\\;,)\r\n}]+)`)
+)
+
+func isInertSecretAssignmentValue(val string) bool {
+	v := strings.TrimSpace(val)
+	if v == "" || strings.HasPrefix(v, "[REDACTED") || strings.HasPrefix(v, "$") || strings.HasPrefix(v, "${") {
+		return true
+	}
+	switch strings.ToLower(v) {
+	case "true", "false", "null", "none", "nil", "0", "1", "redacted", "changeme", "example", "placeholder":
+		return true
+	}
+	return false
+}
+
+func scrubSupplementalSecrets(text string) string {
+	out := replaceSubmatchGroup(text, supplementalSecretQuotedRe, 2, "[REDACTED:credential]")
+	out = replaceSubmatchGroup(out, supplementalSecretUnquotedRe, 2, "[REDACTED:credential]")
+	return out
+}
+
+func replaceSubmatchGroup(text string, re *regexp.Regexp, valueGroup int, marker string) string {
+	matches := re.FindAllStringSubmatchIndex(text, -1)
+	if len(matches) == 0 {
+		return text
+	}
+	var b strings.Builder
+	last := 0
+	changed := false
+	for _, idx := range matches {
+		start, end := idx[2*valueGroup], idx[2*valueGroup+1]
+		if start < 0 || end < 0 || start < last {
+			continue
+		}
+		if isInertSecretAssignmentValue(text[start:end]) {
+			continue
+		}
+		if !changed {
+			b.Grow(len(text))
+			changed = true
+		}
+		b.WriteString(text[last:start])
+		b.WriteString(marker)
+		last = end
+	}
+	if !changed {
+		return text
+	}
+	b.WriteString(text[last:])
+	return b.String()
+}
+
 func (p *Provider) scrubText(ctx context.Context, dcScrubber *dcredact.Scrubber, text string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -346,6 +429,7 @@ func (p *Provider) scrubText(ctx context.Context, dcScrubber *dcredact.Scrubber,
 	}
 	scrubbed, err := dcScrubber.Scrub(ctx, current)
 	if err == nil {
+		scrubbed = scrubSupplementalSecrets(scrubbed)
 		scrubbed, err = p.scrubEncoded(ctx, dcScrubber, scrubbed)
 	}
 	if err != nil {
@@ -415,8 +499,12 @@ func (p *Provider) scrubEncoded(ctx context.Context, dcScrubber *dcredact.Scrubb
 		}
 	}
 	again, err := dcScrubber.Scrub(ctx, current)
-	if err != nil || again == plain {
+	if err != nil {
 		return text, err
+	}
+	again = scrubSupplementalSecrets(again)
+	if again == plain {
+		return text, nil
 	}
 	return inPlace(text, plain, again, from), nil
 }

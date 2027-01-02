@@ -200,7 +200,7 @@ func TestProfileDeniesExactlyWhatTheMatcherMatches(t *testing.T) {
 		}
 		rel, _ := filepath.Rel(root, p)
 		all = append(all, p)
-		if fnmatch.MatchAnyFold(policy.SecretPathPatterns, filepath.ToSlash(rel)) {
+		if fnmatch.MatchAnyFold(policy.SecretPathPatterns, filepath.ToSlash(rel)) || isGitConfigPath(filepath.ToSlash(rel)) {
 			want[p] = true
 		}
 		return nil

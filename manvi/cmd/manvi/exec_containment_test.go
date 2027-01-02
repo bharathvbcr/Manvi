@@ -70,25 +70,60 @@ func TestExecContainmentStrictPostureDefaultsAndOverrides(t *testing.T) {
 		t.Errorf("strict/windows = %q, want off", mode)
 	}
 
-	// Under dev and yolo postures at OriginDefault: off on all platforms.
-	for _, posture := range []string{flags.PostureDev, flags.PostureYolo} {
-		reg := newFullReg(t, posture)
-		for _, goos := range []string{"darwin", "linux", "windows"} {
-			if mode, origin := effectiveExecContainmentForOS(reg, goos); mode != execContainmentOff || origin != flags.OriginDefault {
-				t.Errorf("%s/%s = (%q, %q), want (off, default)", posture, goos, mode, origin)
-			}
+	// Under dev posture at OriginDefault: enables secret containment when a
+	// host sandbox launcher is available, and falls back to off when none is.
+	oldAvail := execContainmentLauncherAvailableForOS
+	t.Cleanup(func() { execContainmentLauncherAvailableForOS = oldAvail })
+
+	execContainmentLauncherAvailableForOS = func(goos string) bool {
+		return goos == "darwin" || goos == "linux"
+	}
+	devReg := newFullReg(t, flags.PostureDev)
+	if mode, origin := effectiveExecContainmentForOS(devReg, "darwin"); mode != execContainmentSecrets || !strings.Contains(string(origin), flags.PostureDev) {
+		t.Errorf("dev/darwin (launcher available) = (%q, %q), want (secrets, harness.posture=dev/...)", mode, origin)
+	}
+	if mode, origin := effectiveExecContainmentForOS(devReg, "linux"); mode != execContainmentWorkspace || !strings.Contains(string(origin), flags.PostureDev) {
+		t.Errorf("dev/linux (launcher available) = (%q, %q), want (workspace, harness.posture=dev/...)", mode, origin)
+	}
+	if mode, origin := effectiveExecContainmentForOS(devReg, "windows"); mode != execContainmentOff || origin != flags.OriginDefault {
+		t.Errorf("dev/windows = (%q, %q), want (off, default)", mode, origin)
+	}
+
+	// Under yolo posture at OriginDefault: always off even when launchers exist.
+	yoloReg := newFullReg(t, flags.PostureYolo)
+	for _, goos := range []string{"darwin", "linux", "windows"} {
+		if mode, origin := effectiveExecContainmentForOS(yoloReg, goos); mode != execContainmentOff || origin != flags.OriginDefault {
+			t.Errorf("yolo/%s = (%q, %q), want (off, default)", goos, mode, origin)
 		}
 	}
 
-	// Explicit operator overrides take precedence over strict posture defaults.
-	for _, explicit := range []string{execContainmentOff, execContainmentSecrets, execContainmentWorkspace} {
-		reg := newFullReg(t, flags.PostureStrict)
-		if err := reg.Set(flags.Human, execContainmentKey, explicit); err != nil {
-			t.Fatal(err)
+	// When no host sandbox launcher is available, dev falls back to off while
+	// strict stays fail-closed and explicit overrides still win.
+	execContainmentLauncherAvailableForOS = func(string) bool { return false }
+	for _, goos := range []string{"darwin", "linux", "windows"} {
+		if mode, origin := effectiveExecContainmentForOS(devReg, goos); mode != execContainmentOff || origin != flags.OriginDefault {
+			t.Errorf("dev/%s (no launcher) = (%q, %q), want (off, default)", goos, mode, origin)
 		}
-		for _, goos := range []string{"darwin", "linux"} {
-			if mode, origin := effectiveExecContainmentForOS(reg, goos); mode != explicit || origin != flags.OriginOverride {
-				t.Errorf("strict explicit %q on %s = (%q, %q), want (%q, override)", explicit, goos, mode, origin, explicit)
+	}
+	if mode, origin := effectiveExecContainmentForOS(strictReg, "darwin"); mode != execContainmentSecrets || !strings.Contains(string(origin), flags.PostureStrict) {
+		t.Errorf("strict/darwin (no launcher) = (%q, %q), want (secrets, harness.posture=strict/...)", mode, origin)
+	}
+	if mode, origin := effectiveExecContainmentForOS(strictReg, "linux"); mode != execContainmentWorkspace || !strings.Contains(string(origin), flags.PostureStrict) {
+		t.Errorf("strict/linux (no launcher) = (%q, %q), want (workspace, harness.posture=strict/...)", mode, origin)
+	}
+
+	// Explicit operator overrides take precedence over both strict and dev posture defaults.
+	execContainmentLauncherAvailableForOS = func(goos string) bool { return goos == "darwin" || goos == "linux" }
+	for _, posture := range []string{flags.PostureStrict, flags.PostureDev} {
+		for _, explicit := range []string{execContainmentOff, execContainmentSecrets, execContainmentWorkspace} {
+			reg := newFullReg(t, posture)
+			if err := reg.Set(flags.Human, execContainmentKey, explicit); err != nil {
+				t.Fatal(err)
+			}
+			for _, goos := range []string{"darwin", "linux"} {
+				if mode, origin := effectiveExecContainmentForOS(reg, goos); mode != explicit || origin != flags.OriginOverride {
+					t.Errorf("%s explicit %q on %s = (%q, %q), want (%q, override)", posture, explicit, goos, mode, origin, explicit)
+				}
 			}
 		}
 	}

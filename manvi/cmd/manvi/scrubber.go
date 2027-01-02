@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"os"
 	"strings"
 	"sync"
 
+	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock/awsprofile"
+	"github.com/bharathvbcr/Manvi/manvi/llm/redact"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 )
 
@@ -105,10 +108,13 @@ func knownSecretMaxLenIn(s *credentials.Scrubber, r *credentials.Resolver) func(
 }
 
 // armedClean is the tool pipeline's scrubber: re-armed before each result, so
-// a server registered mid-session is covered from its first failure.
+// a server registered mid-session is covered from its first failure, then
+// layered with dcredact.Scrubber so repository secret patterns are also
+// scrubbed before tool results reach session logs or model context.
 func armedClean(s *credentials.Scrubber, r *credentials.Resolver) func(string) string {
+	dcScrubber := &dcredact.Scrubber{}
 	return func(text string) string {
 		armScrubber(s, r)
-		return s.Clean(text)
+		return redact.ScrubToolOutput(context.Background(), text, s, dcScrubber)
 	}
 }

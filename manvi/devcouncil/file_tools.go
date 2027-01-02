@@ -235,6 +235,15 @@ func (r *Registry) readFile(ctx context.Context, call tools.Call) tools.Result {
 	if decision.Blocked() {
 		return r.refusal(decision)
 	}
+	if isGitConfigPath(rel) {
+		return r.refusal(policy.Decision{
+			Action:   policy.Deny,
+			Rule:     policy.RuleSecretRead,
+			Severity: policy.Hard,
+			Reason:   fmt.Sprintf("path %q is a git configuration file that may contain embedded credentials", rel),
+			Target:   rel,
+		})
+	}
 	data, err := readContained(ctx, r.deps.Root, rel, maxToolReadBytes)
 	if err != nil {
 		return tools.Errorf("reading %s: %v", args.Path, err)
@@ -1510,7 +1519,7 @@ func (r *Registry) candidateRefusal(name string, dirs *plainDirs) (string, stamp
 	if !cleanName(name) || !dirs.plain(path.Dir(name)) {
 		return r.readRefusal(name), stampedName{}
 	}
-	if policy.SecretPathSpelling(name) {
+	if isSecretReadSpelling(name) {
 		return string(policy.RuleSecretRead), stampedName{}
 	}
 	full := filepath.Join(r.deps.Root, filepath.FromSlash(name))

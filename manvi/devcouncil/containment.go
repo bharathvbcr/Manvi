@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -149,6 +150,23 @@ func discoverSecrets(ctx context.Context, root string, m policy.Matcher, allowPa
 	if err != nil {
 		return nil, nil, 0, err
 	}
+	gitConfigs, err := discoverGitConfigPaths(root)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if len(gitConfigs) > 0 {
+		fileSet := make(map[string]bool, len(files)+len(gitConfigs))
+		for _, f := range files {
+			fileSet[f] = true
+		}
+		for _, f := range gitConfigs {
+			fileSet[f] = true
+		}
+		files = sortedPaths(fileSet)
+		if rev != 0 {
+			rev = mixPathsRevision(rev, gitConfigs)
+		}
+	}
 	if len(resolvedAllow) > 0 {
 		rev = 0
 	}
@@ -157,6 +175,175 @@ func discoverSecrets(ctx context.Context, root string, m policy.Matcher, allowPa
 		return nil, nil, 0, err
 	}
 	return files, dirs, rev, nil
+}
+
+// mixPathsRevision folds extra discovered paths into a non-zero cache revision
+// so seatbeltProfileCache still hits when the set is unchanged and invalidates
+// if any git config path appears, disappears, or changes.
+func mixPathsRevision(rev uint64, paths []string) uint64 {
+	h := fnv.New64a()
+	var buf [8]byte
+	for i := range 8 {
+		buf[i] = byte(rev >> (8 * i))
+	}
+	_, _ = h.Write(buf[:])
+	for _, p := range paths {
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(p))
+	}
+	out := h.Sum64()
+	if out == 0 {
+		return 1
+	}
+	return out
+}
+
+// discoverGitConfigPaths returns canonical paths to existing git configuration
+// files for root: .git/config, .git/config.worktree, .git/worktrees/*/config,
+// .git/modules/**/config, and when .git is a gitdir pointer file (worktree or
+// submodule), the resolved gitdir and common-dir config files.
+func discoverGitConfigPaths(root string) ([]string, error) {
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, fmt.Errorf("resolving containment root %s: %w", root, err)
+	}
+	gitEntry := filepath.Join(realRoot, ".git")
+	info, err := os.Lstat(gitEntry)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("stat %s: %w", gitEntry, err)
+	}
+
+	found := map[string]bool{}
+	var gitDirs []string
+
+	switch {
+	case info.IsDir():
+		if resolved, rErr := filepath.EvalSymlinks(gitEntry); rErr == nil {
+			gitDirs = append(gitDirs, resolved)
+		} else {
+			gitDirs = append(gitDirs, gitEntry)
+		}
+	case info.Mode().IsRegular():
+		if gitDir, ok := readGitDirPointer(realRoot, gitEntry); ok {
+			gitDirs = append(gitDirs, gitDir)
+			if commonDir, ok := readGitCommonDir(gitDir); ok && commonDir != gitDir {
+				gitDirs = append(gitDirs, commonDir)
+			}
+		}
+	case info.Mode()&fs.ModeSymlink != 0:
+		if resolved, rErr := filepath.EvalSymlinks(gitEntry); rErr == nil {
+			if st, sErr := os.Stat(resolved); sErr == nil && st.IsDir() {
+				gitDirs = append(gitDirs, resolved)
+			}
+		}
+	}
+
+	for _, dir := range gitDirs {
+		collectGitDirConfigFiles(dir, found)
+	}
+	if len(found) == 0 {
+		return nil, nil
+	}
+	return sortedPaths(found), nil
+}
+
+func readGitDirPointer(baseDir, dotGitFile string) (string, bool) {
+	raw, err := os.ReadFile(dotGitFile) // #nosec G304 -- .git pointer inside repository root
+	if err != nil {
+		return "", false
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if rest, ok := strings.CutPrefix(line, "gitdir:"); ok {
+			target := strings.TrimSpace(rest)
+			if target == "" {
+				return "", false
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(baseDir, target)
+			}
+			if resolved, rErr := filepath.EvalSymlinks(target); rErr == nil {
+				return resolved, true
+			}
+			return filepath.Clean(target), true
+		}
+	}
+	return "", false
+}
+
+func readGitCommonDir(gitDir string) (string, bool) {
+	raw, err := os.ReadFile(filepath.Join(gitDir, "commondir")) // #nosec G304 -- git commondir pointer
+	if err != nil {
+		return "", false
+	}
+	target := strings.TrimSpace(string(raw))
+	if target == "" {
+		return "", false
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(gitDir, target)
+	}
+	if resolved, rErr := filepath.EvalSymlinks(target); rErr == nil {
+		return resolved, true
+	}
+	return filepath.Clean(target), true
+}
+
+func collectGitDirConfigFiles(gitDir string, found map[string]bool) {
+	addIfFile := func(p string) {
+		info, err := os.Stat(p)
+		if err != nil || info.IsDir() {
+			return
+		}
+		if resolved, rErr := filepath.EvalSymlinks(p); rErr == nil {
+			found[resolved] = true
+			return
+		}
+		found[filepath.Clean(p)] = true
+	}
+
+	addIfFile(filepath.Join(gitDir, "config"))
+	addIfFile(filepath.Join(gitDir, "config.worktree"))
+
+	// .git/worktrees/<name>/config(.worktree)
+	worktreesDir := filepath.Join(gitDir, "worktrees")
+	if entries, err := os.ReadDir(worktreesDir); err == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			wtDir := filepath.Join(worktreesDir, entry.Name())
+			addIfFile(filepath.Join(wtDir, "config"))
+			addIfFile(filepath.Join(wtDir, "config.worktree"))
+		}
+	}
+
+	// .git/modules/<...>/config(.worktree)
+	modulesDir := filepath.Join(gitDir, "modules")
+	if st, err := os.Stat(modulesDir); err == nil && st.IsDir() {
+		const maxModuleEntries = 4096
+		visited := 0
+		_ = filepath.WalkDir(modulesDir, func(p string, d fs.DirEntry, wErr error) error {
+			if wErr != nil {
+				return nil //nolint:nilerr // best-effort module config walk
+			}
+			visited++
+			if visited > maxModuleEntries {
+				return fs.SkipAll
+			}
+			if d.IsDir() {
+				return nil
+			}
+			name := strings.ToLower(d.Name())
+			if name == "config" || name == "config.worktree" {
+				addIfFile(p)
+			}
+			return nil
+		})
+	}
 }
 
 // resolveContainmentAllowPaths normalizes operator-supplied repo-relative

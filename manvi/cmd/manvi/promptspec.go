@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
@@ -18,6 +20,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/prompt"
+	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -68,10 +71,46 @@ func isExecContainmentKey(key string) bool {
 	return key == execContainmentKey || key == execContainmentAllowPathsKey
 }
 
+// execContainmentLauncherAvailableForOS reports whether the host has a
+// supported OS sandbox launcher for goos: /usr/bin/sandbox-exec on darwin or a
+// working bwrap on linux. Replaced only in tests.
+var execContainmentLauncherAvailableForOS = defaultExecContainmentLauncherAvailableForOS
+
+func defaultExecContainmentLauncherAvailableForOS(goos string) bool {
+	switch goos {
+	case "darwin":
+		info, err := os.Stat(sandbox.SandboxExecPath)
+		return err == nil && !info.IsDir() && info.Mode().Perm()&0o111 != 0
+	case "linux":
+		if runtime.GOOS != "linux" {
+			return false
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return sandbox.ProbeLauncher(ctx) == nil
+	default:
+		return false
+	}
+}
+
+var warnDevContainmentUnavailable sync.Once
+
 // execContainmentMode returns the effective containment mode for the current
-// host OS.
+// host OS. When default dev posture falls back to off because no OS sandbox
+// launcher is available on this host, it emits a one-time warning on stderr.
 func execContainmentMode(reg *flags.Registry) string {
-	mode, _ := effectiveExecContainment(reg)
+	mode, origin := effectiveExecContainment(reg)
+	if mode == execContainmentOff && origin == flags.OriginDefault && reg != nil {
+		if posture, _, err := reg.String(flags.HarnessPosture); err == nil && posture == flags.PostureDev {
+			if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+				warnDevContainmentUnavailable.Do(func() {
+					_, _ = fmt.Fprintf(os.Stderr,
+						"manvi: OS secret-file containment is unavailable on this %s host in default dev posture; "+
+							"relying on read gating and fail-closed LLM egress redaction\n", runtime.GOOS)
+				})
+			}
+		}
+	}
 	return mode
 }
 
@@ -83,9 +122,12 @@ func effectiveExecContainment(reg *flags.Registry) (string, flags.Origin) {
 
 // effectiveExecContainmentForOS resolves the effective containment mode and
 // origin for goos. Explicit operator settings always win; when
-// harness.exec_containment is at OriginDefault and harness.posture is strict,
-// darwin resolves to secrets and linux resolves to workspace, while dev and
-// yolo remain off.
+// harness.exec_containment is at OriginDefault:
+//   - strict posture resolves to secrets on darwin and workspace on linux (fail-closed),
+//   - dev posture resolves to secrets on darwin when /usr/bin/sandbox-exec is
+//     executable and workspace on linux when bwrap is available (falling back
+//     to off when no supported host sandbox launcher exists),
+//   - yolo posture remains off.
 func effectiveExecContainmentForOS(reg *flags.Registry, goos string) (string, flags.Origin) {
 	mode, origin, err := reg.String(execContainmentKey)
 	if err != nil {
@@ -101,8 +143,20 @@ func effectiveExecContainmentForOS(reg *flags.Registry, goos string) (string, fl
 	if err != nil {
 		return execContainmentOff, flags.OriginDefault
 	}
-	if posture == flags.PostureStrict {
+	switch posture {
+	case flags.PostureStrict:
 		derivedOrigin := flags.Origin(fmt.Sprintf("%s=%s/%s", flags.HarnessPosture, flags.PostureStrict, postureOrigin))
+		switch goos {
+		case "darwin":
+			return execContainmentSecrets, derivedOrigin
+		case "linux":
+			return execContainmentWorkspace, derivedOrigin
+		}
+	case flags.PostureDev:
+		if !execContainmentLauncherAvailableForOS(goos) {
+			return execContainmentOff, flags.OriginDefault
+		}
+		derivedOrigin := flags.Origin(fmt.Sprintf("%s=%s/%s", flags.HarnessPosture, flags.PostureDev, postureOrigin))
 		switch goos {
 		case "darwin":
 			return execContainmentSecrets, derivedOrigin
