@@ -654,7 +654,7 @@ func TestAgyRealBinaryACPHandshakeAndCrossProcessResume(t *testing.T) {
 		_, _ = s1.Close()
 		t.Fatalf("unexpected real agy effective config: %+v", eff1)
 	}
-	if _, err := s1.Close(); err != nil {
+	if _, err := s1.Close(); unexpectedCloseErr(err) {
 		t.Fatalf("Close s1: %v", err)
 	}
 
@@ -728,7 +728,7 @@ func TestAgyMcpServersAndGracefulCancelCloseOnShutdown(t *testing.T) {
 	if err := s.StartTurn(t.Context(), "stay in flight"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Close(); err != nil {
+	if _, err := s.Close(); unexpectedCloseErr(err) {
 		t.Fatalf("Close active turn: %v", err)
 	}
 	loggedClose, err := os.ReadFile(closeLog) //nolint:gosec // G304: reads a path the test built

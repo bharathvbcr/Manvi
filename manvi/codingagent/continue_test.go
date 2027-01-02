@@ -119,7 +119,7 @@ func TestClaudeContinueTurnRefusesAfterCloseAndAfterTheProcessIsGone(t *testing.
 		t.Fatal(err)
 	}
 	collect(t, closed)
-	if _, err := closed.Close(); err != nil {
+	if _, err := closed.Close(); unexpectedCloseErr(err) {
 		t.Fatal(err)
 	}
 	requireRefused(t, closed.ContinueTurn(t.Context(), "after close"), ErrSessionClosed)
@@ -314,7 +314,7 @@ func TestCodexContinueTurnRefusesAfterClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	collectCodex(t, s)
-	if _, err := s.Close(); err != nil {
+	if _, err := s.Close(); unexpectedCloseErr(err) {
 		t.Fatal(err)
 	}
 	requireRefused(t, s.ContinueTurn(t.Context(), "after close"), ErrSessionClosed)

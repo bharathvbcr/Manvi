@@ -126,8 +126,8 @@ func TestAdvB27EveryListingFailingCostsOneReapBudgetForASurvivingMember(t *testi
 	if c.membersKnown {
 		t.Fatal("membersKnown is true although both listings failed")
 	}
-	if !c.groupLive() {
-		t.Fatal("groupLive is false for a group with a live member and no listing")
+	if live, err := c.groupLive(); err != nil || !live {
+		t.Fatalf("groupLive = (%v, %v), want (true, nil) for a group with a live member and no listing", live, err)
 	}
 	const budget = 300 * time.Millisecond
 	start := time.Now()
@@ -141,7 +141,7 @@ func TestAdvB27EveryListingFailingCostsOneReapBudgetForASurvivingMember(t *testi
 	}
 	_ = syscall.Kill(-pid, syscall.SIGKILL)
 	_ = cmd.Wait()
-	if c.groupLive() {
-		t.Fatal("groupLive is still true after the member was killed and reaped")
+	if live, err := c.groupLive(); err != nil || live {
+		t.Fatalf("groupLive = (%v, %v), want (false, nil) after the member was killed and reaped", live, err)
 	}
 }

@@ -17,6 +17,9 @@ import (
 	"time"
 )
 
+// unexpectedCloseErr reports whether err from Close/close is unexpected on Unix.
+func unexpectedCloseErr(err error) bool { return err != nil }
+
 // pidAlive says whether pid names a live process; a zombie still counts, as it
 // does for kill(2).
 func pidAlive(pid int) bool { return !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) }
@@ -190,9 +193,9 @@ func TestCloseNeverSignalsAfterTheSweepEvenIfTheNumberIsReusedByAnotherGroup(t *
 	signals := countSignals(t)
 	realProbe := probeGroup
 	var swept atomic.Bool
-	probeGroup = func(pid int) bool { // a member exists at the sweep, and only then
+	probeGroup = func(pid int) groupProbe { // a member exists at the sweep, and only then
 		if swept.CompareAndSwap(false, true) {
-			return true
+			return groupProbePresent
 		}
 		return realProbe(pid)
 	}
@@ -284,7 +287,12 @@ func TestCloseReportsAProcessGroupThatOutlivesSIGKILL(t *testing.T) {
 	var alive atomic.Bool
 	alive.Store(true)
 	oldProbe, oldBudget := probeGroup, reapBudget
-	probeGroup, reapBudget = func(int) bool { return alive.Load() }, 150*time.Millisecond
+	probeGroup, reapBudget = func(int) groupProbe {
+		if alive.Load() {
+			return groupProbePresent
+		}
+		return groupProbeGone
+	}, 150*time.Millisecond
 	t.Cleanup(func() { probeGroup, reapBudget = oldProbe, oldBudget })
 	c, err := startConnection(t.Context(), "/bin/sh", []string{"-c", "exit 0"}, t.TempDir(), func([]byte) error { return nil })
 	if err != nil {
@@ -317,7 +325,12 @@ func slowWaitConnection(t *testing.T, budget, waitTakes, groupGoneAfter time.Dur
 	var alive atomic.Bool
 	alive.Store(true)
 	oldProbe, oldBudget := probeGroup, reapBudget
-	probeGroup, reapBudget = func(int) bool { return alive.Load() }, budget
+	probeGroup, reapBudget = func(int) groupProbe {
+		if alive.Load() {
+			return groupProbePresent
+		}
+		return groupProbeGone
+	}, budget
 	t.Cleanup(func() { probeGroup, reapBudget = oldProbe, oldBudget })
 	c, err := startConnection(t.Context(), "/bin/sh", []string{"-c", "exit 0"}, t.TempDir(), func([]byte) error { return nil })
 	if err != nil {
@@ -357,5 +370,160 @@ func TestCloseStillFailsClosedWhenTheGroupOutlivesItsOwnBudget(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed < 300*time.Millisecond || elapsed > 2*time.Second {
 		t.Fatalf("close took %v, want the Wait (150ms) plus the group's full 200ms budget, and no more than two budgets", elapsed)
+	}
+}
+
+func TestClassifyGroupKillDistinguishesGonePresentAndPermDenied(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want groupProbe
+	}{
+		{"nil is present", nil, groupProbePresent},
+		{"ESRCH is gone", syscall.ESRCH, groupProbeGone},
+		{"EPERM is permission denied", syscall.EPERM, groupProbePermDenied},
+		{"other errno fails closed as present", syscall.EINVAL, groupProbePresent},
+	}
+	for _, tc := range cases {
+		if got := classifyGroupKill(tc.err); got != tc.want {
+			t.Errorf("%s: classifyGroupKill(%v) = %v, want %v", tc.name, tc.err, got, tc.want)
+		}
+	}
+	if got := groupAlive(0); got != groupProbeGone {
+		t.Errorf("groupAlive(0) = %v, want groupProbeGone", got)
+	}
+	if got := groupAlive(-1); got != groupProbeGone {
+		t.Errorf("groupAlive(-1) = %v, want groupProbeGone", got)
+	}
+}
+
+// Regression test for Linux /proc hidepid=2: kill(-pgid, 0) returning EPERM
+// with an empty /proc snapshot must keep the group live (fail-closed) rather
+// than trusting the empty snapshot and releasing checkout holds early.
+func TestCloseTreatsEPERMWithEmptySnapshotAsLiveUntilESRCH(t *testing.T) {
+	var snapshots atomic.Int32
+	stubSnapshot(t, func(int) ([]groupMember, error) {
+		snapshots.Add(1)
+		return nil, nil
+	})
+	signals := countSignals(t)
+	var state atomic.Uint32
+	state.Store(uint32(groupProbePermDenied))
+	oldProbe, oldBudget := probeGroup, reapBudget
+	probeGroup = func(int) groupProbe { return groupProbe(state.Load()) }
+	reapBudget = 120 * time.Millisecond
+	t.Cleanup(func() { probeGroup, reapBudget = oldProbe, oldBudget })
+
+	c, err := startConnection(t.Context(), "/bin/sh", []string{"-c", "exit 0"}, t.TempDir(), func([]byte) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-c.done
+	if c.groupGone.Load() {
+		t.Fatal("sweepGroup latched groupGone on EPERM")
+	}
+	if c.membersKnown {
+		t.Fatal("sweepGroup marked membersKnown=true on EPERM")
+	}
+	if n := signals.Load(); n != 1 {
+		t.Fatalf("sweepGroup signalled %d times, want 1", n)
+	}
+
+	exit, err := c.close()
+	if err == nil || !strings.Contains(err.Error(), "still has a live member") {
+		t.Fatalf("close on EPERM: err = %v, want live member error", err)
+	}
+	if !exit.Reaped || !exit.GroupLive {
+		t.Fatalf("close on EPERM: exit = %+v, want Reaped=true GroupLive=true", exit)
+	}
+	if c.groupGone.Load() {
+		t.Fatal("groupGone was latched while EPERM persisted")
+	}
+
+	// Once the hidden UID-changed descendant exits, kill(-pgid, 0) answers ESRCH
+	// and a subsequent close confirms the group gone cleanly.
+	state.Store(uint32(groupProbeGone))
+	exit, err = c.close()
+	if err != nil || !exit.Reaped || exit.GroupLive {
+		t.Fatalf("close after ESRCH: exit = %+v, err = %v, want clean confirmation", exit, err)
+	}
+	if !c.groupGone.Load() {
+		t.Fatal("groupGone was not latched after ESRCH")
+	}
+}
+
+// Regression test for Linux /proc hidepid=2 when a same-UID member was visible
+// during sweepGroup (so membersKnown=true), that visible member exited, and a
+// hidden UID-changed descendant remains so kill(-pgid, 0) returns EPERM during
+// polling. groupLive must still report live without rescanning /proc.
+func TestGroupLiveTreatsEPERMAsLiveEvenAfterCleanSnapshotExits(t *testing.T) {
+	var snapshots atomic.Int32
+	stubSnapshot(t, func(int) ([]groupMember, error) {
+		snapshots.Add(1)
+		return nil, nil
+	})
+	oldProbe := probeGroup
+	probeGroup = func(int) groupProbe { return groupProbePermDenied }
+	t.Cleanup(func() { probeGroup = oldProbe })
+
+	c := &connection{
+		pid:          4242,
+		members:      []groupMember{{pid: 4243, start: 99}},
+		membersKnown: true,
+	}
+	live, err := c.groupLive()
+	if err != nil || !live {
+		t.Fatalf("groupLive on EPERM with exited snapshot = (%v, %v), want (true, nil)", live, err)
+	}
+	if snapshots.Load() != 0 {
+		t.Fatalf("groupLive triggered %d snapshot scans on EPERM, want 0", snapshots.Load())
+	}
+}
+
+// Regression test for unsupported platforms: sweepGroup must not latch
+// groupGone, and groupLive/awaitGroup/close must report
+// ErrProcessGroupUnsupported immediately without waiting for reapBudget.
+func TestUnsupportedPlatformReportsErrProcessGroupUnsupportedWithoutLatchingGone(t *testing.T) {
+	var snapshots, signals atomic.Int32
+	stubSnapshot(t, func(int) ([]groupMember, error) {
+		snapshots.Add(1)
+		return nil, nil
+	})
+	oldProbe, oldSignal, oldBudget := probeGroup, signalGroup, reapBudget
+	probeGroup = func(int) groupProbe { return groupProbeUnsupported }
+	signalGroup = func(int) { signals.Add(1) }
+	reapBudget = 2 * time.Second
+	t.Cleanup(func() { probeGroup, signalGroup, reapBudget = oldProbe, oldSignal, oldBudget })
+
+	c, err := startConnection(t.Context(), "/bin/sh", []string{"-c", "exit 0"}, t.TempDir(), func([]byte) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-c.done
+	if c.groupGone.Load() {
+		t.Fatal("sweepGroup latched groupGone on unsupported platform")
+	}
+	if snapshots.Load() != 0 || signals.Load() != 0 {
+		t.Fatalf("sweepGroup on unsupported platform: snapshots=%d signals=%d, want 0, 0", snapshots.Load(), signals.Load())
+	}
+
+	live, err := c.groupLive()
+	if live || !errors.Is(err, ErrProcessGroupUnsupported) {
+		t.Fatalf("groupLive on unsupported platform = (%v, %v), want (false, ErrProcessGroupUnsupported)", live, err)
+	}
+
+	start := time.Now()
+	exit, err := c.close()
+	if elapsed := time.Since(start); elapsed >= reapBudget {
+		t.Fatalf("close on unsupported platform waited %v (reapBudget=%v), want immediate return", elapsed, reapBudget)
+	}
+	if !errors.Is(err, ErrProcessGroupUnsupported) {
+		t.Fatalf("close on unsupported platform: err = %v, want ErrProcessGroupUnsupported", err)
+	}
+	if !exit.Reaped || exit.GroupLive {
+		t.Fatalf("close on unsupported platform: exit = %+v, want Reaped=true GroupLive=false", exit)
+	}
+	if c.groupGone.Load() {
+		t.Fatal("close latched groupGone on unsupported platform")
 	}
 }

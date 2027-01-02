@@ -117,8 +117,8 @@ func TestAdvW18ProcgroupMemberForkedBetweenListingsKeepsTheGroupLive(t *testing.
 			break
 		}
 	}
-	if !pidAlive(late) || !groupAlive(c.pid) {
-		t.Fatalf("setup: late member alive=%v, kill(-pgid,0) says alive=%v", pidAlive(late), groupAlive(c.pid))
+	if !pidAlive(late) || groupAlive(c.pid) == groupProbeGone {
+		t.Fatalf("setup: late member alive=%v, kill(-pgid,0) says probe=%v", pidAlive(late), groupAlive(c.pid))
 	}
 	exit, _ := c.close()
 	if !exit.GroupLive {
@@ -224,8 +224,8 @@ func TestAdvW18ProcgroupGroupLiveDecisionTable(t *testing.T) {
 	for _, tc := range cases {
 		stubSnapshot(t, func(int) ([]groupMember, error) { return tc.now, tc.nowErr })
 		c := &connection{pid: pid, members: tc.was, membersKnown: tc.known}
-		if got := c.groupLive(); got != tc.want {
-			t.Errorf("%s: groupLive = %v, want %v", tc.name, got, tc.want)
+		if got, err := c.groupLive(); err != nil || got != tc.want {
+			t.Errorf("%s: groupLive = (%v, %v), want (%v, nil)", tc.name, got, err, tc.want)
 		}
 	}
 }
@@ -236,8 +236,8 @@ func TestAdvW18ProcgroupCloseWithoutAListingFailsClosed(t *testing.T) {
 	stranger := startStranger(t)
 	c := &connection{pid: stranger.Process.Pid}
 	// membersKnown zero value is false: groupLive must read the live group live.
-	if !c.groupLive() {
-		t.Fatal("groupLive on a connection that never listed its members read a live group as free")
+	if live, err := c.groupLive(); err != nil || !live {
+		t.Fatalf("groupLive on a connection that never listed its members = (%v, %v), want (true, nil)", live, err)
 	}
 }
 
@@ -250,13 +250,13 @@ func TestAdvW18ProcgroupSweepListsOnlyWhenTheProbeSeesAMember(t *testing.T) {
 	var signals atomic.Int32
 	signalGroup = func(int) { signals.Add(1) }
 	t.Cleanup(func() { probeGroup, signalGroup = oldProbe, oldSignal })
-	probeGroup = func(int) bool { return false }
+	probeGroup = func(int) groupProbe { return groupProbeGone }
 	c := &connection{pid: 4242}
 	c.sweepGroup()
 	if lists.Load() != 0 || signals.Load() != 0 || !c.groupGone.Load() {
 		t.Fatalf("empty probe: lists=%d signals=%d gone=%v", lists.Load(), signals.Load(), c.groupGone.Load())
 	}
-	probeGroup = func(int) bool { return true }
+	probeGroup = func(int) groupProbe { return groupProbePresent }
 	c = &connection{pid: 4242}
 	c.sweepGroup()
 	if lists.Load() != 2 || signals.Load() != 1 || !c.membersKnown {
@@ -374,8 +374,8 @@ func TestAdvW18ProcgroupListingCostWithAFiftyMemberGroup(t *testing.T) {
 	best, total := time.Hour, time.Duration(0)
 	for i := 0; i < n; i++ {
 		start := time.Now()
-		if !c.groupLive() {
-			t.Fatal("groupLive read a group with a snapshotted member in it as free")
+		if live, err := c.groupLive(); err != nil || !live {
+			t.Fatalf("groupLive = (%v, %v), want (true, nil) for a group with a snapshotted member in it", live, err)
 		}
 		d := time.Since(start)
 		total += d

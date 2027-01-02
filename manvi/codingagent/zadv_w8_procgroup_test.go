@@ -55,8 +55,8 @@ func TestAZombieOnlyGroupAnswersKillWithEPERMOnDarwin(t *testing.T) {
 	}
 	// And the product reads that as a live group, by design (fail closed): a
 	// zombie-only group never reads as gone while its parent has not reaped it.
-	if !groupAlive(pid) {
-		t.Fatalf("groupAlive(%d) = false for a zombie-only group", pid)
+	if groupAlive(pid) == groupProbeGone {
+		t.Fatalf("groupAlive(%d) = groupProbeGone for a zombie-only group", pid)
 	}
 }
 
@@ -72,9 +72,9 @@ func TestAZombieOnlyGroupAnswersKillWithEPERMOnDarwin(t *testing.T) {
 func TestAStrangersGroupHoldingTheNumberIsNotReportedAsTheAgentsLiveGroup(t *testing.T) {
 	realProbe := probeGroup
 	var swept atomic.Bool
-	probeGroup = func(pid int) bool {
+	probeGroup = func(pid int) groupProbe {
 		if swept.CompareAndSwap(false, true) {
-			return true // a member existed at the sweep, which is what makes the group unlatched
+			return groupProbePresent // a member existed at the sweep, which is what makes the group unlatched
 		}
 		return realProbe(pid)
 	}
@@ -127,9 +127,9 @@ func TestCloseOfAnAgentWhoseWaitNeverReturnsCostsOneBudgetEachCall(t *testing.T)
 func TestCloseReportsTheGroupLiveWhenTheSweepCouldNotListItsMembers(t *testing.T) {
 	realProbe, realSnapshot := probeGroup, snapshotGroup
 	var swept atomic.Bool
-	probeGroup = func(pid int) bool {
+	probeGroup = func(pid int) groupProbe {
 		if swept.CompareAndSwap(false, true) {
-			return true
+			return groupProbePresent
 		}
 		return realProbe(pid)
 	}
@@ -155,9 +155,9 @@ func TestCloseReportsTheGroupLiveWhenTheSweepCouldNotListItsMembers(t *testing.T
 func TestCloseReportsTheGroupLiveWhenOnlyTheSecondListingFails(t *testing.T) {
 	realProbe, realSnapshot := probeGroup, snapshotGroup
 	var swept atomic.Bool
-	probeGroup = func(pid int) bool {
+	probeGroup = func(pid int) groupProbe {
 		if swept.CompareAndSwap(false, true) {
-			return true
+			return groupProbePresent
 		}
 		return realProbe(pid)
 	}
