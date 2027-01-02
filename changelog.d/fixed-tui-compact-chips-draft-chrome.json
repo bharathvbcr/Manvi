@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "TUI: use compact `[image: <name> #<seq>]` inline chips while keeping full image dimensions and byte sizes in the preview strip, preserve draft images and pastes across prompt history browsing (and wipe them on `Clear`), account for the image chip strip row in `chromeStateFor`, and suppress the caret on empty unfocused composers."
+}
