@@ -3,6 +3,7 @@ package codingagent
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -56,12 +57,36 @@ func TestManagedClaudeDoesNotSeeProviderCredentials(t *testing.T) {
 func TestAgentEnvScrubsRepositoryRouting(t *testing.T) {
 	environ := []string{
 		"CLAUDE_CODE_OAUTH_TOKEN=login", "HOME=/home/u",
-		"GIT_DIR=/elsewhere", "GIT_CONFIG_KEY_0=core.x", "PWD=/old", "DEVCOUNCIL_ROOT=/old",
+		"GIT_DIR=/elsewhere", "GIT_CONFIG_KEY_0=core.x",
+		"GIT_CONFIG_PARAMETERS='core.hooksPath=/dev/null'",
+		"PWD=/old", "DEVCOUNCIL_ROOT=/old",
 	}
 	got := agentEnv(environ, "/repo")
 	want := []string{"CLAUDE_CODE_OAUTH_TOKEN=login", "HOME=/home/u", "DEVCOUNCIL_ROOT=/repo", "PWD=/repo"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("agentEnv = %q, want %q", got, want)
+	}
+}
+
+func TestAgentEnvScrubsGitConfigParametersBeforeHooksPath(t *testing.T) {
+	repoDir := t.TempDir()
+	hooksPath := filepath.Join(t.TempDir(), "waylode-hooks")
+	baseEnv := append(slices.Clone(os.Environ()),
+		"GIT_CONFIG_PARAMETERS='core.hooksPath=/dev/null'",
+	)
+	env := agentEnv(baseEnv, repoDir)
+	env = appendGitConfigEnv(env, "core.hooksPath", hooksPath)
+
+	cmd := exec.CommandContext(t.Context(), "git", "config", "--get", "core.hooksPath")
+	cmd.Dir = repoDir
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git config --get core.hooksPath failed: %v\noutput: %s", err, string(out))
+	}
+	got := strings.TrimSpace(string(out))
+	if got != hooksPath {
+		t.Fatalf("git config --get core.hooksPath = %q, want %q", got, hooksPath)
 	}
 }
 
