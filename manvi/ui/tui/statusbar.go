@@ -826,33 +826,33 @@ func DrawSessionTabBar(b *render.Buffer, r render.Rect, th Theme, views []*Agent
 	totalFullW := 0
 	for i, v := range views {
 		selected := i == active
-		tabBg := bg
-		fg := th.FgMuted
-		if selected {
-			tabBg = th.Selection
-			fg = th.Fg
+		styleFor := func(s render.Style) render.Style {
+			if selected {
+				return th.SelectionStyle(s)
+			}
+			return s
 		}
 
-		tabStyle := render.Style{Fg: fg, Bg: tabBg}
+		tabStyle := render.Style{Fg: th.FgMuted, Bg: bg}
 		if selected {
-			tabStyle.Attrs |= render.Bold
+			tabStyle = th.SelectionStyle(render.Style{Fg: th.Fg, Bg: bg, Attrs: render.Bold})
 		}
 
 		// Status glyph for session state
 		badge := g.Bullet + " "
-		badgeStyle := render.Style{Fg: th.FgSubtle, Bg: tabBg}
+		badgeStyle := styleFor(render.Style{Fg: th.FgSubtle, Bg: bg})
 		if v.Approval() != nil {
 			badge = g.Warn + " "
-			badgeStyle = render.Style{Fg: th.Fg, Bg: tabBg, Attrs: render.Bold}
+			badgeStyle = styleFor(render.Style{Fg: th.Fg, Bg: bg, Attrs: render.Bold})
 		} else if v.Error() != "" {
 			badge = g.Block + " "
-			badgeStyle = render.Style{Fg: th.Danger, Bg: tabBg, Attrs: render.Bold}
+			badgeStyle = styleFor(render.Style{Fg: th.Danger, Bg: bg, Attrs: render.Bold})
 		} else if v.Status.Busy {
 			badge = render.Spinner(g.Spinner, tick) + " "
-			badgeStyle = render.Style{Fg: th.Accent, Bg: tabBg, Attrs: render.Bold}
+			badgeStyle = styleFor(render.Style{Fg: th.Accent, Bg: bg, Attrs: render.Bold})
 		} else if selected {
 			badge = g.Caret + " "
-			badgeStyle = render.Style{Fg: th.Accent, Bg: tabBg, Attrs: render.Bold}
+			badgeStyle = styleFor(render.Style{Fg: th.Accent, Bg: bg, Attrs: render.Bold})
 		}
 
 		title := itoa(i+1) + ":" + v.ID

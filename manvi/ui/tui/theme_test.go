@@ -2,7 +2,12 @@ package tui
 
 import (
 	"bytes"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"math"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -648,4 +653,354 @@ func TestASCIIOnlySurfacesEmitNoNonASCII(t *testing.T) {
 			assertBufferPureASCII(t, "Inspector", b)
 		}
 	})
+}
+
+func TestThemeWCAGAAContrast(t *testing.T) {
+	for _, th := range []Theme{Dark(), Light()} {
+		surfaces := []struct {
+			name string
+			c    render.Color
+		}{
+			{"Bg", th.Bg},
+			{"BgRaised", th.BgRaised},
+			{"BgOverlay", th.BgOverlay},
+			{"Selection", th.Selection},
+		}
+		fgs := []struct {
+			name string
+			c    render.Color
+		}{
+			{"Fg", th.Fg},
+			{"FgMuted", th.FgMuted},
+			{"FgSubtle", th.FgSubtle},
+			{"Accent", th.Accent},
+		}
+		for _, fg := range fgs {
+			for _, surf := range surfaces {
+				t.Run(th.Name+"/"+fg.name+"_on_"+surf.name, func(t *testing.T) {
+					if got := contrast(t, fg.c, surf.c); got < 4.5 {
+						t.Fatalf("%s %s on %s is %.2f:1, below WCAG AA 4.5:1", th.Name, fg.name, surf.name, got)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestMonochromeViewDistinctness(t *testing.T) {
+	th := NoColorTheme()
+	th.Unicode = true
+
+	t.Run("diffLineStyle", func(t *testing.T) {
+		add := diffLineStyle('+', th, th.Bg)
+		del := diffLineStyle('-', th, th.Bg)
+		ctx := diffLineStyle(' ', th, th.Bg)
+		if add.Attrs&render.Bold == 0 {
+			t.Fatalf("diffLineStyle('+') attrs = %v, want Bold under NoColorTheme", add.Attrs)
+		}
+		if del.Attrs&render.Italic == 0 {
+			t.Fatalf("diffLineStyle('-') attrs = %v, want Italic under NoColorTheme", del.Attrs)
+		}
+		if styleSequence(t, add, render.NoColor) == styleSequence(t, del, render.NoColor) {
+			t.Fatalf("diffLineStyle('+') and diffLineStyle('-') render identically under NoColorTheme")
+		}
+		if styleSequence(t, add, render.NoColor) == styleSequence(t, ctx, render.NoColor) {
+			t.Fatalf("diffLineStyle('+') and context render identically under NoColorTheme")
+		}
+	})
+
+	t.Run("entryDiffLine", func(t *testing.T) {
+		add := diffLine(mdAdded, "+added", th, th.Bg)
+		del := diffLine(mdRemoved, "-removed", th, th.Bg)
+		if len(add) == 0 || len(del) == 0 {
+			t.Fatal("diffLine returned empty line")
+		}
+		if add[0].Style.Attrs&render.Bold == 0 {
+			t.Fatalf("mdAdded attrs = %v, want Bold under NoColorTheme", add[0].Style.Attrs)
+		}
+		if del[0].Style.Attrs&render.Italic == 0 {
+			t.Fatalf("mdRemoved attrs = %v, want Italic under NoColorTheme", del[0].Style.Attrs)
+		}
+		if styleSequence(t, add[0].Style, render.NoColor) == styleSequence(t, del[0].Style, render.NoColor) {
+			t.Fatalf("mdAdded and mdRemoved render identically under NoColorTheme")
+		}
+	})
+
+	t.Run("diffTokenStyle", func(t *testing.T) {
+		add := diffTokenStyle(tokIdent, '+', th)
+		del := diffTokenStyle(tokIdent, '-', th)
+		if add.Attrs&render.Bold == 0 {
+			t.Fatalf("diffTokenStyle('+') attrs = %v, want Bold under NoColorTheme", add.Attrs)
+		}
+		if del.Attrs&render.Italic == 0 {
+			t.Fatalf("diffTokenStyle('-') attrs = %v, want Italic under NoColorTheme", del.Attrs)
+		}
+		if styleSequence(t, add, render.NoColor) == styleSequence(t, del, render.NoColor) {
+			t.Fatalf("diffTokenStyle('+') and diffTokenStyle('-') render identically under NoColorTheme")
+		}
+	})
+
+	t.Run("FileViewSearchMatches", func(t *testing.T) {
+		fv := &FileViewState{
+			Path:     "sample.txt",
+			lines:    []string{"needle first needle second"},
+			matches:  []fileViewMatch{{line: 0, runeStart: 0, runeEnd: 6}, {line: 0, runeStart: 13, runeEnd: 19}},
+			matchIdx: 0,
+		}
+		b := render.NewBuffer(60, 4)
+		fv.drawCodeViewport(b, b.Bounds(), th)
+		row := bufRowText(b, 0)
+		idx1 := strings.Index(row, "needle")
+		idx2 := strings.LastIndex(row, "needle")
+		if idx1 < 0 || idx2 <= idx1 {
+			t.Fatalf("could not find both matches in rendered FileView row %q", row)
+		}
+		activeAttrs := b.Cell(idx1, 0).Style.Attrs
+		otherAttrs := b.Cell(idx2, 0).Style.Attrs
+		if activeAttrs&(render.Reverse|render.Bold) != (render.Reverse | render.Bold) {
+			t.Fatalf("active search match attrs = %v, want Reverse|Bold", activeAttrs)
+		}
+		if otherAttrs&(render.Underline|render.Bold) != (render.Underline | render.Bold) {
+			t.Fatalf("non-active search match attrs = %v, want Underline|Bold", otherAttrs)
+		}
+		if activeAttrs == otherAttrs {
+			t.Fatalf("active and non-active search matches have identical attrs %v under NoColorTheme", activeAttrs)
+		}
+	})
+
+	t.Run("DrawSessionTabBar", func(t *testing.T) {
+		v1 := NewAgentView("s1", "alpha")
+		v2 := NewAgentView("s2", "beta")
+		b := render.NewBuffer(80, 1)
+		DrawSessionTabBar(b, b.Bounds(), th, []*AgentView{v1, v2}, 0, 0)
+		row := bufRowText(b, 0)
+		x1 := strings.Index(row, "alpha")
+		x2 := strings.Index(row, "beta")
+		if x1 < 0 || x2 < 0 {
+			t.Fatalf("tabs missing from row %q", row)
+		}
+		if b.Cell(x1, 0).Style.Attrs&render.Reverse == 0 {
+			t.Fatalf("selected tab lacks Reverse under NoColorTheme")
+		}
+		if b.Cell(x2, 0).Style.Attrs&render.Reverse != 0 {
+			t.Fatalf("unselected tab unexpectedly has Reverse under NoColorTheme")
+		}
+	})
+
+	t.Run("ApprovalCardSelection", func(t *testing.T) {
+		card := NewApprovalCard(ui.Request{
+			Rule:      "write_boundary",
+			Path:      "main.go",
+			Reason:    "needs review",
+			Grantable: true,
+		}, make(chan ui.Decision, 1))
+		card.option = 0
+		b := render.NewBuffer(80, 20)
+		card.Draw(b, b.Bounds(), th, 0, false)
+		selY, otherY := -1, -1
+		for y := 0; y < b.H; y++ {
+			txt := bufRowText(b, y)
+			if strings.Contains(txt, "1. ") {
+				selY = y
+			}
+			if strings.Contains(txt, "2. ") {
+				otherY = y
+			}
+		}
+		if selY < 0 || otherY < 0 {
+			t.Fatalf("approval options not found: selY=%d otherY=%d", selY, otherY)
+		}
+		if !rowHasAttr(b, selY, render.Reverse) {
+			t.Fatalf("selected approval option lacks Reverse under NoColorTheme")
+		}
+		if rowHasAttr(b, otherY, render.Reverse) {
+			t.Fatalf("unselected approval option unexpectedly has Reverse under NoColorTheme")
+		}
+	})
+
+	t.Run("InspectorSelection", func(t *testing.T) {
+		v := NewAgentView("s1", "session")
+		v.Scroll.Append(ui.Event{Kind: ui.KindToolResult, Agent: "agent-a", Tool: "bash", Text: "ok"})
+		v.Scroll.Append(ui.Event{Kind: ui.KindToolResult, Agent: "agent-b", Tool: "bash", Text: "ok"})
+
+		ins := NewInspector()
+		ins.Open = true
+		ins.Tab = TabSteps
+		ins.agentIdx = 0
+		b := render.NewBuffer(80, 20)
+		ins.Draw(b, b.Bounds(), th, v, true)
+		yA, yB := -1, -1
+		for y := 0; y < b.H; y++ {
+			txt := bufRowText(b, y)
+			if strings.Contains(txt, "[agent-a]") && strings.Contains(txt, "events") {
+				yA = y
+			}
+			if strings.Contains(txt, "[agent-b]") && strings.Contains(txt, "events") {
+				yB = y
+			}
+		}
+		if yA < 0 || yB < 0 {
+			t.Fatalf("agent rows not found: yA=%d yB=%d", yA, yB)
+		}
+		if !rowHasAttr(b, yA, render.Reverse) {
+			t.Fatalf("selected inspector agent row lacks Reverse under NoColorTheme")
+		}
+		if rowHasAttr(b, yB, render.Reverse) {
+			t.Fatalf("unselected inspector agent row unexpectedly has Reverse under NoColorTheme")
+		}
+
+		ins.Tab = TabDiffs
+		ins.diffIdx = 0
+		edits := []inspectorEdit{
+			{edit: fileEdit{Path: "a.go", Tool: "patch_file", Added: 2, Removed: 1, Before: "old", After: "new"}},
+			{edit: fileEdit{Path: "b.go", Tool: "patch_file", Added: 1, After: "new"}},
+		}
+		b2 := render.NewBuffer(80, 20)
+		ins.drawDiffsTab(b2, b2.Bounds(), th, edits, "")
+		yFileA, yFileB := -1, -1
+		for y := 0; y < b2.H; y++ {
+			txt := bufRowText(b2, y)
+			if strings.Contains(txt, "a.go") && yFileA < 0 {
+				yFileA = y
+			}
+			if strings.Contains(txt, "b.go") && yFileB < 0 {
+				yFileB = y
+			}
+		}
+		if yFileA < 0 || yFileB < 0 {
+			t.Fatalf("diff file rows not found: yFileA=%d yFileB=%d", yFileA, yFileB)
+		}
+		if !rowHasAttr(b2, yFileA, render.Reverse) {
+			t.Fatalf("selected inspector diff row lacks Reverse under NoColorTheme")
+		}
+		if rowHasAttr(b2, yFileB, render.Reverse) {
+			t.Fatalf("unselected inspector diff row unexpectedly has Reverse under NoColorTheme")
+		}
+	})
+
+	t.Run("DashboardErrorVsBlockedChip", func(t *testing.T) {
+		vIdle := NewAgentView("s0", "selected-idle")
+		vBlocked := NewAgentView("s1", "blocked-session")
+		vBlocked.PushApproval(NewApprovalCard(ui.Request{Rule: "r", Path: "p"}, make(chan ui.Decision, 1)))
+		vErr := NewAgentView("s2", "error-session")
+		vErr.err = "boom"
+
+		var d Dashboard
+		d.sel = 0 // keep both blocked and error rows unselected
+		b := render.NewBuffer(100, 20)
+		d.Draw(b, b.Bounds(), th, []*AgentView{vIdle, vBlocked, vErr}, "s0", 0, false)
+
+		var blockedAttrs, errAttrs render.Attr
+		foundBlocked, foundErr := false, false
+		for y := 0; y < b.H; y++ {
+			txt := bufRowText(b, y)
+			if idx := strings.Index(txt, "blocked"); idx >= 0 && strings.Contains(txt, "blocked-session") {
+				blockedAttrs = b.Cell(idx, y).Style.Attrs
+				foundBlocked = true
+			}
+			if idx := strings.Index(txt, "error"); idx >= 0 && strings.Contains(txt, "error-session") {
+				errAttrs = b.Cell(idx, y).Style.Attrs
+				foundErr = true
+			}
+		}
+		if !foundBlocked || !foundErr {
+			t.Fatalf("could not locate dashboard chips: foundBlocked=%v foundErr=%v", foundBlocked, foundErr)
+		}
+		if errAttrs&(render.Bold|render.Reverse) != (render.Bold | render.Reverse) {
+			t.Fatalf("error chip attrs = %v, want Bold|Reverse under NoColorTheme", errAttrs)
+		}
+		if blockedAttrs == errAttrs {
+			t.Fatalf("blocked chip (%v) and error chip (%v) render identically under NoColorTheme", blockedAttrs, errAttrs)
+		}
+	})
+}
+
+func TestMonochromeSemanticHelpers(t *testing.T) {
+	th := NoColorTheme()
+
+	t.Run("DiffLineStyle", func(t *testing.T) {
+		add := th.DiffLineStyle('+', th.Bg)
+		del := th.DiffLineStyle('-', th.Bg)
+		hunk := th.DiffLineStyle('@', th.Bg)
+		ctx := th.DiffLineStyle(' ', th.Bg)
+
+		if add.Attrs != render.Bold {
+			t.Fatalf("DiffLineStyle('+') attrs = %v, want Bold", add.Attrs)
+		}
+		if del.Attrs != render.Italic {
+			t.Fatalf("DiffLineStyle('-') attrs = %v, want Italic", del.Attrs)
+		}
+		if hunk.Attrs != (render.Bold | render.Underline) {
+			t.Fatalf("DiffLineStyle('@') attrs = %v, want Bold|Underline", hunk.Attrs)
+		}
+		if ctx.Attrs != render.Dim {
+			t.Fatalf("DiffLineStyle(' ') attrs = %v, want Dim", ctx.Attrs)
+		}
+
+		painted := make(map[string]string, 4)
+		for name, st := range map[string]render.Style{
+			"add":  add,
+			"del":  del,
+			"hunk": hunk,
+			"ctx":  ctx,
+		} {
+			seq := styleSequence(t, st, render.NoColor)
+			if prior, clash := painted[seq]; clash {
+				t.Fatalf("DiffLineStyle %s and %s paint identically as %q under NoColor", prior, name, seq)
+			}
+			painted[seq] = name
+		}
+	})
+
+	t.Run("SearchMatchStyle", func(t *testing.T) {
+		inactive := th.SearchMatchStyle(false)
+		active := th.SearchMatchStyle(true)
+		if inactive.Attrs != (render.Underline | render.Bold) {
+			t.Fatalf("SearchMatchStyle(false) attrs = %v, want Underline|Bold", inactive.Attrs)
+		}
+		if active.Attrs != (render.Reverse | render.Bold) {
+			t.Fatalf("SearchMatchStyle(true) attrs = %v, want Reverse|Bold", active.Attrs)
+		}
+		if styleSequence(t, inactive, render.NoColor) == styleSequence(t, active, render.NoColor) {
+			t.Fatalf("SearchMatchStyle(false) and SearchMatchStyle(true) paint identically under NoColor")
+		}
+	})
+
+	t.Run("SelectionStyle", func(t *testing.T) {
+		base := th.Base()
+		sel := th.SelectionStyle(base)
+		if sel.Attrs&render.Reverse == 0 {
+			t.Fatalf("SelectionStyle attrs = %v, want Reverse", sel.Attrs)
+		}
+		if styleSequence(t, base, render.NoColor) == styleSequence(t, sel, render.NoColor) {
+			t.Fatalf("SelectionStyle paints identically to Base under NoColor")
+		}
+	})
+}
+
+func TestNoDirectThemeSelectionBypassOutsideTheme(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("reading tui directory: %v", err)
+	}
+	fset := token.NewFileSet()
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") || name == "theme.go" {
+			continue
+		}
+		f, err := parser.ParseFile(fset, filepath.Join(".", name), nil, 0)
+		if err != nil {
+			t.Fatalf("parsing %s: %v", name, err)
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != "Selection" {
+				return true
+			}
+			pos := fset.Position(sel.Pos())
+			t.Errorf("%s:%d: direct Theme.Selection access outside theme.go; use Theme.SelectionStyle or Theme.SearchMatchStyle", pos.Filename, pos.Line)
+			return true
+		})
+	}
 }

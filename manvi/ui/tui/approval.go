@@ -690,7 +690,7 @@ func (c *ApprovalCard) layout(th Theme, width int) approvalLayout {
 		st := muted
 		marker := "  "
 		if i == c.option && c.stage == stageChoose {
-			st = render.Style{Fg: th.Fg, Bg: th.Selection, Attrs: render.Bold}
+			st = th.SelectionStyle(render.Style{Fg: th.Fg, Bg: th.BgOverlay, Attrs: render.Bold})
 			marker = g.Arrow + " "
 		}
 		// A ticked box is the only thing that distinguishes a multi-select row

@@ -248,16 +248,16 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 		switch {
 		case v.Closing():
 			chip = render.Spinner(g.Spinner, tick) + " closing"
-			chipStyle = rowStyle(render.Style{Fg: th.Status(StatusWarn).Fg, Bg: th.Bg, Attrs: render.Bold})
+			chipStyle = rowStyle(th.Status(StatusWarn))
 		case v.Approval() != nil:
 			chip = "blocked"
-			chipStyle = rowStyle(render.Style{Fg: th.Fg, Bg: th.Bg, Attrs: render.Bold})
+			chipStyle = rowStyle(th.Status(StatusWarn))
 		case v.Error() != "":
 			chip = "error"
-			chipStyle = rowStyle(render.Style{Fg: th.Danger, Bg: th.Bg, Attrs: render.Bold})
+			chipStyle = rowStyle(th.Status(StatusBlock))
 		case v.Status.Busy && v.Status.BusyLabel == "cancelling":
 			chip = render.Spinner(g.Spinner, tick) + " cancelling"
-			chipStyle = rowStyle(render.Style{Fg: th.Status(StatusWarn).Fg, Bg: th.Bg, Attrs: render.Bold})
+			chipStyle = rowStyle(th.Status(StatusWarn))
 		case v.Status.Busy:
 			chip = render.Spinner(g.Spinner, tick) + " busy"
 			chipStyle = rowStyle(render.Style{Fg: th.Accent, Bg: th.Bg, Attrs: render.Bold})

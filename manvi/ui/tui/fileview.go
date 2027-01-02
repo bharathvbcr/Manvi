@@ -788,8 +788,8 @@ func (fv *FileViewState) drawCodeViewport(b *render.Buffer, r render.Rect, th Th
 
 		// Apply in-place search match highlights if any matches fall on this line.
 		if lineMatches := fv.matchesOn(lineIdx); len(lineMatches) > 0 {
-			matchSt := render.Style{Fg: th.Fg, Bg: th.Selection, Attrs: render.Bold}
-			activeSt := render.Style{Fg: th.Bg, Bg: th.Status(StatusWarn).Fg, Attrs: render.Bold}
+			matchSt := th.SearchMatchStyle(false)
+			activeSt := th.SearchMatchStyle(true)
 			styled = applyLineMatchHighlights(styled, eachMatch(lineMatches), hasActiveMatch, activeMatch, matchSt, activeSt)
 		}
 
