@@ -157,9 +157,10 @@ type sessionLock struct {
 
 // Store persists session logs under one directory backed by SQLite WAL.
 type Store struct {
-	dir         string
-	maxBytes    int
-	maxSessions int
+	dir                  string
+	maxBytes             int
+	maxSessions          int
+	maxTerminalSchedules int
 
 	mu             sync.Mutex
 	db             *sql.DB
@@ -187,14 +188,15 @@ func (s *Store) clock() time.Time {
 // first save or legacy import.
 func NewStore(dir string) *Store {
 	return &Store{
-		dir:            dir,
-		maxBytes:       DefaultMaxBytes,
-		maxSessions:    DefaultMaxSessions,
-		sessionLocks:   map[string]*sessionLock{},
-		knownGen:       map[string]int{},
-		knownLastSeq:   map[string]int{},
-		knownTrimmed:   map[string]int{},
-		knownCreatedAt: map[string]time.Time{},
+		dir:                  dir,
+		maxBytes:             DefaultMaxBytes,
+		maxSessions:          DefaultMaxSessions,
+		maxTerminalSchedules: DefaultMaxTerminalSchedules,
+		sessionLocks:         map[string]*sessionLock{},
+		knownGen:             map[string]int{},
+		knownLastSeq:         map[string]int{},
+		knownTrimmed:         map[string]int{},
+		knownCreatedAt:       map[string]time.Time{},
 	}
 }
 
@@ -912,13 +914,12 @@ func (s *Store) Save(id string, log *Log) (SaveReport, error) {
 
 	// Enforce maxSessions retention atomically inside the same transaction.
 	// ON DELETE CASCADE removes child events rows for pruned sessions.
+	var prunedIDs []string
 	if maxSessions > 0 {
-		if _, err := conn.ExecContext(ctx, `
-			DELETE FROM sessions
-			WHERE id != ? AND id IN (
-				SELECT id FROM sessions ORDER BY updated_at DESC, id ASC LIMIT -1 OFFSET ?
-			)`, id, maxSessions); err != nil {
-			return SaveReport{}, fmt.Errorf("session: pruning old sessions: %w", err)
+		var err error
+		prunedIDs, err = pruneExcessSessionsTx(ctx, conn, id, maxSessions)
+		if err != nil {
+			return SaveReport{}, err
 		}
 	}
 
@@ -941,6 +942,12 @@ func (s *Store) Save(id string, log *Log) (SaveReport, error) {
 		s.knownTrimmed = map[string]int{}
 		s.knownCreatedAt = map[string]time.Time{}
 	}
+	for _, prunedID := range prunedIDs {
+		delete(s.knownGen, prunedID)
+		delete(s.knownLastSeq, prunedID)
+		delete(s.knownTrimmed, prunedID)
+		delete(s.knownCreatedAt, prunedID)
+	}
 	s.knownGen[id] = nextGen
 	s.knownLastSeq[id] = finalLastSeq
 	s.knownTrimmed[id] = cumulative
@@ -961,6 +968,31 @@ func (s *Store) Save(id string, log *Log) (SaveReport, error) {
 		TrimmedTurns: reported,
 		Oversize:     oversize,
 	}, nil
+}
+
+func pruneExcessSessionsTx(ctx context.Context, conn *sql.Conn, keepID string, maxSessions int) ([]string, error) {
+	rows, err := conn.QueryContext(ctx, `
+		DELETE FROM sessions
+		WHERE id != ? AND id IN (
+			SELECT id FROM sessions ORDER BY updated_at DESC, id ASC LIMIT -1 OFFSET ?
+		)
+		RETURNING id`, keepID, maxSessions)
+	if err != nil {
+		return nil, fmt.Errorf("session: pruning old sessions: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var pruned []string
+	for rows.Next() {
+		var prunedID string
+		if err := rows.Scan(&prunedID); err != nil {
+			return nil, fmt.Errorf("session: scanning pruned session id: %w", err)
+		}
+		pruned = append(pruned, prunedID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("session: iterating pruned sessions: %w", err)
+	}
+	return pruned, nil
 }
 
 func loadEventDataBeforeTx(ctx context.Context, conn *sql.Conn, sessionID string, cutoffSeq int) (map[int]json.RawMessage, error) {

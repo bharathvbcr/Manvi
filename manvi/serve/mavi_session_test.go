@@ -1164,3 +1164,188 @@ func TestMaviSetModelUpdatesManviSessionAndRejectsInvalid(t *testing.T) {
 		t.Fatalf("model mutated after invalid switches: %q", manviFake.Effective().Model)
 	}
 }
+
+func TestMaviFinishedSessionsEvictOnTTLWithoutMaviStart(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		providers = map[string]*fakeMaviProvider{}
+		nextPID   = 7100
+	)
+	managed, err := NewMaviManagedRunner(
+		func(_ context.Context, _ codingagent.Options) (ManagedSession, error) {
+			mu.Lock()
+			nextPID++
+			pid := nextPID
+			p := newFakeMaviProvider(pid)
+			providers[fmt.Sprintf("p-%d", pid)] = p
+			mu.Unlock()
+			return p, nil
+		},
+		func(err error) string { return err.Error() },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = managed.Close() }()
+	managed.maviFinishedTTL = 60 * time.Millisecond
+
+	cwd := t.TempDir()
+	start := func(id string) (*fakeMaviProvider, *maviSessionEntry) {
+		t.Helper()
+		raw, _ := json.Marshal(MaviStartParams{
+			SessionID: id,
+			Provider:  "claude",
+			Cwd:       cwd,
+			Mode:      "ask",
+		})
+		res, serr := managed.MaviStart(context.Background(), raw)
+		if serr != nil {
+			t.Fatalf("MaviStart(%s): %+v", id, serr)
+		}
+		mu.Lock()
+		p := providers[fmt.Sprintf("p-%d", res.PID)]
+		mu.Unlock()
+		managed.mu.Lock()
+		entry := managed.maviSessions[id]
+		managed.mu.Unlock()
+		return p, entry
+	}
+
+	// Start two sessions: finish the first while keeping the second live.
+	p1, e1 := start("sess-ttl-1")
+	p2, e2 := start("sess-ttl-2")
+	_, _ = p1.Close()
+	select {
+	case <-e1.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("sess-ttl-1 did not finish")
+	}
+
+	// Without calling MaviStart again, sess-ttl-1 must be evicted once its TTL
+	// elapses, while live sess-ttl-2 stays retained.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		managed.mu.Lock()
+		_, has1 := managed.maviSessions["sess-ttl-1"]
+		_, has2 := managed.maviSessions["sess-ttl-2"]
+		managed.mu.Unlock()
+		if !has1 {
+			if !has2 {
+				t.Fatal("live sess-ttl-2 was evicted while still running")
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for sess-ttl-1 TTL eviction without MaviStart")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Now end sess-ttl-2 and verify the timer arms again and evicts it too.
+	_, _ = p2.Close()
+	select {
+	case <-e2.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("sess-ttl-2 did not finish")
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		managed.mu.Lock()
+		remaining := len(managed.maviSessions)
+		timerNil := managed.maviEvictTimer == nil
+		managed.mu.Unlock()
+		if remaining == 0 && timerNil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for sess-ttl-2 eviction (remaining=%d timerNil=%v)", remaining, timerNil)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestMaviFinishedCapEnforcedOnSessionEndWithoutMaviStart(t *testing.T) {
+	provider := newFakeMaviProvider(7200)
+	managed, err := NewMaviManagedRunner(
+		func(_ context.Context, _ codingagent.Options) (ManagedSession, error) {
+			return provider, nil
+		},
+		func(err error) string { return err.Error() },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = managed.Close() }()
+
+	base := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	now := base.Add(2 * time.Minute)
+	managed.now = func() time.Time { return now }
+
+	// Seed maxRetainedFinishedMaviSessions already-finished entries.
+	managed.mu.Lock()
+	for i := 0; i < maxRetainedFinishedMaviSessions; i++ {
+		doneCh := make(chan struct{})
+		close(doneCh)
+		id := fmt.Sprintf("sess-old-%03d", i)
+		managed.maviSessions[id] = &maviSessionEntry{
+			id:      id,
+			cancel:  func() {},
+			ended:   true,
+			endedAt: base.Add(time.Duration(i) * time.Second),
+			done:    doneCh,
+		}
+	}
+	managed.mu.Unlock()
+
+	raw, _ := json.Marshal(MaviStartParams{
+		SessionID: "sess-newest",
+		Provider:  "claude",
+		Cwd:       t.TempDir(),
+		Mode:      "ask",
+	})
+	if _, serr := managed.MaviStart(context.Background(), raw); serr != nil {
+		t.Fatalf("MaviStart: %+v", serr)
+	}
+	managed.mu.Lock()
+	newest := managed.maviSessions["sess-newest"]
+	managed.mu.Unlock()
+
+	// End sess-newest without any subsequent MaviStart; cap must apply immediately.
+	_, _ = provider.Close()
+	select {
+	case <-newest.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("sess-newest did not finish")
+	}
+
+	managed.mu.Lock()
+	count := len(managed.maviSessions)
+	_, hasOldest := managed.maviSessions["sess-old-000"]
+	_, hasNewest := managed.maviSessions["sess-newest"]
+	timer := managed.maviEvictTimer
+	managed.mu.Unlock()
+	if count != maxRetainedFinishedMaviSessions {
+		t.Fatalf("retained finished sessions = %d, want %d", count, maxRetainedFinishedMaviSessions)
+	}
+	if hasOldest {
+		t.Fatal("oldest finished session sess-old-000 was not evicted when cap was exceeded")
+	}
+	if !hasNewest {
+		t.Fatal("newest finished session sess-newest should be retained")
+	}
+	if timer == nil {
+		t.Fatal("expected maviEvictTimer to be armed for remaining finished sessions")
+	}
+
+	// Close must stop and clear the timer; a late callback must be a safe no-op.
+	if err := managed.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	managed.mu.Lock()
+	afterCloseTimer := managed.maviEvictTimer
+	managed.mu.Unlock()
+	if afterCloseTimer != nil {
+		t.Fatal("expected maviEvictTimer to be nil after Close")
+	}
+	managed.onMaviEvictTimer(timer)
+}

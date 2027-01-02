@@ -135,6 +135,12 @@ type ManagedRunner struct {
 	// maviSessions tracks local interactive Mavi sessions hosted behind the
 	// same progress-aware supervisor; guarded by mu.
 	maviSessions map[string]*maviSessionEntry
+	// maviEvictTimer fires at the earliest finished Mavi session's TTL
+	// deadline so finished ring buffers are reclaimed without waiting for
+	// another MaviStart; stopped in Close; guarded by mu.
+	maviEvictTimer *time.Timer
+	// maviFinishedTTL overrides the default maviFinishedTTL in tests when > 0.
+	maviFinishedTTL time.Duration
 	// memguard is the optional Unix socket client for memguard telemetry and
 	// pre-termination coordination; guarded by mu.
 	memguard *MemguardClient
@@ -3424,6 +3430,10 @@ func (r *ManagedRunner) Stop(raw json.RawMessage) error {
 func (r *ManagedRunner) Close() error {
 	r.mu.Lock()
 	r.closed = true
+	if r.maviEvictTimer != nil {
+		r.maviEvictTimer.Stop()
+		r.maviEvictTimer = nil
+	}
 	mg := r.memguard
 	refresher := r.forgeRefresher
 	r.forgeRefresher = nil

@@ -271,6 +271,17 @@ func (e *maviSessionEntry) isDone() bool {
 	}
 }
 
+func (e *maviSessionEntry) isEnded() bool {
+	e.mu.Lock()
+	ended := e.ended
+	e.mu.Unlock()
+	return ended
+}
+
+func (e *maviSessionEntry) isFinished() bool {
+	return e.isDone() || e.isEnded()
+}
+
 func (e *maviSessionEntry) endedTime() time.Time {
 	e.mu.Lock()
 	t := e.endedAt
@@ -328,12 +339,19 @@ func (r *ManagedRunner) maviSessionsMap() map[string]*maviSessionEntry {
 	return r.maviSessions
 }
 
-// pruneFinishedMaviSessionsLocked removes expired finished Mavi sessions and
-// enforces the retained finished-entry cap. Caller must hold r.mu.
-func (r *ManagedRunner) pruneFinishedMaviSessionsLocked(now time.Time) {
-	if len(r.maviSessions) == 0 {
-		return
+func (r *ManagedRunner) maviTTL() time.Duration {
+	if r.maviFinishedTTL > 0 {
+		return r.maviFinishedTTL
 	}
+	return maviFinishedTTL
+}
+
+// pruneFinishedMaviSessionsLocked removes expired finished Mavi sessions,
+// enforces the retained finished-entry cap, and arms (or clears) the single
+// coalesced eviction timer for the earliest remaining finished session.
+// Caller must hold r.mu.
+func (r *ManagedRunner) pruneFinishedMaviSessionsLocked(now time.Time) {
+	ttl := r.maviTTL()
 	type finishedEntry struct {
 		id      string
 		endedAt time.Time
@@ -344,29 +362,82 @@ func (r *ManagedRunner) pruneFinishedMaviSessionsLocked(now time.Time) {
 			delete(r.maviSessions, id)
 			continue
 		}
-		if !entry.isDone() {
+		if !entry.isFinished() {
 			continue
 		}
 		endedAt := entry.endedTime()
-		if !endedAt.IsZero() && now.Sub(endedAt) >= maviFinishedTTL {
+		if !endedAt.IsZero() && now.Sub(endedAt) >= ttl {
 			delete(r.maviSessions, id)
 			continue
 		}
 		retained = append(retained, finishedEntry{id: id, endedAt: endedAt})
 	}
-	if len(retained) <= maxRetainedFinishedMaviSessions {
+	if len(retained) > maxRetainedFinishedMaviSessions {
+		sort.Slice(retained, func(i, j int) bool {
+			if !retained[i].endedAt.Equal(retained[j].endedAt) {
+				return retained[i].endedAt.Before(retained[j].endedAt)
+			}
+			return retained[i].id < retained[j].id
+		})
+		excess := len(retained) - maxRetainedFinishedMaviSessions
+		for i := 0; i < excess; i++ {
+			delete(r.maviSessions, retained[i].id)
+		}
+		retained = retained[excess:]
+	}
+
+	var (
+		earliest    time.Time
+		hasEarliest bool
+	)
+	for _, item := range retained {
+		if item.endedAt.IsZero() {
+			continue
+		}
+		if !hasEarliest || item.endedAt.Before(earliest) {
+			earliest = item.endedAt
+			hasEarliest = true
+		}
+	}
+	r.scheduleMaviEvictTimerLocked(now, earliest, hasEarliest)
+}
+
+func (r *ManagedRunner) scheduleMaviEvictTimerLocked(now, earliestEndedAt time.Time, hasEarliest bool) {
+	if r.maviEvictTimer != nil {
+		r.maviEvictTimer.Stop()
+		r.maviEvictTimer = nil
+	}
+	if r.closed || !hasEarliest {
 		return
 	}
-	sort.Slice(retained, func(i, j int) bool {
-		if !retained[i].endedAt.Equal(retained[j].endedAt) {
-			return retained[i].endedAt.Before(retained[j].endedAt)
-		}
-		return retained[i].id < retained[j].id
-	})
-	excess := len(retained) - maxRetainedFinishedMaviSessions
-	for i := 0; i < excess; i++ {
-		delete(r.maviSessions, retained[i].id)
+	delay := r.maviTTL() - now.Sub(earliestEndedAt)
+	if delay <= 0 {
+		delay = time.Millisecond
 	}
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		r.onMaviEvictTimer(timer)
+	})
+	r.maviEvictTimer = timer
+}
+
+func (r *ManagedRunner) onMaviEvictTimer(fired *time.Timer) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || r.maviEvictTimer != fired {
+		return
+	}
+	r.maviEvictTimer = nil
+	r.pruneFinishedMaviSessionsLocked(r.nowTime())
+}
+
+func (r *ManagedRunner) onMaviSessionEnded(now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
+	r.pruneFinishedMaviSessionsLocked(now)
 }
 
 func (r *ManagedRunner) liveMaviSessionCountLocked() int {
@@ -561,6 +632,9 @@ func (r *ManagedRunner) MaviStart(ctx context.Context, raw json.RawMessage) (Mav
 
 func (r *ManagedRunner) pumpMaviSession(entry *maviSessionEntry) {
 	defer close(entry.done)
+	defer func() {
+		r.onMaviSessionEnded(r.nowTime())
+	}()
 	defer r.budgetPool().DetachRun(entry.budgetGroup, entry.id)
 	defer entry.cancel()
 
@@ -915,6 +989,9 @@ func (r *ManagedRunner) MaviStop(raw json.RawMessage) (struct {
 	r.mu.Lock()
 	entry := r.maviSessions[in.SessionID]
 	delete(r.maviSessions, in.SessionID)
+	if entry != nil && !r.closed {
+		r.pruneFinishedMaviSessionsLocked(r.nowTime())
+	}
 	r.mu.Unlock()
 	if entry != nil {
 		entry.cancel()
