@@ -11,12 +11,16 @@ import (
 	"strings"
 	"sync"
 
+	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock/awsprofile"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/Manvi/manvi/llm/redact"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -75,19 +79,22 @@ type TurnFace struct {
 
 // TurnDeps is what every face supplies to NewTurnLoop.
 type TurnDeps struct {
-	Provider        llm.Provider
-	Models          *llm.Registry
-	Model           string
-	Effort          string
-	EffortCeiling   string
-	SystemPrompt    string
-	CoreToolsOnly   bool
-	AssertInvariant bool
-	SessionID       string
-	RepoPath        string
-	Log             *session.Log
-	Tools           *tools.Registry
-	Inbox           <-chan string
+	Provider         llm.Provider
+	Models           *llm.Registry
+	Model            string
+	Effort           string
+	EffortCeiling    string
+	SystemPrompt     string
+	CoreToolsOnly    bool
+	AssertInvariant  bool
+	SessionID        string
+	RepoPath         string
+	Log              *session.Log
+	Tools            *tools.Registry
+	Inbox            <-chan string
+	Credentials      redact.CredentialCleaner
+	RearmCredentials func()
+	DCRedact         *dcredact.Scrubber
 }
 
 // TurnSurface is the projected tool registry and effective dynamic mode for a
@@ -172,8 +179,9 @@ func NewTurnLoop(ctx context.Context, face TurnFace, deps TurnDeps) (*agent.Loop
 			return nil, fmt.Errorf("the sub-agent inbox consumer could not be attached: %w", err)
 		}
 	}
+	provider := wrapEgressRedaction(deps)
 	loop, err := agent.NewLoopContext(ctx, agent.Config{
-		Provider:        deps.Provider,
+		Provider:        provider,
 		Registry:        deps.Models,
 		Model:           deps.Model,
 		Effort:          deps.Effort,
@@ -189,7 +197,7 @@ func NewTurnLoop(ctx context.Context, face TurnFace, deps TurnDeps) (*agent.Loop
 		AssertInvariant: deps.AssertInvariant,
 		SessionID:       deps.SessionID,
 		RepoPath:        deps.RepoPath,
-		Price:           StepPrice(deps.Provider, deps.Model),
+		Price:           StepPrice(provider, deps.Model),
 	}, loopBus, deps.Log, deps.Tools)
 	if err != nil {
 		if disposeInbox != nil {
@@ -206,6 +214,42 @@ func NewTurnLoop(ctx context.Context, face TurnFace, deps TurnDeps) (*agent.Loop
 		}
 	}
 	return loop, nil
+}
+
+// wrapEgressRedaction wraps deps.Provider with fail-closed redact.Provider
+// outside budget.Provider so every general agent turn (manvi run, TUI, ACP,
+// subagents, and manvibench) scrubs outbound requests with credentials.Scrubber
+// and dcredact.Scrubber before budget reservation.
+func wrapEgressRedaction(deps TurnDeps) llm.Provider {
+	if deps.Provider == nil {
+		return nil
+	}
+	if _, already := deps.Provider.(*redact.Provider); already {
+		return deps.Provider
+	}
+	creds := deps.Credentials
+	rearm := deps.RearmCredentials
+	if creds == nil {
+		resolver := credentials.NewResolver()
+		scrubber := credentials.NewScrubber()
+		scrubber.WatchAll(resolver)
+		awsprofile.Redact(scrubber)
+		creds = scrubber
+		rearm = func() {
+			scrubber.WatchAll(resolver)
+			awsprofile.Redact(scrubber)
+		}
+	}
+	dcScrubber := deps.DCRedact
+	if dcScrubber == nil {
+		dcScrubber = &dcredact.Scrubber{}
+	}
+	return &redact.Provider{
+		Inner:            deps.Provider,
+		DCRedact:         dcScrubber,
+		Credentials:      creds,
+		RearmCredentials: rearm,
+	}
 }
 
 // StepPrice prices one response's usage from the host-RPC Authorizer's settled
