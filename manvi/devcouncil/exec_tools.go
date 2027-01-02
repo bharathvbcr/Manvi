@@ -196,7 +196,13 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		case violation != nil:
 			res = between.withBetweenNotice(res)
 		case r.postureIsYolo():
-			res = between.withBetweenAdvisory(res)
+			if r.deps.Gate == nil {
+				res = between.withViolation(res)
+			} else if hardRules, _, err := flags.EffectiveHardRules(r.deps.Gate.Flags); err != nil || hardRules {
+				res = between.withViolation(res)
+			} else {
+				res = between.withBetweenAdvisory(res)
+			}
 		default:
 			res = between.withViolation(res)
 		}
