@@ -65,6 +65,7 @@ type turnSurface struct {
 // newTurnLoop builds the agent loop for one turn of any face via the shared
 // harnessrun.NewTurnLoop owner.
 func newTurnLoop(ctx context.Context, face turnFace, deps turnDeps) (*agent.Loop, error) {
+	scrubber := newArmedScrubber(nil)
 	return harnessrun.NewTurnLoop(ctx, harnessrun.TurnFace{
 		MaxTokens:      face.maxTokens,
 		MaxSteps:       face.maxSteps,
@@ -79,18 +80,20 @@ func newTurnLoop(ctx context.Context, face turnFace, deps turnDeps) (*agent.Loop
 			return nil
 		},
 	}, harnessrun.TurnDeps{
-		Provider:        deps.provider,
-		Models:          deps.models,
-		Model:           deps.model,
-		Effort:          deps.effort,
-		EffortCeiling:   deps.effortCeiling,
-		SystemPrompt:    deps.systemPrompt,
-		CoreToolsOnly:   deps.coreToolsOnly,
-		AssertInvariant: deps.assertInvariant,
-		SessionID:       deps.sessionID,
-		Log:             deps.log,
-		Tools:           deps.tools,
-		Inbox:           deps.inbox,
+		Provider:         deps.provider,
+		Models:           deps.models,
+		Model:            deps.model,
+		Effort:           deps.effort,
+		EffortCeiling:    deps.effortCeiling,
+		SystemPrompt:     deps.systemPrompt,
+		CoreToolsOnly:    deps.coreToolsOnly,
+		AssertInvariant:  deps.assertInvariant,
+		SessionID:        deps.sessionID,
+		Log:              deps.log,
+		Tools:            deps.tools,
+		Inbox:            deps.inbox,
+		Credentials:      scrubber,
+		RearmCredentials: func() { armScrubber(scrubber, nil) },
 	})
 }
 

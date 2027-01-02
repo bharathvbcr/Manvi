@@ -1,6 +1,7 @@
 package devcouncil
 
 import (
+	"path"
 	"sort"
 	"strings"
 
@@ -66,6 +67,49 @@ type withheldRead struct {
 // link count cannot be verified is refused.
 func (r *Registry) readRefusal(rel string) string { return readRefusalAt(r.deps.Root, rel) }
 
+// isGitConfigPath reports whether rel names a git configuration file that may
+// embed credentials (such as http.*.extraheader bearer tokens or URL
+// credentials): .git/config, .git/config.worktree, .git/worktrees/*/config,
+// and .git/modules/*/config (including nested submodule paths).
+func isGitConfigPath(rel string) bool {
+	cleaned := strings.ReplaceAll(strings.TrimSpace(rel), `\`, "/")
+	if cleaned == "" {
+		return false
+	}
+	cleaned = path.Clean(cleaned)
+	cleaned = strings.TrimPrefix(cleaned, "./")
+	cleaned = strings.TrimPrefix(cleaned, "/")
+	if cleaned == "" || cleaned == "." || cleaned == ".." {
+		return false
+	}
+	parts := strings.Split(strings.ToLower(cleaned), "/")
+	for i, part := range parts {
+		if part != ".git" {
+			continue
+		}
+		rest := parts[i+1:]
+		if len(rest) == 1 && (rest[0] == "config" || rest[0] == "config.worktree") {
+			return true
+		}
+		if len(rest) == 3 && rest[0] == "worktrees" && rest[1] != "" &&
+			(rest[2] == "config" || rest[2] == "config.worktree") {
+			return true
+		}
+		if len(rest) >= 3 && rest[0] == "modules" &&
+			(rest[len(rest)-1] == "config" || rest[len(rest)-1] == "config.worktree") {
+			return true
+		}
+	}
+	return false
+}
+
+// isSecretReadSpelling reports whether rel is a credential-bearing path by
+// spelling alone, combining DevCouncil's secret-path patterns with Manvi's git
+// config path classifier.
+func isSecretReadSpelling(rel string) bool {
+	return policy.SecretPathSpelling(rel) || isGitConfigPath(rel)
+}
+
 // readRefusalAt is readRefusal for a repository root that has no Registry: the
 // one judgement, so a caller that only needs a gated reader (a host op reading
 // a spec) cannot judge a path more leniently than read_file does.
@@ -82,13 +126,20 @@ func readRefusalAt(root, rel string) string {
 		// its hard-link remedy text) when the path's own name is not a secret
 		// spelling and it is an aliased regular file, keeping readRefusalAt
 		// consistent with candidateRefusals and withholdDiff.
-		if !policy.SecretPathSpelling(rel) && len(aliasedPaths(root, []string{rel})) > 0 {
+		if !isSecretReadSpelling(rel) && len(aliasedPaths(root, []string{rel})) > 0 {
 			return ruleAliasedRead
 		}
 		return string(policy.RuleSecretRead)
 	}
-	if _, ok := normalizeContainedRepoPath(root, rel); !ok {
+	if isGitConfigPath(rel) {
+		return string(policy.RuleSecretRead)
+	}
+	norm, ok := normalizeContainedRepoPath(root, rel)
+	if !ok {
 		return ruleOutsideRoot
+	}
+	if isGitConfigPath(norm) {
+		return string(policy.RuleSecretRead)
 	}
 	if len(aliasedPaths(root, []string{rel})) > 0 {
 		return ruleAliasedRead
@@ -148,7 +199,7 @@ func hasMalformedSegments(p string) bool {
 // the credential to flag it.
 func (r *Registry) withholdDiff(diff string) (string, []withheldRead) {
 	kept, withheld := policy.WithholdDiff(diff, func(name string) string {
-		if policy.SecretPathSpelling(name) {
+		if isSecretReadSpelling(name) {
 			return string(policy.RuleSecretRead)
 		}
 		if len(aliasedPaths(r.deps.Root, []string{name})) > 0 {
@@ -164,7 +215,7 @@ func (r *Registry) withholdDiff(diff string) (string, []withheldRead) {
 // so only the secret-path rule applies.
 func withholdHistoryDiff(diff string) (string, []withheldRead) {
 	kept, withheld := policy.WithholdDiff(diff, func(name string) string {
-		if policy.SecretPathSpelling(name) {
+		if isSecretReadSpelling(name) {
 			return string(policy.RuleSecretRead)
 		}
 		return ""
